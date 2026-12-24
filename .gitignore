@@ -1,0 +1,48 @@
+# Node / Frontend
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# Vite / Build outputs
+dist/
+dist-ssr/
+dist-paket/
+*.local
+
+# Rust / Tauri
+target/
+src-tauri/target/
+**/*.rs.bk
+*.pdb
+
+# SQLite & lokale Enhed-Nutzerdaten (nicht ins Repository committen)
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+datenordner/
+belege/
+sicherungen/
+einstellungen.json
+
+# Betriebssystem & Editoren
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+
+# Temporäre Dateien & Logs
+*.log
+*.tmp

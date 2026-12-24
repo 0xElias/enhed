@@ -1,0 +1,107 @@
+# Enhed (Stufe 1)
+
+**Enhed** ist eine schlanke, lokal laufende Open-Source-Desktop-Anwendung für private Kleinvermieter in Deutschland (1 bis ca. 15 Einheiten). Sie startet nur bei Bedarf direkt auf dem eigenen Rechner und speichert sämtliche Daten und Belege geschützt lokal unter `%LOCALAPPDATA%\Enhed\bestaende\` (inkl. Komplett-Backup als ZIP).
+
+* **Anwendungskennung:** `app.enhed.desktop`
+* **Zielplattform (Stufe 1):** Windows 10/11 (64-Bit), macOS ab v1.0
+* **Technikrahmen:** React, Vite, TypeScript, Tailwind CSS + Tauri 2 (Rust) + eingebettetes SQLite
+* **Lizenz:** MIT ([LICENSE](LICENSE))
+
+---
+
+## Überblick: Funktionsumfang Stufe 1
+
+* **Objekte & Einheiten:** Verwaltung von Gebäuden und Einheiten (Nutzungsart `vermietet`, `eigengenutzt` oder `leerstand`, Wohnfläche in Hundertstel m², historische Personenzahl mit `gueltig_ab`).
+* **Mietverträge & Mietkonto:** Zeitlich versionierte Mietkonditionen (`kaltmiete_cent`, `nk_vorauszahlung_cent`), Stichtags-Einstieg (`mietkonto_ab`, `startsaldo_cent`, `kaution_erhalten_cent`), taggenaue Teilmonatsberechnung nach echten Monatstagen sowie strikte Trennung von laufendem Mietkonto, Kaution und Vorjahres-Abrechnungen (`nk_abrechnung_vorjahr`).
+* **Beleg-Ablage & KI-Vorausfüllung:** Zweigeteilte Prüf- und Erfassungsoberfläche (links Originalbeleg, rechts Formular), KI-Vorausfüllung mit genau 10 flachen JSON-Feldern, Aussteller-Gedächtnis („Letztes Mal so verbucht“), Beleg-Aufteilung (mehrere Buchungszeilen pro `beleg_id`), ASCII-normalisierte Archivierung mit SHA-256-Prüfung am Zielort.
+* **Bezahlstatus & lokaler GiroCode:** Verwaltung von `offen`/`bezahlt` (Steuerwirksamkeit nach Zu-/Abflussprinzip erst bei gesetztem `zahlungsdatum`), lokal erzeugter standardisierter GiroCode (EPC069-12 v002 als SVG).
+* **CSV-Bankimport:** Tolerant gegenüber UTF-8 und Windows-1252 sowie CRLF und LF, gespeicherte Spaltenprofile, SHA-256-Duplikatprüfung inklusive Tageslaufnummer, automatischer Mieter-IBAN-Vorschlag und Abgleich offener Rechnungen.
+* **Ein-Klick-Beispielbestand:** Integrierter Demo-Bestand zum gefahrlosen Ausprobieren.
+
+---
+
+## Grundprinzipien
+
+* **Eigenbetrieb ohne Dauer-PC:** Normales Windows-Programm ohne zentralen Server, ohne Abo und ohne Benutzerkonten.
+* **Eigener API-Schlüssel:** Belege (PDFs und Fotos) können über eine OpenAI-kompatible Schnittstelle mit eigenem API-Schlüssel vorbefüllt werden; der Schlüssel liegt ausschließlich im Windows-Schlüsselbund (`keyring`, Service `app.enhed.desktop`).
+* **KI schlägt vor, Code rechnet:** Das Sprachmodell liefert lediglich strukturierte Formularvorschläge im JSON-Format. Alle Geldbeträge (ganze Cent), Flächenberechnungen (Hundertstel m²) und Mietkonten stammen aus deterministischem, automatisiert getestetem Programmcode.
+* **Updates ohne Datenverlust:** Programmdateien und Nutzerdaten sind strikt getrennt. Vor jeder Schema-Migration (`migrations/00XX_name.sql`) erstellt Enhed automatisch eine Sicherung per `VACUUM INTO`, prüft diese mit `PRAGMA integrity_check` und migriert transaktional. Ist eine Datenbank neuer als die installierte App, bricht der Start schreibgeschützt ab.
+
+### Bewusste Nicht-Ziele
+
+* Keine WEG-Verwaltung (keine Eigentümerversammlungen, Hausgeldabrechnungen oder Rücklagenbuchhaltung).
+* Kein zentraler Cloud-Betrieb und keine Auftragsverarbeitung für Dritte.
+* Keine kostenpflichtigen Bank-Schnittstellen (FinTS/PSD2-Drittanbieter).
+* Keine verbindliche Steuer- oder Rechtsberatung.
+
+---
+
+## Verbindliche Stufe-1-Sperre
+
+Enhed wird schrittweise in Ausbaustufen entwickelt. **Verbindliche Stufe-1-Sperre:** Keine Funktion aus Stufe 2 bis 4 wird umgesetzt, bevor Stufe 1 im realen Alltag mit echten Belegen stabil läuft. Dazu gehören unter anderem:
+
+* **Stufe 2 (gesperrt):** Zählerstände, Nebenkostenabrechnung (BetrKV, HeizkostenV, CO2-Aufteilung, § 35a EStG), Vorauszahlungs-Vorschläge, Abrechnungssperre/Stornokette, Vorgangsheft, Rauchmelder-Austauschfristen und feste Mieter-/Briefvorlagen (z. B. DIN 5008).
+* **Stufe 3 (gesperrt):** Anlage-V-Auswertung, AfA-Plan, Prüfung der 15-%-Grenze, ELSTER-/Steuerberater-Exportpaket.
+* **Stufe 4 (gesperrt):** Übergabeprotokolle, Mahnwesen, Mieterhöhungs-Assistent, macOS-Paket, ZUGFeRD-Parser.
+
+In Stufe 1 bleiben Buchungen zudem normal bearbeitbar (keine Stornokette, kein Änderungsprotokoll); eine Abrechnungssperre greift erst in Stufe 2 für abgeschlossene Abrechnungszeiträume.
+
+---
+
+## Installation & Updates (für Endanwender unter Windows)
+
+1. Die aktuelle Setup-Datei **`Enhed_<Version>_x64-setup.exe`** von den [GitHub Releases](https://github.com/0xElias/enhed/releases/latest) herunterladen.
+2. Per Doppelklick ausführen und den normalen Windows-Assistenten (*Weiter → Installieren → Fertigstellen*) durchlaufen (funktioniert ohne Administratorrechte).
+3. **Hinweis zu Windows SmartScreen:** Da das Setup aktuell nicht kostenpflichtig EV-signiert ist, kann Windows beim ersten Start *„Der Computer wurde durch Windows geschützt“* anzeigen. Dort einfach auf **„Weitere Informationen“ → „Trotzdem ausführen“** klicken.
+4. **Automatische Updates:** Ab der Installation prüft Enhed beim Start still auf neue GitHub-Releases und zeigt nur bei verfügbarem Update einen Hinweis mit Button **„Update jetzt installieren“** an (zusätzlich gibt es unter *Einstellungen* einen Button **„Nach Updates suchen“**). Bestände und Belege unter `%LOCALAPPDATA%\Enhed\bestaende\` bleiben bei jedem Update vollständig erhalten.
+
+---
+
+## Entwicklung, Signierung & Release-Pipeline
+
+### Voraussetzungen
+
+* **Node.js** (getestet mit v24.x) und **npm**
+  * *Hinweis zu Windows PowerShell:* Falls `npm.ps1` durch die PowerShell-ExecutionPolicy blockiert ist, stets `npm.cmd` (und `npx.cmd`) verwenden und in PowerShell 5.1 Befehle mit `;` statt `&&` verketten.
+* **Microsoft Edge WebView2 Runtime** (auf Windows 10/11 vorhanden; im NSIS-Installer über den Bootstrapper hinterlegt)
+* **Git** und **Rust-Toolchain** (inkl. C-Compiler für `rusqlite` mit `bundled`-Feature)
+
+### 1. Lokale Entwicklung (Windows ohne Admin-Rechte mit `x86_64-pc-windows-gnu`)
+
+Wenn lokal keine Administratorrechte für Visual Studio Build Tools / Windows SDK vorliegen, funktioniert die Entwicklung mit dem GNU-Target **`x86_64-pc-windows-gnu`** und portablem MinGW-w64 (MSVCRT):
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\enhed-mingw\mingw64\bin;$env:PATH"
+npm.cmd install
+npx.cmd tsc --noEmit
+npm.cmd test
+npm.cmd run build
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+### 2. GitHub Releases & Auto-Updater einmalig einrichten (Entwickler)
+
+1. **Signatur-Schlüsselpaar einmalig erzeugen** (für signierte In-App-Updates):
+
+```powershell
+npx.cmd tauri signer generate -w "$env:USERPROFILE\.tauri\enhed.key"
+```
+
+2. Den ausgegebenen **Public Key** in [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) unter `plugins.updater.pubkey` eintragen.
+3. Im GitHub-Repository `0xElias/enhed` unter **Settings → Secrets and variables → Actions** folgende zwei Secrets anlegen:
+   * `TAURI_SIGNING_PRIVATE_KEY`: Inhalt der erzeugten `.key`-Datei
+   * `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: das bei der Erzeugung gewählte Passwort
+4. **Neues Release auslösen** (baut per `.github/workflows/release.yml` unter `windows-latest` MSVC den NSIS-Installer, signiert die Update-Pakete und veröffentlicht `Enhed_<Version>_x64-setup.exe` + `latest.json` automatisch unter GitHub Releases):
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+---
+
+## Hinweis zur Weitergabe und Haftungsausschluss
+
+> Quelloffene Verwaltungssoftware für den privaten Eigenbetrieb. Die Bereitstellung erfolgt unentgeltlich und ohne Gewähr. Installation, Betrieb, Datensicherung sowie die steuerliche und mietrechtliche Prüfung aller Ergebnisse liegen vollständig beim jeweiligen Nutzer. Die Software ersetzt keine Steuer- oder Rechtsberatung.
+
+Veröffentlicht unter den Bedingungen der [MIT-Lizenz](LICENSE).

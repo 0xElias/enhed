@@ -1,0 +1,193 @@
+/**
+ * Deterministische Formatierungs- und Eingabe-Parser für Enhed.
+ * Alle Geldbeträge werden ausschließlich als ganze Cent (Integer) geführt.
+ * Alle Wohnflächen werden ausschließlich als Hundertstel-Quadratmeter (Integer) geführt.
+ */
+
+export function formatCent(cent: number): string {
+  if (!Number.isFinite(cent)) return "0,00 €";
+  const rounded = Math.trunc(cent);
+  const negativ = rounded < 0;
+  const abs = Math.abs(rounded);
+  const euro = Math.floor(abs / 100);
+  const restCent = abs % 100;
+
+  const euroStr = euro.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  const centStr = restCent.toString().padStart(2, "0");
+  return `${negativ ? "-" : ""}${euroStr},${centStr} €`;
+}
+
+/**
+ * Formatiert Cent für Texteingabefelder ohne Währungszeichen (z. B. "1.250,00").
+ */
+export function formatCentInput(cent: number): string {
+  if (!Number.isFinite(cent)) return "0,00";
+  const rounded = Math.trunc(cent);
+  const negativ = rounded < 0;
+  const abs = Math.abs(rounded);
+  const euro = Math.floor(abs / 100);
+  const restCent = abs % 100;
+  const euroStr = euro.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  const centStr = restCent.toString().padStart(2, "0");
+  return `${negativ ? "-" : ""}${euroStr},${centStr}`;
+}
+
+/**
+ * Parst eine Euro-Eingabe (z. B. "1.250,50", "-85,5", "42", "1250.50 €", "120,00-")
+ * exakt über String-Zerlegung in ganze Cent – ohne Float-Multiplikation.
+ * Gibt `null` bei ungültiger oder leerer Eingabe zurück.
+ */
+export function parseEuroToCent(eingabe: string): number | null {
+  let raw = eingabe.trim().replace(/€/g, "").replace(/\s+/g, "");
+  if (!raw) return null;
+
+  let negativ = false;
+  if (raw.startsWith("-")) {
+    negativ = true;
+    raw = raw.slice(1);
+  } else if (raw.startsWith("+")) {
+    raw = raw.slice(1);
+  } else if (raw.endsWith("-")) {
+    negativ = true;
+    raw = raw.slice(0, -1);
+  }
+
+  if (!raw) return null;
+
+  // Prüfe, welches Trennzeichen das Dezimaltrennzeichen ist
+  const lastComma = raw.lastIndexOf(",");
+  const lastDot = raw.lastIndexOf(".");
+
+  let ganzteilStr = raw;
+  let nachkommaStr = "";
+
+  if (lastComma >= 0 && lastDot >= 0) {
+    // Beide vorhanden: das weiter rechts stehende ist Dezimaltrennzeichen
+    if (lastComma > lastDot) {
+      ganzteilStr = raw.slice(0, lastComma).replace(/\./g, "");
+      nachkommaStr = raw.slice(lastComma + 1);
+    } else {
+      ganzteilStr = raw.slice(0, lastDot).replace(/,/g, "");
+      nachkommaStr = raw.slice(lastDot + 1);
+    }
+  } else if (lastComma >= 0) {
+    ganzteilStr = raw.slice(0, lastComma).replace(/\./g, "");
+    nachkommaStr = raw.slice(lastComma + 1);
+  } else if (lastDot >= 0) {
+    const afterDot = raw.slice(lastDot + 1);
+    // Wenn genau 3 Ziffern nach einem Punkt stehen und davor Ziffern (z. B. "1.250"), als Tausenderpunkt behandeln,
+    // es sei denn, es gibt mehrere Punkte ("1.250.000") -> auch Tausenderpunkte.
+    const dotCount = (raw.match(/\./g) ?? []).length;
+    if (dotCount > 1 || (afterDot.length === 3 && /^\d+$/.test(afterDot) && raw.slice(0, lastDot).length <= 3)) {
+      ganzteilStr = raw.replace(/\./g, "");
+      nachkommaStr = "";
+    } else {
+      ganzteilStr = raw.slice(0, lastDot).replace(/,/g, "");
+      nachkommaStr = afterDot;
+    }
+  }
+
+  if (!/^\d*$/.test(ganzteilStr) || !/^\d*$/.test(nachkommaStr)) {
+    return null;
+  }
+  if (ganzteilStr === "" && nachkommaStr === "") {
+    return null;
+  }
+  if (nachkommaStr.length > 2) {
+    return null;
+  }
+
+  const euro = ganzteilStr === "" ? 0 : Number.parseInt(ganzteilStr, 10);
+  const centTeil = Number.parseInt(nachkommaStr.padEnd(2, "0"), 10);
+  const gesamt = euro * 100 + centTeil;
+  if (!Number.isSafeInteger(gesamt)) return null;
+  return negativ && gesamt > 0 ? -gesamt : gesamt;
+}
+
+/**
+ * Formatiert Hundertstel-Quadratmeter (z. B. 6550 -> "65,50 m²").
+ */
+export function formatWohnflaeche(hundertstel: number): string {
+  if (!Number.isFinite(hundertstel) || hundertstel < 0) return "0,00 m²";
+  const val = Math.trunc(hundertstel);
+  const ganz = Math.floor(val / 100);
+  const rest = (val % 100).toString().padStart(2, "0");
+  const ganzStr = ganz.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `${ganzStr},${rest} m²`;
+}
+
+/**
+ * Parst eine Quadratmeter-Eingabe (z. B. "65,5" -> 6550) ohne Float-Ungenauigkeit.
+ */
+export function parseWohnflaecheToHundertstel(eingabe: string): number | null {
+  const cleaned = eingabe.replace(/m²|m2/gi, "").trim();
+  const parsed = parseEuroToCent(cleaned);
+  if (parsed === null || parsed < 0) return null;
+  return parsed;
+}
+
+/**
+ * Formatiert ISO-Datum YYYY-MM-DD in deutsches Format DD.MM.YYYY.
+ */
+export function formatDatum(isoDatum: string | null | undefined): string {
+  if (!isoDatum) return "—";
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDatum.trim());
+  if (!match) return isoDatum;
+  return `${match[3]}.${match[2]}.${match[1]}`;
+}
+
+/**
+ * Normalisiert eine IBAN (Großbuchstaben ohne Leerzeichen).
+ */
+export function normalizeIban(iban: string | null | undefined): string {
+  if (!iban) return "";
+  return iban.replace(/\s+/g, "").toUpperCase();
+}
+
+/**
+ * Formatiert eine IBAN in lesbare 4er-Gruppen (z. B. "DE89 3704 0044 0532 0130 00").
+ */
+export function formatIban(iban: string | null | undefined): string {
+  const norm = normalizeIban(iban);
+  if (!norm) return "—";
+  return norm.replace(/(.{4})/g, "$1 ").trim();
+}
+
+/**
+ * Prüft grob das IBAN-Format inkl. Modulo-97-Prüfsumme.
+ */
+export function isValidIban(iban: string): boolean {
+  const norm = normalizeIban(iban);
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(norm)) {
+    return false;
+  }
+  const rearranged = norm.slice(4) + norm.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const ch = rearranged.charCodeAt(i);
+    if (ch >= 48 && ch <= 57) {
+      remainder = (remainder * 10 + (ch - 48)) % 97;
+    } else {
+      const val = ch - 55; // A=10 .. Z=35
+      remainder = (remainder * 100 + val) % 97;
+    }
+  }
+  return remainder === 1;
+}
+
+/**
+ * Liefert den Standard-Stichtag des laufenden Jahres ("YYYY-01-01").
+ */
+export function getStandardStichtag(heute = new Date()): string {
+  return `${heute.getFullYear()}-01-01`;
+}
+
+/**
+ * Liefert heutiges Datum als YYYY-MM-DD in lokaler Zeitzone.
+ */
+export function getHeuteIso(heute = new Date()): string {
+  const y = heute.getFullYear();
+  const m = String(heute.getMonth() + 1).padStart(2, "0");
+  const d = String(heute.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}

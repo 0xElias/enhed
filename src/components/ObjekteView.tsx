@@ -1,0 +1,1833 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Edit3,
+  Plus,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
+import type {
+  Einheit,
+  EinheitInput,
+  EinheitPerson,
+  Mietkondition,
+  Nutzungsart,
+  Objekt,
+  ObjektInput,
+  Vertrag,
+} from "../types/domain";
+import {
+  formatCent,
+  formatCentInput,
+  formatDatum,
+  formatWohnflaeche,
+  getHeuteIso,
+  getStandardStichtag,
+  parseWohnflaecheToHundertstel,
+} from "../lib/format";
+import {
+  berechneBelegungsSegmente,
+  diffDaysInclusive,
+  getZeitraumFenster,
+  type BelegungsSegment,
+  type ZeitstrahlFenster,
+  type ZeitstrahlPreset,
+} from "../lib/belegung";
+import {
+  einheit_loeschen,
+  einheit_person_loeschen,
+  einheit_person_speichern,
+  einheit_personen_liste,
+  einheit_speichern,
+  einheiten_liste,
+  mietkonditionen_liste,
+  objekt_loeschen,
+  objekt_speichern,
+  objekte_liste,
+  vertraege_liste,
+} from "../lib/tauri";
+import { ConfirmDialog } from "./ConfirmDialog";
+
+export interface ObjekteViewProps {
+  onOpenVertrag?: (vertragId: number) => void;
+  onCreateVertragForEinheit?: (einheitId: number) => void;
+}
+
+type ObjekteTab = "belegung" | "verwalten";
+
+const LEERSTAND_MUSTER_STYLE: React.CSSProperties = {
+  backgroundImage:
+    "repeating-linear-gradient(-45deg, var(--bg-surface), var(--bg-surface) 5px, var(--border-hairline) 5px, var(--border-hairline) 9px)",
+};
+
+const PRESET_OPTIONEN: { id: ZeitstrahlPreset; label: string }[] = [
+  { id: "pm12", label: "± 12 Monate" },
+  { id: "jahr", label: "Aktuelles Jahr" },
+  { id: "3jahre", label: "3 Jahre" },
+];
+
+interface TooltipState {
+  segment: BelegungsSegment;
+  einheitBezeichnung: string;
+  anchorX: number;
+  rectTop: number;
+  rectBottom: number;
+}
+
+function getAktiverVertrag(
+  einheitId: number,
+  vertraege: Vertrag[],
+  heuteIso: string,
+): Vertrag | null {
+  return (
+    vertraege.find(
+      (v) =>
+        v.einheit_id === einheitId &&
+        v.vertragsbeginn <= heuteIso &&
+        (!v.vertragsende || v.vertragsende >= heuteIso),
+    ) ?? null
+  );
+}
+
+function formatLueckenZeitraum(seg: BelegungsSegment): string {
+  if (seg.echtStartIso && seg.echtEndeIso) {
+    const tageLabel =
+      seg.gesamtTage !== null
+        ? ` (${seg.gesamtTage} ${seg.gesamtTage === 1 ? "Tag" : "Tage"})`
+        : "";
+    return `${formatDatum(seg.echtStartIso)} – ${formatDatum(seg.echtEndeIso)}${tageLabel}`;
+  }
+  if (seg.echtStartIso) {
+    return `ab ${formatDatum(seg.echtStartIso)} (offen)`;
+  }
+  if (seg.echtEndeIso) {
+    return `bis ${formatDatum(seg.echtEndeIso)}`;
+  }
+  return `${formatDatum(seg.sichtbarStartIso)} – ${formatDatum(seg.sichtbarEndeIso)}`;
+}
+
+function getSegmentStatusLabel(seg: BelegungsSegment): string {
+  if (seg.typ === "gekuendigt") return "Vertragsende geplant";
+  if (seg.typ === "vermietet") {
+    if (seg.istHistorisch) return "Beendet";
+    if (seg.istKuenftig) return "Künftiger Vertrag";
+    return "Laufend vermietet";
+  }
+  if (seg.typ === "eigennutzung") return "Eigennutzung";
+  return seg.echtStartIso && seg.echtEndeIso ? "Übergabepuffer" : "Leerstand";
+}
+
+function BelegungsTooltip({
+  state,
+  heuteIso,
+  hatKlickAktion,
+}: {
+  state: TooltipState;
+  heuteIso: string;
+  hatKlickAktion: boolean;
+}) {
+  const { segment, einheitBezeichnung, anchorX, rectTop, rectBottom } = state;
+  const tooltipWidth = 296;
+  const padding = 12;
+  const viewportWidth =
+    typeof window !== "undefined" ? window.innerWidth : 1280;
+  const clampedLeft = Math.max(
+    padding,
+    Math.min(anchorX - tooltipWidth / 2, viewportWidth - tooltipWidth - padding),
+  );
+  const zeigeUnten = rectTop < 185;
+  const top = zeigeUnten ? rectBottom + 10 : rectTop - 10;
+
+  const restTageBisEnde =
+    segment.typ === "gekuendigt" && segment.vertrag?.vertragsende
+      ? diffDaysInclusive(heuteIso, segment.vertrag.vertragsende) - 1
+      : null;
+
+  const badgeClass =
+    segment.typ === "gekuendigt"
+      ? "bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/75 dark:text-amber-200 dark:border-amber-700/70"
+      : segment.typ === "vermietet"
+        ? segment.istHistorisch
+          ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-strong)]"
+          : "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent)]/30"
+        : segment.typ === "eigennutzung"
+          ? "bg-sky-50 text-sky-900 border-sky-200 dark:bg-sky-950/70 dark:text-sky-200 dark:border-sky-800/70"
+          : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border-strong)]";
+
+  const content = (
+    <div
+      role="tooltip"
+      className="fixed z-50 pointer-events-none rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3.5 py-2.5 shadow-lg text-xs text-[var(--text-secondary)]"
+      style={{
+        width: `${tooltipWidth}px`,
+        left: `${clampedLeft}px`,
+        top: `${top}px`,
+        transform: zeigeUnten ? undefined : "translateY(-100%)",
+      }}
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="font-semibold text-[var(--text-primary)] text-[13px] leading-snug truncate">
+            {segment.vertrag
+              ? segment.vertrag.mietername
+              : segment.typ === "eigennutzung"
+                ? "Eigennutzung"
+                : "Leerstand / Puffer"}
+          </div>
+          <div className="text-xs text-[var(--text-muted)] truncate">
+            {einheitBezeichnung}
+          </div>
+        </div>
+        <span
+          className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
+        >
+          {getSegmentStatusLabel(segment)}
+        </span>
+      </div>
+
+      <div className="mt-2 pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
+        <div className="flex items-baseline justify-between gap-2">
+          <span className="text-[var(--text-muted)]">Zeitraum</span>
+          <span className="font-medium text-[var(--text-primary)] tabular-nums text-right">
+            {segment.vertrag
+              ? `${formatDatum(segment.vertrag.vertragsbeginn)} – ${
+                  segment.vertrag.vertragsende
+                    ? formatDatum(segment.vertrag.vertragsende)
+                    : "unbefristet"
+                }`
+              : formatLueckenZeitraum(segment)}
+          </span>
+        </div>
+
+        {restTageBisEnde !== null && (
+          <div className="flex items-baseline justify-between gap-2 text-amber-900 dark:text-amber-200">
+            <span>Verbleibend</span>
+            <span className="font-semibold tabular-nums">
+              {restTageBisEnde === 0
+                ? "Endet heute"
+                : restTageBisEnde === 1
+                  ? "noch 1 Tag"
+                  : `noch ${restTageBisEnde} Tage`}
+            </span>
+          </div>
+        )}
+
+        {segment.vertrag ? (
+          segment.kondition && segment.warmmieteCent !== null ? (
+            <div className="pt-1 border-t border-[var(--border-hairline)] space-y-0.5">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-[var(--text-muted)]">Warmmiete</span>
+                <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+                  {formatCent(segment.warmmieteCent)} / Monat
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between gap-2 text-xs text-[var(--text-muted)] tabular-nums">
+                <span>
+                  Kalt {formatCent(segment.kondition.kaltmiete_cent)} + NK{" "}
+                  {formatCent(segment.kondition.nk_vorauszahlung_cent)}
+                </span>
+                <span>ab {formatDatum(segment.kondition.gueltig_ab)}</span>
+              </div>
+            </div>
+          ) : (
+            <div className="pt-1 border-t border-[var(--border-hairline)] text-xs text-[var(--text-muted)]">
+              Keine Mietkondition hinterlegt
+            </div>
+          )
+        ) : (
+          <div className="text-xs text-[var(--text-muted)]">
+            {segment.typ === "eigennutzung"
+              ? "Ohne laufenden Mietvertrag (selbst genutzt)."
+              : segment.echtStartIso && segment.echtEndeIso
+                ? "Übergabe- oder Sanierungsfenster zwischen zwei Verträgen."
+                : "Kein aktiver Mietvertrag in diesem Abschnitt."}
+          </div>
+        )}
+      </div>
+
+      {segment.vertrag && hatKlickAktion ? (
+        <div className="mt-2 pt-1.5 border-t border-[var(--border-hairline)] text-xs font-medium text-[var(--accent-text)]">
+          Klicken zum Öffnen des Vertrags
+        </div>
+      ) : segment.typ === "leerstand" && (
+        <div className="mt-2 pt-1.5 border-t border-[var(--border-hairline)] text-xs font-medium text-[var(--accent-text)]">
+          Klicken, um direkt einen Vertrag anzulegen
+        </div>
+      )}
+    </div>
+  );
+
+  if (typeof document === "undefined") return content;
+  return createPortal(content, document.body);
+}
+
+interface BelegungsZeitstrahlProps {
+  einheiten: Einheit[];
+  vertraege: Vertrag[];
+  konditionenByVertrag: Record<number, Mietkondition[]>;
+  fenster: ZeitstrahlFenster;
+  heuteIso: string;
+  onOpenVertrag?: (vertragId: number) => void;
+  onCreateVertragForEinheit?: (einheitId: number) => void;
+  onHoverSegment: (tooltip: TooltipState | null) => void;
+}
+
+function BelegungsZeitstrahl({
+  einheiten,
+  vertraege,
+  konditionenByVertrag,
+  fenster,
+  heuteIso,
+  onOpenVertrag,
+  onCreateVertragForEinheit,
+  onHoverSegment,
+}: BelegungsZeitstrahlProps) {
+  const zeilen = useMemo(
+    () =>
+      einheiten.map((einheit) => ({
+        einheit,
+        segmente: berechneBelegungsSegmente(
+          einheit,
+          vertraege,
+          konditionenByVertrag,
+          fenster,
+          heuteIso,
+        ),
+      })),
+    [einheiten, vertraege, konditionenByVertrag, fenster, heuteIso],
+  );
+
+  const zeigeAlleMonatsLabels = fenster.monate.length <= 26;
+
+  function openTooltipFromEvent(
+    seg: BelegungsSegment,
+    einheitBezeichnung: string,
+    target: HTMLElement,
+    clientX?: number,
+  ) {
+    const rect = target.getBoundingClientRect();
+    const visibleLeft = Math.max(rect.left, 16);
+    const visibleRight = Math.min(rect.right, window.innerWidth - 16);
+    const fallbackCenter = (visibleLeft + visibleRight) / 2;
+    const anchorX =
+      clientX !== undefined && clientX >= rect.left && clientX <= rect.right
+        ? clientX
+        : fallbackCenter;
+    onHoverSegment({
+      segment: seg,
+      einheitBezeichnung,
+      anchorX,
+      rectTop: rect.top,
+      rectBottom: rect.bottom,
+    });
+  }
+
+  return (
+    <div className="bg-[var(--bg-surface)]">
+      {/* Zeitstrahl-Raster über volle Breite */}
+      <div className="overflow-x-auto">
+        <div className="min-w-[700px] w-full">
+          {/* Skalen-Kopf */}
+          <div className="flex border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
+            <div className="w-52 sm:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2 flex flex-col justify-end">
+              <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                Einheit
+              </span>
+            </div>
+
+            <div className="relative flex-1">
+              {/* Jahreszeile */}
+              <div className="relative h-6 border-b border-[var(--border-hairline)]">
+                {fenster.jahre.map((j, idx) => {
+                  const istSehrSchmal = j.widthPercent < 3.5;
+                  const istSchmal = !istSehrSchmal && j.widthPercent < 6;
+                  const jahrText = istSehrSchmal
+                    ? ""
+                    : istSchmal
+                      ? `’${String(j.jahr).slice(-2)}`
+                      : String(j.jahr);
+
+                  return (
+                    <div
+                      key={j.jahr}
+                      title={String(j.jahr)}
+                      className={`absolute top-0 bottom-0 flex items-center overflow-hidden ${
+                        istSchmal ? "px-1 justify-center" : "px-2"
+                      }`}
+                      style={{
+                        left: `${j.leftPercent}%`,
+                        width: `${j.widthPercent}%`,
+                      }}
+                    >
+                      {idx > 0 && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-0 top-0 bottom-0 w-px bg-[var(--bg-hover)]"
+                        />
+                      )}
+                      {jahrText && (
+                        <span className="text-xs font-semibold text-[var(--text-secondary)] tabular-nums whitespace-nowrap">
+                          {jahrText}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Monatszeile */}
+              <div className="relative h-6 bg-[var(--bg-surface)]">
+                {fenster.monate.map((m, idx) => {
+                  const zeigeLabel =
+                    zeigeAlleMonatsLabels ||
+                    m.monat === 1 ||
+                    m.monat === 4 ||
+                    m.monat === 7 ||
+                    m.monat === 10;
+                  return (
+                    <div
+                      key={m.key}
+                      className={`absolute top-0 bottom-0 flex items-center justify-center overflow-hidden ${
+                        m.istAktuellerMonat ? "bg-[var(--bg-hover)]" : ""
+                      }`}
+                      style={{
+                        left: `${m.leftPercent}%`,
+                        width: `${m.widthPercent}%`,
+                      }}
+                    >
+                      {idx > 0 && (
+                        <span
+                          aria-hidden="true"
+                          className={`absolute left-0 top-0 bottom-0 w-px ${
+                            m.monat === 1 ? "bg-[var(--bg-hover)]" : "bg-[var(--bg-subtle)]"
+                          }`}
+                        />
+                      )}
+                      {zeigeLabel && (
+                        <span
+                          className={`text-[11px] tabular-nums select-none ${
+                            m.istAktuellerMonat
+                              ? "font-semibold text-[var(--text-primary)]"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          {m.kurzLabel}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Heute-Marker-Punkt am unteren Rand der Monatsskala */}
+                {fenster.heutePercent !== null && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 z-20"
+                    style={{ left: `${fenster.heutePercent}%` }}
+                  >
+                    <span className="absolute left-0 top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-[var(--text-primary)]/75" />
+                    <span className="absolute left-0 bottom-0 h-2 w-2 -translate-x-1/2 translate-y-1/2 rounded-full bg-[var(--text-primary)] ring-2 ring-[var(--bg-surface)]" />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Zeilen pro Einheit */}
+          <div className="divide-y divide-[var(--border-hairline)]">
+            {zeilen.map(({ einheit, segmente }) => (
+              <div key={einheit.id} className="flex items-stretch hover:bg-[var(--bg-subtle)]/40">
+                {/* Einheitsinfo links */}
+                <div className="w-52 sm:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2.5 flex flex-col justify-center min-w-0">
+                  <div
+                    className="text-[13px] font-medium text-[var(--text-primary)] truncate"
+                    title={einheit.bezeichnung}
+                  >
+                    {einheit.bezeichnung}
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                    {formatWohnflaeche(einheit.wohnflaeche_hundertstel)}
+                  </div>
+                </div>
+
+                {/* Horizontaler Zeitstrahl rechts */}
+                <div className="relative flex-1 h-12">
+                  {/* Dezente Monats-/Jahrestrenner im Hintergrund */}
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0"
+                  >
+                    {fenster.monate.map((m, idx) =>
+                      idx > 0 ? (
+                        <span
+                          key={m.key}
+                          className={`absolute top-0 bottom-0 w-px ${
+                            m.monat === 1
+                              ? "bg-[var(--bg-hover)]"
+                              : "bg-[var(--bg-subtle)]"
+                          }`}
+                          style={{ left: `${m.leftPercent}%` }}
+                        />
+                      ) : null,
+                    )}
+                  </div>
+
+                  {/* Belegungssegmente */}
+                  {segmente.map((seg) => {
+                    const radiusClass = `${
+                      seg.fortgesetztLinks ? "rounded-l-none" : "rounded-l-md"
+                    } ${
+                      seg.fortgesetztRechts ? "rounded-r-none" : "rounded-r-md"
+                    }`;
+
+                    const isVertrag = seg.vertrag !== null;
+                    const isLeerstandKlickbar =
+                      seg.typ === "leerstand" && Boolean(onCreateVertragForEinheit);
+
+                    let barClass = "";
+                    let barStyle: React.CSSProperties | undefined;
+                    let textLabel = "";
+
+                    if (seg.typ === "gekuendigt" && seg.vertrag) {
+                      barClass =
+                        "bg-amber-100 hover:bg-amber-200/75 text-amber-950 border border-amber-400 dark:bg-amber-950/65 dark:hover:bg-amber-900/70 dark:text-amber-200 dark:border-amber-700/80";
+                      textLabel = `${seg.vertrag.mietername} · bis ${formatDatum(seg.vertrag.vertragsende)}`;
+                    } else if (seg.typ === "vermietet" && seg.vertrag) {
+                      barClass = seg.istHistorisch
+                        ? "bg-[var(--accent-soft)] hover:opacity-90 text-[var(--accent-text)] border border-[var(--accent)]/30"
+                        : "bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] border border-black/10 dark:border-white/15";
+                      textLabel = seg.vertrag.mietername;
+                    } else if (seg.typ === "eigennutzung") {
+                      barClass =
+                        "bg-sky-50 hover:bg-sky-100/80 text-sky-900 border border-sky-200 dark:bg-sky-950/55 dark:hover:bg-sky-900/60 dark:text-sky-200 dark:border-sky-800/70";
+                      textLabel = seg.widthPercent >= 10 ? "Eigennutzung" : "";
+                    } else {
+                      barClass =
+                        "text-[var(--text-secondary)] border border-[var(--border-strong)] hover:border-[var(--accent)]";
+                      barStyle = LEERSTAND_MUSTER_STYLE;
+                      if (seg.widthPercent >= 10) {
+                        textLabel =
+                          seg.echtStartIso &&
+                          seg.echtEndeIso &&
+                          seg.gesamtTage !== null
+                            ? `Puffer (${seg.gesamtTage} T.)`
+                            : "Leerstand";
+                      }
+                    }
+
+                    const showText =
+                      textLabel.length > 0 &&
+                      (isVertrag ? seg.widthPercent >= 5.5 : true);
+
+                    const commonClasses = `h-full w-full flex items-center px-2 text-xs font-medium overflow-hidden transition-colors ${radiusClass} ${barClass}`;
+
+                    return (
+                      <div
+                        key={seg.id}
+                        className="absolute top-1.5 bottom-1.5 px-[1px] z-10"
+                        style={{
+                          left: `${seg.leftPercent}%`,
+                          width: `${seg.widthPercent}%`,
+                        }}
+                      >
+                        {isVertrag && seg.vertrag ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onHoverSegment(null);
+                              onOpenVertrag?.(seg.vertrag!.id);
+                            }}
+                            onMouseEnter={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseMove={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseLeave={() => onHoverSegment(null)}
+                            onFocus={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                              )
+                            }
+                            onBlur={() => onHoverSegment(null)}
+                            className={`${commonClasses} cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1`}
+                            aria-label={`${einheit.bezeichnung}: ${seg.vertrag.mietername}, ${formatDatum(seg.vertrag.vertragsbeginn)} bis ${seg.vertrag.vertragsende ? formatDatum(seg.vertrag.vertragsende) : "unbefristet"}`}
+                          >
+                            {showText && (
+                              <span className="truncate tabular-nums">
+                                {textLabel}
+                              </span>
+                            )}
+                          </button>
+                        ) : isLeerstandKlickbar ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onHoverSegment(null);
+                              onCreateVertragForEinheit?.(einheit.id);
+                            }}
+                            onMouseEnter={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseMove={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseLeave={() => onHoverSegment(null)}
+                            onFocus={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                              )
+                            }
+                            onBlur={() => onHoverSegment(null)}
+                            style={barStyle}
+                            className={`${commonClasses} cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1`}
+                            aria-label={`${einheit.bezeichnung}: ${getSegmentStatusLabel(seg)} (${formatLueckenZeitraum(seg)}) – Vertrag anlegen`}
+                          >
+                            {showText && (
+                              <span className="truncate tabular-nums">
+                                {textLabel}
+                              </span>
+                            )}
+                          </button>
+                        ) : (
+                          <div
+                            tabIndex={0}
+                            role="region"
+                            aria-label={`${einheit.bezeichnung}: ${getSegmentStatusLabel(seg)} (${formatLueckenZeitraum(seg)})`}
+                            onMouseEnter={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseMove={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                                e.clientX,
+                              )
+                            }
+                            onMouseLeave={() => onHoverSegment(null)}
+                            onFocus={(e) =>
+                              openTooltipFromEvent(
+                                seg,
+                                einheit.bezeichnung,
+                                e.currentTarget,
+                              )
+                            }
+                            onBlur={() => onHoverSegment(null)}
+                            style={barStyle}
+                            className={`${commonClasses} focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] focus-visible:ring-offset-1`}
+                          >
+                            {showText && (
+                              <span className="truncate tabular-nums">
+                                {textLabel}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Vertikale Heute-Linie */}
+                  {fenster.heutePercent !== null && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-0 bottom-0 z-20 w-[1.5px] -translate-x-1/2 bg-[var(--text-primary)]/75"
+                      style={{ left: `${fenster.heutePercent}%` }}
+                    />
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ObjekteView({
+  onOpenVertrag,
+  onCreateVertragForEinheit,
+}: ObjekteViewProps = {}) {
+  const [activeTab, setActiveTab] = useState<ObjekteTab>("belegung");
+  const [objekte, setObjekte] = useState<Objekt[]>([]);
+  const [einheiten, setEinheiten] = useState<Einheit[]>([]);
+  const [vertraege, setVertraege] = useState<Vertrag[]>([]);
+  const [konditionenByVertrag, setKonditionenByVertrag] = useState<
+    Record<number, Mietkondition[]>
+  >({});
+  const [personenByEinheit, setPersonenByEinheit] = useState<
+    Record<number, EinheitPerson[]>
+  >({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Zeitstrahl-Steuerung & Tooltip
+  const heuteIso = useMemo(() => getHeuteIso(), []);
+  const [preset, setPreset] = useState<ZeitstrahlPreset>("pm12");
+  const [offsetSteps, setOffsetSteps] = useState(0);
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
+
+  const zeitstrahlFenster = useMemo(
+    () => getZeitraumFenster(preset, heuteIso, offsetSteps),
+    [preset, heuteIso, offsetSteps],
+  );
+
+  // Objekt-Formular Modal
+  const [objektModalOpen, setObjektModalOpen] = useState(false);
+  const [editingObjekt, setEditingObjekt] = useState<Objekt | null>(null);
+  const [objForm, setObjForm] = useState<ObjektInput>({
+    bezeichnung: "",
+    strasse: "",
+    plz: "",
+    ort: "",
+    notizen: "",
+  });
+
+  // Einheit-Formular Modal
+  const [einheitModalOpen, setEinheitModalOpen] = useState(false);
+  const [editingEinheit, setEditingEinheit] = useState<Einheit | null>(null);
+  const [einhObjektId, setEinhObjektId] = useState<number>(0);
+  const [einhBezeichnung, setEinhBezeichnung] = useState("");
+  const [einhNutzung, setEinhNutzung] = useState<Nutzungsart>("vermietet");
+  const [einhFlaecheText, setEinhFlaecheText] = useState("");
+
+  // Personenzahl-Verlauf Modal
+  const [personenEinheit, setPersonenEinheit] = useState<Einheit | null>(null);
+  const [personGueltigAb, setPersonGueltigAb] = useState(getStandardStichtag());
+  const [personAnzahl, setPersonAnzahl] = useState("1");
+
+  // Bestätigungsdialog für Löschvorgänge (kein window.confirm)
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "objekt"; objekt: Objekt }
+    | { kind: "einheit"; einheit: Einheit }
+    | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [objs, einhs, vertr] = await Promise.all([
+        objekte_liste(),
+        einheiten_liste(),
+        vertraege_liste(),
+      ]);
+      setObjekte(objs);
+      setEinheiten(einhs);
+      setVertraege(vertr);
+
+      const [personenEntries, konditionEntries] = await Promise.all([
+        Promise.all(
+          einhs.map(async (e) => {
+            const list = await einheit_personen_liste(e.id);
+            return [e.id, list] as const;
+          }),
+        ),
+        Promise.all(
+          vertr.map(async (v) => {
+            const list = await mietkonditionen_liste(v.id);
+            return [v.id, list] as const;
+          }),
+        ),
+      ]);
+
+      const personenMap: Record<number, EinheitPerson[]> = {};
+      for (const [id, list] of personenEntries) {
+        personenMap[id] = list;
+      }
+      setPersonenByEinheit(personenMap);
+
+      const konditionenMap: Record<number, Mietkondition[]> = {};
+      for (const [id, list] of konditionEntries) {
+        konditionenMap[id] = list;
+      }
+      setKonditionenByVertrag(konditionenMap);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Objekte konnten nicht geladen werden.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!tooltip) return;
+    const hide = () => setTooltip(null);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => {
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+    };
+  }, [tooltip]);
+
+  function handlePresetChange(nextPreset: ZeitstrahlPreset) {
+    setPreset(nextPreset);
+    setOffsetSteps(0);
+    setTooltip(null);
+  }
+
+  function handleShiftOffset(delta: number) {
+    setOffsetSteps((prev) => prev + delta);
+    setTooltip(null);
+  }
+
+  function handleResetHeute() {
+    setOffsetSteps(0);
+    setTooltip(null);
+  }
+
+  function openNewObjekt() {
+    setEditingObjekt(null);
+    setObjForm({
+      bezeichnung: "",
+      strasse: "",
+      plz: "",
+      ort: "",
+      notizen: "",
+    });
+    setObjektModalOpen(true);
+  }
+
+  function openEditObjekt(obj: Objekt) {
+    setEditingObjekt(obj);
+    setObjForm({
+      bezeichnung: obj.bezeichnung,
+      strasse: obj.strasse,
+      plz: obj.plz,
+      ort: obj.ort,
+      notizen: obj.notizen ?? "",
+    });
+    setObjektModalOpen(true);
+  }
+
+  async function saveObjekt(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!objForm.bezeichnung.trim()) {
+      setError("Bitte eine Bezeichnung für das Objekt eingeben.");
+      return;
+    }
+    try {
+      await objekt_speichern(editingObjekt?.id ?? null, {
+        ...objForm,
+        bezeichnung: objForm.bezeichnung.trim(),
+        strasse: objForm.strasse.trim(),
+        plz: objForm.plz.trim(),
+        ort: objForm.ort.trim(),
+        notizen: objForm.notizen?.trim() ? objForm.notizen.trim() : null,
+      });
+      setObjektModalOpen(false);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Objekt konnte nicht gespeichert werden.",
+      );
+    }
+  }
+
+  function deleteObjekt(obj: Objekt) {
+    setPendingDelete({ kind: "objekt", objekt: obj });
+  }
+
+  function openNewEinheit(objektId: number) {
+    setEditingEinheit(null);
+    setEinhObjektId(objektId);
+    setEinhBezeichnung("");
+    setEinhNutzung("leerstand");
+    setEinhFlaecheText("");
+    setEinheitModalOpen(true);
+  }
+
+  function openEditEinheit(einheit: Einheit) {
+    setEditingEinheit(einheit);
+    setEinhObjektId(einheit.objekt_id);
+    setEinhBezeichnung(einheit.bezeichnung);
+    setEinhNutzung(einheit.nutzungsart);
+    setEinhFlaecheText(formatCentInput(einheit.wohnflaeche_hundertstel));
+    setEinheitModalOpen(true);
+  }
+
+  async function saveEinheit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const flaeche = parseWohnflaecheToHundertstel(einhFlaecheText);
+    if (!einhBezeichnung.trim()) {
+      setError("Bitte eine Bezeichnung für die Einheit eingeben.");
+      return;
+    }
+    if (flaeche === null || flaeche <= 0) {
+      setError("Bitte eine gültige Wohnfläche in m² eingeben (z. B. 65,50).");
+      return;
+    }
+
+    // Status für Mieteinheiten automatisch anhand laufender Verträge ableiten
+    const effektiveNutzung: Nutzungsart =
+      einhNutzung === "eigengenutzt"
+        ? "eigengenutzt"
+        : editingEinheit &&
+            getAktiverVertrag(editingEinheit.id, vertraege, heuteIso)
+          ? "vermietet"
+          : "leerstand";
+
+    const input: EinheitInput = {
+      objekt_id: einhObjektId,
+      bezeichnung: einhBezeichnung.trim(),
+      nutzungsart: effektiveNutzung,
+      wohnflaeche_hundertstel: flaeche,
+    };
+
+    try {
+      await einheit_speichern(editingEinheit?.id ?? null, input);
+      setEinheitModalOpen(false);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Einheit konnte nicht gespeichert werden.",
+      );
+    }
+  }
+
+  function deleteEinheit(einheit: Einheit) {
+    setPendingDelete({ kind: "einheit", einheit });
+  }
+
+  async function executePendingDelete() {
+    if (!pendingDelete) return;
+    setDeleteBusy(true);
+    setError(null);
+    try {
+      if (pendingDelete.kind === "objekt") {
+        await objekt_loeschen(pendingDelete.objekt.id);
+      } else {
+        await einheit_loeschen(pendingDelete.einheit.id);
+      }
+      setPendingDelete(null);
+      await loadAll();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : pendingDelete.kind === "objekt"
+            ? "Objekt konnte nicht gelöscht werden."
+            : "Einheit konnte nicht gelöscht werden.",
+      );
+      setPendingDelete(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  async function addPersonenEintrag(e: React.FormEvent) {
+    e.preventDefault();
+    if (!personenEinheit) return;
+    const count = Number.parseInt(personAnzahl, 10);
+    if (!personGueltigAb || Number.isNaN(count) || count < 0) {
+      setError("Bitte gültiges Datum und nicht-negative Personenzahl angeben.");
+      return;
+    }
+    setError(null);
+    try {
+      await einheit_person_speichern({
+        einheit_id: personenEinheit.id,
+        gueltig_ab: personGueltigAb,
+        anzahl: count,
+      });
+      const updated = await einheit_personen_liste(personenEinheit.id);
+      setPersonenByEinheit((prev) => ({
+        ...prev,
+        [personenEinheit.id]: updated,
+      }));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Personenzahl konnte nicht gespeichert werden.",
+      );
+    }
+  }
+
+  async function removePersonenEintrag(einheitId: number, personId: number) {
+    setError(null);
+    try {
+      await einheit_person_loeschen(personId);
+      const updated = await einheit_personen_liste(einheitId);
+      setPersonenByEinheit((prev) => ({ ...prev, [einheitId]: updated }));
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Eintrag konnte nicht gelöscht werden.",
+      );
+    }
+  }
+
+  function getAktuellePersonen(einheitId: number): EinheitPerson | null {
+    const list = personenByEinheit[einheitId] ?? [];
+    if (list.length === 0) return null;
+    const sorted = [...list].sort((a, b) =>
+      b.gueltig_ab.localeCompare(a.gueltig_ab),
+    );
+    return sorted[0];
+  }
+
+  return (
+    <div className="w-full space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-[var(--text-primary)]">
+            Objekte &amp; Einheiten
+          </h1>
+          <p className="text-sm text-[var(--text-secondary)] mt-1">
+            Belegungsübersicht nach Mietverträgen sowie Verwaltung von Objekten,
+            Einheiten und Personenzahlen.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+            role="tablist"
+            aria-label="Ansicht wählen"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "belegung"}
+              onClick={() => setActiveTab("belegung")}
+              className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === "belegung"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+              }`}
+            >
+              Belegung
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "verwalten"}
+              onClick={() => setActiveTab("verwalten")}
+              className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
+                activeTab === "verwalten"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+              }`}
+            >
+              Verwalten
+            </button>
+          </div>
+          {(activeTab === "verwalten" || objekte.length === 0) && (
+            <button type="button" onClick={openNewObjekt} className="btn-primary">
+              <Plus className="h-4 w-4" />
+              Neues Objekt
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="card p-8 text-sm text-[var(--text-muted)]">
+          Objekte und Einheiten werden geladen …
+        </div>
+      ) : objekte.length === 0 ? (
+        <div className="card p-8 space-y-3">
+          <div className="text-base font-semibold text-[var(--text-primary)]">
+            Noch keine Objekte angelegt
+          </div>
+          <p className="text-sm text-[var(--text-secondary)]">
+            Legen Sie Ihr erstes Haus oder Ihre Eigentumswohnung an und fügen
+            Sie anschließend die zugehörigen Einheiten hinzu.
+          </p>
+          <div>
+            <button
+              type="button"
+              onClick={openNewObjekt}
+              className="btn-primary"
+            >
+              <Plus className="h-4 w-4" />
+              Erstes Objekt anlegen
+            </button>
+          </div>
+        </div>
+      ) : activeTab === "belegung" ? (
+        <div className="space-y-5">
+          {/* Gemeinsame Zeitraum-Steuerung und Legende (einmalig für alle Objekte) */}
+          <div className="card px-5 py-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="text-sm font-semibold text-[var(--text-primary)]">
+                  Belegungszeitraum
+                </span>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                  {zeitstrahlFenster.zeitraumLabel}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+                  role="group"
+                  aria-label="Zeitraum wählen"
+                >
+                  {PRESET_OPTIONEN.map((opt) => {
+                    const aktiv = preset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handlePresetChange(opt.id)}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                          aktiv
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                  <button
+                    type="button"
+                    onClick={() => handleShiftOffset(-1)}
+                    className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] rounded-l-lg cursor-pointer"
+                    title="Zeitraum zurück"
+                    aria-label="Zeitraum zurück"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetHeute}
+                    disabled={offsetSteps === 0}
+                    className="px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)] disabled:hover:bg-[var(--bg-surface)] border-x border-[var(--border-hairline)] cursor-pointer disabled:cursor-default"
+                  >
+                    Heute
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleShiftOffset(1)}
+                    className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] rounded-r-lg cursor-pointer"
+                    title="Zeitraum vor"
+                    aria-label="Zeitraum vor"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--text-secondary)]">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-4 rounded-xs bg-[var(--accent)] border border-black/10 dark:border-white/15" />
+                Vermietet
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-4 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/30" />
+                Beendet
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-4 rounded-xs bg-amber-100 border border-amber-400 dark:bg-amber-950/70 dark:border-amber-700" />
+                Vertragsende geplant
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className="h-2.5 w-4 rounded-xs border border-[var(--border-strong)]"
+                  style={LEERSTAND_MUSTER_STYLE}
+                />
+                Leerstand / Puffer
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-4 rounded-xs bg-sky-50 border border-sky-200 dark:bg-sky-950/60 dark:border-sky-800" />
+                Eigennutzung
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-3 w-0.5 bg-[var(--text-primary)]" />
+                Heute ({formatDatum(heuteIso)})
+              </span>
+            </div>
+          </div>
+
+          {objekte.map((obj) => {
+            const objEinheiten = einheiten.filter(
+              (e) => e.objekt_id === obj.id,
+            );
+            const gesamtFlaeche = objEinheiten.reduce(
+              (acc, e) => acc + e.wohnflaeche_hundertstel,
+              0,
+            );
+            const gekuendigtAnzahl = vertraege.filter(
+              (v) =>
+                objEinheiten.some((e) => e.id === v.einheit_id) &&
+                Boolean(v.vertragsende) &&
+                v.vertragsende! >= zeitstrahlFenster.startIso &&
+                v.vertragsbeginn <= zeitstrahlFenster.endIso,
+            ).length;
+
+            return (
+              <section key={obj.id} className="card overflow-hidden">
+                <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                        {obj.bezeichnung}
+                      </h2>
+                      {gekuendigtAnzahl > 0 && (
+                        <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 dark:border-amber-700/70 dark:bg-amber-950/75 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:text-amber-200 tabular-nums">
+                          {gekuendigtAnzahl}{" "}
+                          {gekuendigtAnzahl === 1
+                            ? "Vertragsende im Zeitraum"
+                            : "Vertragsenden im Zeitraum"}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                      {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
+                        .filter(Boolean)
+                        .join(" · ") || "Keine Adresse hinterlegt"}
+                    </p>
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                    {objEinheiten.length}{" "}
+                    {objEinheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
+                    {formatWohnflaeche(gesamtFlaeche)}
+                  </div>
+                </div>
+
+                {objEinheiten.length === 0 ? (
+                  <div className="p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-[var(--text-muted)]">
+                    <span>
+                      Noch keine Einheiten in diesem Objekt angelegt.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab("verwalten");
+                        openNewEinheit(obj.id);
+                      }}
+                      className="btn-secondary text-xs px-3 py-1.5"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Einheit anlegen
+                    </button>
+                  </div>
+                ) : (
+                  <BelegungsZeitstrahl
+                    einheiten={objEinheiten}
+                    vertraege={vertraege}
+                    konditionenByVertrag={konditionenByVertrag}
+                    fenster={zeitstrahlFenster}
+                    heuteIso={heuteIso}
+                    onOpenVertrag={onOpenVertrag}
+                    onCreateVertragForEinheit={onCreateVertragForEinheit}
+                    onHoverSegment={setTooltip}
+                  />
+                )}
+              </section>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {objekte.map((obj) => {
+            const objEinheiten = einheiten.filter(
+              (e) => e.objekt_id === obj.id,
+            );
+            const gesamtFlaeche = objEinheiten.reduce(
+              (acc, e) => acc + e.wohnflaeche_hundertstel,
+              0,
+            );
+
+            return (
+              <section key={obj.id} className="card">
+                {/* Objekt-Kopf */}
+                <div className="rounded-t-xl border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-4 flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-baseline gap-2.5">
+                      <h2 className="text-lg font-semibold text-[var(--text-primary)]">
+                        {obj.bezeichnung}
+                      </h2>
+                      <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                        {formatWohnflaeche(gesamtFlaeche)}
+                      </span>
+                    </div>
+                    <p className="text-sm text-[var(--text-secondary)]">
+                      {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
+                        .filter(Boolean)
+                        .join(" · ") || "Keine Adresse hinterlegt"}
+                    </p>
+                    {obj.notizen && (
+                      <p className="text-xs text-[var(--text-muted)]">{obj.notizen}</p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openNewEinheit(obj.id)}
+                      className="btn-secondary text-xs px-3 py-1.5"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Einheit hinzufügen
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditObjekt(obj)}
+                      className="btn-secondary text-xs px-3 py-1.5"
+                    >
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Bearbeiten
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteObjekt(obj)}
+                      className="btn-secondary text-xs px-2.5 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                      title="Objekt löschen"
+                      aria-label={`Objekt ${obj.bezeichnung} löschen`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Einheiten-Tabelle */}
+                <div className="p-5">
+                  {objEinheiten.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] p-6 text-sm text-[var(--text-muted)]">
+                      Noch keine Einheiten in diesem Objekt. Klicken Sie oben
+                      auf „Einheit hinzufügen“.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead>
+                          <tr className="border-b border-[var(--border-hairline)] text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                            <th className="pb-2.5 pr-4">Einheit</th>
+                            <th className="pb-2.5 pr-4">Aktueller Status</th>
+                            <th className="pb-2.5 pr-4 text-right">
+                              Wohnfläche
+                            </th>
+                            <th className="pb-2.5 pr-4">
+                              Personenzahl (historisch)
+                            </th>
+                            <th className="pb-2.5 text-right">Aktionen</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border-hairline)]">
+                          {objEinheiten.map((einh) => {
+                            const aktiverVertrag = getAktiverVertrag(
+                              einh.id,
+                              vertraege,
+                              heuteIso,
+                            );
+                            const aktPers = getAktuellePersonen(einh.id);
+                            const histCount =
+                              (personenByEinheit[einh.id] ?? []).length;
+
+                            return (
+                              <tr
+                                key={einh.id}
+                                className="hover:bg-[var(--bg-subtle)]"
+                              >
+                                <td className="py-3 pr-4 font-medium text-[var(--text-primary)]">
+                                  {einh.bezeichnung}
+                                </td>
+                                <td className="py-3 pr-4">
+                                  {aktiverVertrag ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenVertrag?.(aktiverVertrag.id)
+                                      }
+                                      className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] hover:opacity-85 cursor-pointer"
+                                      title="Mietvertrag öffnen"
+                                    >
+                                      Vermietet · {aktiverVertrag.mietername}
+                                    </button>
+                                  ) : einh.nutzungsart === "eigengenutzt" ? (
+                                    <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-800/70 dark:bg-sky-950/70 dark:text-sky-200">
+                                      Eigennutzung
+                                    </span>
+                                  ) : (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="inline-flex items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                                        Leerstand / frei
+                                      </span>
+                                      {onCreateVertragForEinheit && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onCreateVertragForEinheit(einh.id)
+                                          }
+                                          className="text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                                        >
+                                          + Vertrag
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="py-3 pr-4 text-right tabular-nums font-medium text-[var(--text-primary)]">
+                                  {formatWohnflaeche(
+                                    einh.wohnflaeche_hundertstel,
+                                  )}
+                                </td>
+                                <td className="py-3 pr-4">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPersonenEinheit(einh);
+                                      setPersonGueltigAb(getStandardStichtag());
+                                      setPersonAnzahl(
+                                        aktPers ? String(aktPers.anzahl) : "1",
+                                      );
+                                    }}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                                  >
+                                    <Users className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                                    {aktPers ? (
+                                      <span className="tabular-nums">
+                                        {aktPers.anzahl}{" "}
+                                        {aktPers.anzahl === 1
+                                          ? "Person"
+                                          : "Personen"}{" "}
+                                        <span className="text-[var(--text-muted)]">
+                                          (seit {formatDatum(aktPers.gueltig_ab)}{" "}
+                                          · {histCount} Eintr.)
+                                        </span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-[var(--text-muted)]">
+                                        Personenzahl hinterlegen
+                                      </span>
+                                    )}
+                                  </button>
+                                </td>
+                                <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditEinheit(einh)}
+                                    className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                                  >
+                                    Bearbeiten
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void deleteEinheit(einh)}
+                                    className="rounded-md border border-[var(--border-hairline)] px-2 py-1 text-xs text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
+                                    title="Einheit löschen"
+                                    aria-label={`Einheit ${einh.bezeichnung} löschen`}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5 inline" />
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Portal-Tooltip (wird nie durch Overflow abgeschnitten) */}
+      {tooltip && (
+        <BelegungsTooltip
+          state={tooltip}
+          heuteIso={heuteIso}
+          hatKlickAktion={Boolean(onOpenVertrag)}
+        />
+      )}
+
+      {/* Modal: Objekt anlegen/bearbeiten */}
+      {objektModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+          <div className="card w-full max-w-lg">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {editingObjekt ? "Objekt bearbeiten" : "Neues Objekt anlegen"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setObjektModalOpen(false)}
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void saveObjekt(e)} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Bezeichnung *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="z. B. Lindenstraße 14"
+                  value={objForm.bezeichnung}
+                  onChange={(e) =>
+                    setObjForm((f) => ({ ...f, bezeichnung: e.target.value }))
+                  }
+                  className="input-field"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Straße &amp; Hausnummer
+                </label>
+                <input
+                  type="text"
+                  placeholder="Lindenstraße 14"
+                  value={objForm.strasse}
+                  onChange={(e) =>
+                    setObjForm((f) => ({ ...f, strasse: e.target.value }))
+                  }
+                  className="input-field"
+                />
+              </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    PLZ
+                  </label>
+                  <input
+                    type="text"
+                    value={objForm.plz}
+                    onChange={(e) =>
+                      setObjForm((f) => ({ ...f, plz: e.target.value }))
+                    }
+                    className="input-field tabular-nums"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    Ort
+                  </label>
+                  <input
+                    type="text"
+                    value={objForm.ort}
+                    onChange={(e) =>
+                      setObjForm((f) => ({ ...f, ort: e.target.value }))
+                    }
+                    className="input-field"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Notizen (optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={objForm.notizen ?? ""}
+                  onChange={(e) =>
+                    setObjForm((f) => ({ ...f, notizen: e.target.value }))
+                  }
+                  className="input-field"
+                  placeholder="Baujahr, Heizungsart, Hinweise …"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setObjektModalOpen(false)}
+                  className="btn-secondary"
+                >
+                  Abbrechen
+                </button>
+                <button type="submit" className="btn-primary">
+                  Speichern
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Einheit anlegen/bearbeiten */}
+      {einheitModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+          <div className="card w-full max-w-md">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
+              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                {editingEinheit ? "Einheit bearbeiten" : "Neue Einheit anlegen"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEinheitModalOpen(false)}
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => void saveEinheit(e)}
+              className="p-5 space-y-4"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Bezeichnung *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="z. B. EG links (3-Zimmer)"
+                  value={einhBezeichnung}
+                  onChange={(e) => setEinhBezeichnung(e.target.value)}
+                  className="input-field"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Art der Einheit *
+                </label>
+                <select
+                  value={einhNutzung === "eigengenutzt" ? "eigengenutzt" : "miet"}
+                  onChange={(e) =>
+                    setEinhNutzung(
+                      e.target.value === "eigengenutzt"
+                        ? "eigengenutzt"
+                        : "leerstand",
+                    )
+                  }
+                  className="input-field"
+                >
+                  <option value="miet">
+                    Mieteinheit (Status automatisch über Mietvertrag)
+                  </option>
+                  <option value="eigengenutzt">
+                    Eigennutzung (selbst bewohnt)
+                  </option>
+                </select>
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  „Vermietet“ oder „Leerstand“ wird automatisch über aktive
+                  Mietverträge unter <strong>Verträge</strong> ermittelt. Nur
+                  selbst genutzte Einheiten hier auf Eigennutzung stellen.
+                </p>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  Wohnfläche (m²) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="z. B. 74,50"
+                  value={einhFlaecheText}
+                  onChange={(e) => setEinhFlaecheText(e.target.value)}
+                  className="input-field tabular-nums"
+                />
+                <p className="mt-1 text-xs text-[var(--text-muted)]">
+                  Wird exakt in Hundertstel-Quadratmetern gespeichert.
+                </p>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEinheitModalOpen(false)}
+                  className="btn-secondary"
+                >
+                  Abbrechen
+                </button>
+                <button type="submit" className="btn-primary">
+                  Speichern
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Historische Personenzahl */}
+      {personenEinheit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+          <div className="card w-full max-w-lg">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                  Personenzahl-Verlauf: {personenEinheit.bezeichnung}
+                </h3>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Gilt für vermietete und eigengenutzte Einheiten – Änderungen
+                  werden ab Gültigkeitsdatum dokumentiert.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPersonenEinheit(null)}
+                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              <form
+                onSubmit={(e) => void addPersonenEintrag(e)}
+                className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    Gültig ab
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={personGueltigAb}
+                    onChange={(e) => setPersonGueltigAb(e.target.value)}
+                    className="input-field tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    Anzahl Personen
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    required
+                    value={personAnzahl}
+                    onChange={(e) => setPersonAnzahl(e.target.value)}
+                    className="input-field tabular-nums"
+                  />
+                </div>
+                <button type="submit" className="btn-primary">
+                  <Plus className="h-4 w-4" />
+                  Hinzufügen
+                </button>
+              </form>
+
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {(personenByEinheit[personenEinheit.id] ?? []).length === 0 ? (
+                  <p className="text-sm text-[var(--text-muted)] text-center py-4">
+                    Noch keine Personenzahlen hinterlegt.
+                  </p>
+                ) : (
+                  [...(personenByEinheit[personenEinheit.id] ?? [])]
+                    .sort((a, b) => b.gueltig_ab.localeCompare(a.gueltig_ab))
+                    .map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between rounded-lg border border-[var(--border-hairline)] px-3.5 py-2.5 text-sm"
+                      >
+                        <div className="tabular-nums">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {p.anzahl}{" "}
+                            {p.anzahl === 1 ? "Person" : "Personen"}
+                          </span>
+                          <span className="ml-2 text-xs text-[var(--text-muted)]">
+                            ab {formatDatum(p.gueltig_ab)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void removePersonenEintrag(personenEinheit.id, p.id)
+                          }
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer"
+                          title="Eintrag löschen"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    ))
+                )}
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setPersonenEinheit(null)}
+                  className="btn-secondary"
+                >
+                  Schließen
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete?.kind === "objekt"
+            ? "Objekt löschen"
+            : "Einheit löschen"
+        }
+        message={
+          pendingDelete?.kind === "objekt"
+            ? `Objekt „${pendingDelete.objekt.bezeichnung}“ wirklich löschen? Zugehörige Einheiten müssen zuvor entfernt sein.`
+            : pendingDelete?.kind === "einheit"
+              ? `Einheit „${pendingDelete.einheit.bezeichnung}“ wirklich löschen?`
+              : ""
+        }
+        busy={deleteBusy}
+        onCancel={() => {
+          if (!deleteBusy) setPendingDelete(null);
+        }}
+        onConfirm={() => void executePendingDelete()}
+      />
+    </div>
+  );
+}

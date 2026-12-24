@@ -1,0 +1,1471 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use chrono::{Datelike, Local};
+use rusqlite::{params, Connection, OptionalExtension};
+use tauri::State;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::beleg_archiv::{
+    aussteller_gedaechtnis_abfragen, beleg_datei_lesen as archiv_datei_lesen,
+    beleg_und_buchungen_speichern as archiv_und_buchen, buchung_aus_zeile, buchung_lesen,
+    normalisiere_ascii_slug, opt_text_trim, sha256_datei, validiere_buchung_input,
+};
+use crate::db::{sicherung_erstellen as db_sicherung_erstellen, AppState};
+use crate::demo_data;
+use crate::error::{AppError, AppResult};
+use crate::girocode;
+use crate::mietkonto::{flaechen_aufteilung_berechnen, mietkonto_berechnen as rechne_mietkonto, parse_datum};
+use crate::models::{
+    AusstellerGedaechtnis, Beleg, BelegDateiInhalt, BelegUndBuchungenSpeichernErgebnis,
+    BelegUndBuchungenSpeichernInput, BestandPruefErgebnis, Buchung, BuchungInput, BuchungsFilter,
+    DatenordnerStatus, Einheit, EinheitInput, EinheitPerson, EinheitPersonInput,
+    FlaechenAufteilung, GiroCodeErgebnis, GiroCodeInput, Mietkondition, MietkonditionInput,
+    MietkontoUebersicht, Objekt, ObjektInput, SicherungErgebnis, Vertrag, VertragInput,
+    ZipExportErgebnis,
+};
+use crate::settings::{
+    api_schluessel_loeschen, api_schluessel_speichern, bestand_in_liste_registrieren,
+    bestaende_basis_ordner, hat_api_schluessel, Einstellungen,
+};
+
+// ============================================================================
+// Einstellungen, Schlüsselbund, Datenordner, Datensicherung & Demo-Bestand
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einstellungen_laden(state: State<'_, AppState>) -> AppResult<Einstellungen> {
+    let mut e = state.einstellungen_kopie()?;
+    e.hat_api_schluessel = hat_api_schluessel();
+    Ok(e)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einstellungen_speichern(
+    state: State<'_, AppState>,
+    einstellungen: Einstellungen,
+) -> AppResult<Einstellungen> {
+    let mut gespeichert = state.einstellungen_aktualisieren(|akt| {
+        akt.datenordner = einstellungen.datenordner.clone();
+        akt.bekannte_bestaende = einstellungen.bekannte_bestaende.clone();
+        akt.ki_konfiguration = einstellungen.ki_konfiguration.clone();
+        akt.csv_profile = einstellungen.csv_profile.clone();
+        akt.stichtag_standard = einstellungen.stichtag_standard.clone();
+        akt.vermieter_absender = einstellungen.vermieter_absender.clone();
+    })?;
+    gespeichert.hat_api_schluessel = hat_api_schluessel();
+    Ok(gespeichert)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn datenordner_waehlen_und_oeffnen(
+    state: State<'_, AppState>,
+    pfad: String,
+) -> AppResult<DatenordnerStatus> {
+    let bereinigt = pfad.trim();
+    if bereinigt.is_empty() {
+        return Err(AppError::Validierung("Der Datenordner-Pfad darf nicht leer sein.".into()));
+    }
+    let ordner = PathBuf::from(bereinigt);
+    match state.oeffne_datenordner(&ordner) {
+        Ok(version) => {
+            state.einstellungen_aktualisieren(|e| {
+                e.datenordner = Some(bereinigt.to_string());
+                bestand_in_liste_registrieren(&mut e.bekannte_bestaende, None, bereinigt);
+            })?;
+            Ok(DatenordnerStatus {
+                datenordner: Some(bereinigt.to_string()),
+                verbunden: true,
+                schema_version: version,
+                schreibgeschuetzt: false,
+                fehler: None,
+            })
+        }
+        Err(AppError::DbZuNeu {
+            db_version,
+            app_version,
+        }) => Ok(DatenordnerStatus {
+            datenordner: Some(bereinigt.to_string()),
+            verbunden: false,
+            schema_version: db_version,
+            schreibgeschuetzt: true,
+            fehler: Some(
+                AppError::DbZuNeu {
+                    db_version,
+                    app_version,
+                }
+                .to_string(),
+            ),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn datenordner_status(state: State<'_, AppState>) -> AppResult<DatenordnerStatus> {
+    state.datenordner_status()
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn ki_api_schluessel_speichern(schluessel: String) -> AppResult<bool> {
+    api_schluessel_speichern(&schluessel)?;
+    Ok(true)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn ki_api_schluessel_loeschen() -> AppResult<bool> {
+    api_schluessel_loeschen()?;
+    Ok(true)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn sicherung_erstellen(state: State<'_, AppState>) -> AppResult<SicherungErgebnis> {
+    let datenordner = state.datenordner()?;
+    state.with_conn(|conn| db_sicherung_erstellen(conn, &datenordner, "manuell"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn beispielbestand_laden(
+    state: State<'_, AppState>,
+    pfad: Option<String>,
+) -> AppResult<DatenordnerStatus> {
+    let ziel_pfad = if let Some(p) = opt_text_trim(&pfad) {
+        PathBuf::from(p)
+    } else if state.ist_verbunden() {
+        state.datenordner()?
+    } else {
+        let mut kandidat = bestaende_basis_ordner()?.join("beispiel");
+        if kandidat.join("datenbank.sqlite").exists() {
+            let mut n = 2u32;
+            while bestaende_basis_ordner()?
+                .join(format!("beispiel-{}", n))
+                .join("datenbank.sqlite")
+                .exists()
+            {
+                n += 1;
+            }
+            kandidat = bestaende_basis_ordner()?.join(format!("beispiel-{}", n));
+        }
+        kandidat
+    };
+
+    let version = state.oeffne_datenordner(&ziel_pfad)?;
+    state.with_conn_mut(|conn| demo_data::beispielbestand_laden(conn))?;
+
+    let pfad_str = ziel_pfad.to_string_lossy().to_string();
+    state.einstellungen_aktualisieren(|e| {
+        e.datenordner = Some(pfad_str.clone());
+        bestand_in_liste_registrieren(
+            &mut e.bekannte_bestaende,
+            Some("Beispielbestand"),
+            &pfad_str,
+        );
+    })?;
+
+    Ok(DatenordnerStatus {
+        datenordner: Some(pfad_str),
+        verbunden: true,
+        schema_version: version,
+        schreibgeschuetzt: false,
+        fehler: None,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn bestand_neu_anlegen(
+    state: State<'_, AppState>,
+    name: String,
+    pfad: Option<String>,
+) -> AppResult<DatenordnerStatus> {
+    let bereinigt_name = name.trim();
+    if bereinigt_name.is_empty() {
+        return Err(AppError::Validierung(
+            "Bitte einen Namen für den neuen Bestand angeben.".into(),
+        ));
+    }
+
+    let ziel_pfad = if let Some(p) = opt_text_trim(&pfad) {
+        PathBuf::from(p)
+    } else {
+        let basis = bestaende_basis_ordner()?;
+        let slug = normalisiere_ascii_slug(bereinigt_name);
+        let mut ordner = basis.join(&slug);
+        if ordner.join("datenbank.sqlite").exists() {
+            let mut idx = 2u32;
+            while basis.join(format!("{}-{}", slug, idx)).join("datenbank.sqlite").exists() {
+                idx += 1;
+            }
+            ordner = basis.join(format!("{}-{}", slug, idx));
+        }
+        ordner
+    };
+
+    if ziel_pfad.join("datenbank.sqlite").exists() {
+        return Err(AppError::Validierung(
+            "In diesem Ordner existiert bereits ein Bestand.".into(),
+        ));
+    }
+
+    let version = state.oeffne_datenordner(&ziel_pfad)?;
+    let pfad_str = ziel_pfad.to_string_lossy().to_string();
+    state.einstellungen_aktualisieren(|e| {
+        e.datenordner = Some(pfad_str.clone());
+        bestand_in_liste_registrieren(&mut e.bekannte_bestaende, Some(bereinigt_name), &pfad_str);
+    })?;
+
+    Ok(DatenordnerStatus {
+        datenordner: Some(pfad_str),
+        verbunden: true,
+        schema_version: version,
+        schreibgeschuetzt: false,
+        fehler: None,
+    })
+}
+
+pub fn bestand_pruefen_intern(
+    conn: &Connection,
+    datenordner: &Path,
+) -> AppResult<BestandPruefErgebnis> {
+    let db_meldung: String =
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    let db_integritaet_ok = db_meldung.eq_ignore_ascii_case("ok");
+
+    let mut stmt = conn.prepare("SELECT relativer_pfad, sha256 FROM belege ORDER BY id")?;
+    let eintraege: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut belege_ok = 0usize;
+    let mut fehlende_belege = Vec::new();
+    let mut geaenderte_belege = Vec::new();
+
+    for (rel_pfad, erwarteter_sha) in &eintraege {
+        let mut voll_pfad = datenordner.to_path_buf();
+        let mut gueltig = true;
+        for teil in rel_pfad.split('/') {
+            for comp in Path::new(teil).components() {
+                match comp {
+                    Component::Normal(seg) => voll_pfad.push(seg),
+                    _ => {
+                        gueltig = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !gueltig || !voll_pfad.is_file() {
+            fehlende_belege.push(rel_pfad.clone());
+            continue;
+        }
+        match sha256_datei(&voll_pfad) {
+            Ok(ist_sha) if ist_sha.eq_ignore_ascii_case(erwarteter_sha.trim()) => {
+                belege_ok += 1;
+            }
+            _ => geaenderte_belege.push(rel_pfad.clone()),
+        }
+    }
+
+    let belege_gesamt = eintraege.len();
+    let alles_ok =
+        db_integritaet_ok && fehlende_belege.is_empty() && geaenderte_belege.is_empty();
+
+    Ok(BestandPruefErgebnis {
+        datenordner: datenordner.to_string_lossy().to_string(),
+        db_integritaet_ok,
+        db_meldung,
+        belege_gesamt,
+        belege_ok,
+        fehlende_belege,
+        geaenderte_belege,
+        alles_ok,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn bestand_pruefen(state: State<'_, AppState>) -> AppResult<BestandPruefErgebnis> {
+    let datenordner = state.datenordner()?;
+    state.with_conn(|conn| bestand_pruefen_intern(conn, &datenordner))
+}
+
+fn verzeichnis_in_zip_packen(
+    zip: &mut ZipWriter<fs::File>,
+    basis: &Path,
+    aktuell: &Path,
+    praefix: &str,
+    options: SimpleFileOptions,
+) -> AppResult<usize> {
+    if !aktuell.is_dir() {
+        return Ok(0);
+    }
+    let mut anzahl = 0usize;
+    let mut eintraege: Vec<PathBuf> = fs::read_dir(aktuell)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    eintraege.sort();
+
+    for pfad in eintraege {
+        if pfad.is_dir() {
+            anzahl += verzeichnis_in_zip_packen(zip, basis, &pfad, praefix, options)?;
+        } else if pfad.is_file() {
+            let rel = pfad
+                .strip_prefix(basis)
+                .map_err(|_| AppError::Intern("Relativer Pfad im Belegarchiv ungültig.".into()))?;
+            let rel_posix = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let zip_name = format!("{}/{}", praefix, rel_posix);
+            zip.start_file(&zip_name, options)
+                .map_err(|e| AppError::Intern(format!("ZIP-Eintrag fehlgeschlagen: {}", e)))?;
+            let mut f = fs::File::open(&pfad)?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            zip.write_all(&buf)?;
+            anzahl += 1;
+        }
+    }
+    Ok(anzahl)
+}
+
+pub fn bestand_zip_exportieren_intern(
+    conn: &Connection,
+    datenordner: &Path,
+    ziel_pfad: &Path,
+) -> AppResult<ZipExportErgebnis> {
+    if let Some(parent) = ziel_pfad.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let snapshot_pfad = std::env::temp_dir().join(format!(
+        "enhed-zip-snapshot-{}-{}.sqlite",
+        std::process::id(),
+        Local::now().timestamp_millis()
+    ));
+    if snapshot_pfad.exists() {
+        let _ = fs::remove_file(&snapshot_pfad);
+    }
+
+    let escaped = snapshot_pfad.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))?;
+
+    let snapshot_check: AppResult<()> = (|| {
+        let check_conn = Connection::open(&snapshot_pfad)?;
+        let res: String = check_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if !res.eq_ignore_ascii_case("ok") {
+            return Err(AppError::SicherungIntegritaet(format!(
+                "Snapshot-Integritätsprüfung fehlgeschlagen: {}",
+                res
+            )));
+        }
+        Ok(())
+    })();
+    if let Err(e) = snapshot_check {
+        let _ = fs::remove_file(&snapshot_pfad);
+        return Err(e);
+    }
+
+    let write_res: AppResult<ZipExportErgebnis> = (|| {
+        let zip_file = fs::File::create(ziel_pfad)?;
+        let mut zip = ZipWriter::new(zip_file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        // 1. Konsistenter SQLite-Snapshot
+        zip.start_file("datenbank.sqlite", options)
+            .map_err(|e| AppError::Intern(format!("ZIP-Schreibfehler: {}", e)))?;
+        let db_bytes = fs::read(&snapshot_pfad)?;
+        zip.write_all(&db_bytes)?;
+
+        // 2. Hinweisdatei falls vorhanden
+        let hinweis_pfad = datenordner.join("NICHT_MANUELL_AENDERN.txt");
+        if hinweis_pfad.is_file() {
+            zip.start_file("NICHT_MANUELL_AENDERN.txt", options)
+                .map_err(|e| AppError::Intern(format!("ZIP-Schreibfehler: {}", e)))?;
+            let hinweis_bytes = fs::read(&hinweis_pfad)?;
+            zip.write_all(&hinweis_bytes)?;
+        }
+
+        // 3. Rekursiv alle Belege unter belege/
+        let belege_dir = datenordner.join("belege");
+        let anzahl_belege =
+            verzeichnis_in_zip_packen(&mut zip, &belege_dir, &belege_dir, "belege", options)?;
+
+        zip.finish()
+            .map_err(|e| AppError::Intern(format!("ZIP-Abschluss fehlgeschlagen: {}", e)))?;
+        let groesse_bytes = fs::metadata(ziel_pfad)?.len();
+
+        Ok(ZipExportErgebnis {
+            dateipfad: ziel_pfad.to_string_lossy().to_string(),
+            groesse_bytes,
+            anzahl_belege,
+        })
+    })();
+
+    let _ = fs::remove_file(&snapshot_pfad);
+    write_res
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn bestand_zip_exportieren(
+    state: State<'_, AppState>,
+    ziel_pfad: String,
+) -> AppResult<ZipExportErgebnis> {
+    let bereinigt = ziel_pfad.trim();
+    if bereinigt.is_empty() {
+        return Err(AppError::Validierung(
+            "Bitte einen Zielpfad für das Komplett-Backup angeben.".into(),
+        ));
+    }
+    let datenordner = state.datenordner()?;
+    state.with_conn(|conn| bestand_zip_exportieren_intern(conn, &datenordner, Path::new(bereinigt)))
+}
+
+// ============================================================================
+// Objekte, Einheiten & historische Personenzahl
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn objekte_liste(state: State<'_, AppState>) -> AppResult<Vec<Objekt>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, bezeichnung, strasse, plz, ort, notizen FROM objekte ORDER BY bezeichnung, id",
+        )?;
+        let liste = stmt
+            .query_map([], |r| {
+                Ok(Objekt {
+                    id: r.get(0)?,
+                    bezeichnung: r.get(1)?,
+                    strasse: r.get(2)?,
+                    plz: r.get(3)?,
+                    ort: r.get(4)?,
+                    notizen: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn objekt_speichern(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    input: ObjektInput,
+) -> AppResult<Objekt> {
+    let bez = input.bezeichnung.trim();
+    if bez.is_empty() {
+        return Err(AppError::Validierung(
+            "Die Objektbezeichnung darf nicht leer sein.".into(),
+        ));
+    }
+    let notizen = opt_text_trim(&input.notizen);
+
+    state.with_conn(|conn| {
+        let objekt_id = if let Some(existing_id) = id {
+            let geaendert = conn.execute(
+                "UPDATE objekte SET bezeichnung = ?1, strasse = ?2, plz = ?3, ort = ?4, notizen = ?5 WHERE id = ?6",
+                params![bez, input.strasse.trim(), input.plz.trim(), input.ort.trim(), notizen, existing_id],
+            )?;
+            if geaendert == 0 {
+                return Err(AppError::NichtGefunden(format!("Objekt ID {}", existing_id)));
+            }
+            existing_id
+        } else {
+            conn.execute(
+                "INSERT INTO objekte (bezeichnung, strasse, plz, ort, notizen) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![bez, input.strasse.trim(), input.plz.trim(), input.ort.trim(), notizen],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        Ok(Objekt {
+            id: objekt_id,
+            bezeichnung: bez.to_string(),
+            strasse: input.strasse.trim().to_string(),
+            plz: input.plz.trim().to_string(),
+            ort: input.ort.trim().to_string(),
+            notizen,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn objekt_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM objekte WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheiten_liste(
+    state: State<'_, AppState>,
+    objekt_id: Option<i64>,
+) -> AppResult<Vec<Einheit>> {
+    state.with_conn(|conn| {
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(Einheit {
+                id: r.get(0)?,
+                objekt_id: r.get(1)?,
+                bezeichnung: r.get(2)?,
+                nutzungsart: r.get(3)?,
+                wohnflaeche_hundertstel: r.get(4)?,
+            })
+        };
+
+        if let Some(oid) = objekt_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+                 FROM einheiten WHERE objekt_id = ?1 ORDER BY bezeichnung, id",
+            )?;
+            let liste = stmt
+                .query_map(params![oid], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(liste)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+                 FROM einheiten ORDER BY objekt_id, bezeichnung, id",
+            )?;
+            let liste = stmt
+                .query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(liste)
+        }
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_speichern(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    input: EinheitInput,
+) -> AppResult<Einheit> {
+    let bez = input.bezeichnung.trim();
+    if bez.is_empty() {
+        return Err(AppError::Validierung(
+            "Die Einheitsbezeichnung darf nicht leer sein.".into(),
+        ));
+    }
+    if !matches!(
+        input.nutzungsart.as_str(),
+        "vermietet" | "eigengenutzt" | "leerstand"
+    ) {
+        return Err(AppError::Validierung(format!(
+            "Ungültige Nutzungsart '{}'",
+            input.nutzungsart
+        )));
+    }
+    if input.wohnflaeche_hundertstel < 0 {
+        return Err(AppError::Validierung(
+            "Die Wohnfläche darf nicht negativ sein.".into(),
+        ));
+    }
+
+    state.with_conn(|conn| {
+        let einheit_id = if let Some(existing_id) = id {
+            let geaendert = conn.execute(
+                "UPDATE einheiten SET objekt_id = ?1, bezeichnung = ?2, nutzungsart = ?3, wohnflaeche_hundertstel = ?4 WHERE id = ?5",
+                params![input.objekt_id, bez, input.nutzungsart, input.wohnflaeche_hundertstel, existing_id],
+            )?;
+            if geaendert == 0 {
+                return Err(AppError::NichtGefunden(format!("Einheit ID {}", existing_id)));
+            }
+            existing_id
+        } else {
+            conn.execute(
+                "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel) VALUES (?1, ?2, ?3, ?4)",
+                params![input.objekt_id, bez, input.nutzungsart, input.wohnflaeche_hundertstel],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        Ok(Einheit {
+            id: einheit_id,
+            objekt_id: input.objekt_id,
+            bezeichnung: bez.to_string(),
+            nutzungsart: input.nutzungsart,
+            wohnflaeche_hundertstel: input.wohnflaeche_hundertstel,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM einheiten WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn flaechen_aufteilung(
+    state: State<'_, AppState>,
+    objekt_id: i64,
+    betrag_cent: Option<i64>,
+) -> AppResult<FlaechenAufteilung> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+             FROM einheiten WHERE objekt_id = ?1 ORDER BY bezeichnung, id",
+        )?;
+        let einheiten = stmt
+            .query_map(params![objekt_id], |r| {
+                Ok(Einheit {
+                    id: r.get(0)?,
+                    objekt_id: r.get(1)?,
+                    bezeichnung: r.get(2)?,
+                    nutzungsart: r.get(3)?,
+                    wohnflaeche_hundertstel: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(flaechen_aufteilung_berechnen(objekt_id, &einheiten, betrag_cent))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_personen_liste(
+    state: State<'_, AppState>,
+    einheit_id: i64,
+) -> AppResult<Vec<EinheitPerson>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, einheit_id, gueltig_ab, anzahl
+             FROM einheit_personen WHERE einheit_id = ?1 ORDER BY gueltig_ab DESC",
+        )?;
+        let liste = stmt
+            .query_map(params![einheit_id], |r| {
+                Ok(EinheitPerson {
+                    id: r.get(0)?,
+                    einheit_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    anzahl: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_person_speichern(
+    state: State<'_, AppState>,
+    input: EinheitPersonInput,
+) -> AppResult<EinheitPerson> {
+    parse_datum(&input.gueltig_ab)?;
+    if input.anzahl < 0 {
+        return Err(AppError::Validierung(
+            "Die Personenzahl darf nicht negativ sein.".into(),
+        ));
+    }
+    state.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(einheit_id, gueltig_ab) DO UPDATE SET anzahl = excluded.anzahl",
+            params![input.einheit_id, input.gueltig_ab.trim(), input.anzahl],
+        )?;
+        let eintrag = conn.query_row(
+            "SELECT id, einheit_id, gueltig_ab, anzahl FROM einheit_personen
+             WHERE einheit_id = ?1 AND gueltig_ab = ?2",
+            params![input.einheit_id, input.gueltig_ab.trim()],
+            |r| {
+                Ok(EinheitPerson {
+                    id: r.get(0)?,
+                    einheit_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    anzahl: r.get(3)?,
+                })
+            },
+        )?;
+        Ok(eintrag)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_person_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM einheit_personen WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Verträge & versionierte Mietkonditionen
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vertraege_liste(state: State<'_, AppState>) -> AppResult<Vec<Vertrag>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, einheit_id, mietername, mitmieter, kontaktdaten, mieter_iban,
+                    vertragsbeginn, vertragsende, kaution_soll_cent,
+                    mietkonto_ab, startsaldo_cent, kaution_erhalten_cent
+             FROM vertraege ORDER BY mietername, id",
+        )?;
+        let liste = stmt
+            .query_map([], |r| {
+                Ok(Vertrag {
+                    id: r.get(0)?,
+                    einheit_id: r.get(1)?,
+                    mietername: r.get(2)?,
+                    mitmieter: r.get(3)?,
+                    kontaktdaten: r.get(4)?,
+                    mieter_iban: r.get(5)?,
+                    vertragsbeginn: r.get(6)?,
+                    vertragsende: r.get(7)?,
+                    kaution_soll_cent: r.get(8)?,
+                    mietkonto_ab: r.get(9)?,
+                    startsaldo_cent: r.get(10)?,
+                    kaution_erhalten_cent: r.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vertrag_speichern(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    input: VertragInput,
+) -> AppResult<Vertrag> {
+    let mieter = input.mietername.trim();
+    if mieter.is_empty() {
+        return Err(AppError::Validierung(
+            "Der Mietername darf nicht leer sein.".into(),
+        ));
+    }
+    parse_datum(&input.vertragsbeginn)?;
+    parse_datum(&input.mietkonto_ab)?;
+    let vertragsende = opt_text_trim(&input.vertragsende);
+    if let Some(ref ende) = vertragsende {
+        parse_datum(ende)?;
+    }
+    if input.kaution_soll_cent < 0 || input.kaution_erhalten_cent < 0 {
+        return Err(AppError::Validierung(
+            "Kautionsbeträge dürfen nicht negativ sein.".into(),
+        ));
+    }
+
+    let mitmieter = opt_text_trim(&input.mitmieter);
+    let kontaktdaten = opt_text_trim(&input.kontaktdaten);
+    let mieter_iban = opt_text_trim(&input.mieter_iban).map(|s| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>()
+    });
+
+    state.with_conn(|conn| {
+        let vertrag_id = if let Some(existing_id) = id {
+            let geaendert = conn.execute(
+                "UPDATE vertraege SET
+                    einheit_id = ?1, mietername = ?2, mitmieter = ?3, kontaktdaten = ?4,
+                    mieter_iban = ?5, vertragsbeginn = ?6, vertragsende = ?7,
+                    kaution_soll_cent = ?8, mietkonto_ab = ?9, startsaldo_cent = ?10,
+                    kaution_erhalten_cent = ?11
+                 WHERE id = ?12",
+                params![
+                    input.einheit_id,
+                    mieter,
+                    mitmieter,
+                    kontaktdaten,
+                    mieter_iban,
+                    input.vertragsbeginn.trim(),
+                    vertragsende,
+                    input.kaution_soll_cent,
+                    input.mietkonto_ab.trim(),
+                    input.startsaldo_cent,
+                    input.kaution_erhalten_cent,
+                    existing_id
+                ],
+            )?;
+            if geaendert == 0 {
+                return Err(AppError::NichtGefunden(format!("Vertrag ID {}", existing_id)));
+            }
+            existing_id
+        } else {
+            conn.execute(
+                "INSERT INTO vertraege (
+                    einheit_id, mietername, mitmieter, kontaktdaten, mieter_iban,
+                    vertragsbeginn, vertragsende, kaution_soll_cent,
+                    mietkonto_ab, startsaldo_cent, kaution_erhalten_cent
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    input.einheit_id,
+                    mieter,
+                    mitmieter,
+                    kontaktdaten,
+                    mieter_iban,
+                    input.vertragsbeginn.trim(),
+                    vertragsende,
+                    input.kaution_soll_cent,
+                    input.mietkonto_ab.trim(),
+                    input.startsaldo_cent,
+                    input.kaution_erhalten_cent,
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        Ok(Vertrag {
+            id: vertrag_id,
+            einheit_id: input.einheit_id,
+            mietername: mieter.to_string(),
+            mitmieter,
+            kontaktdaten,
+            mieter_iban,
+            vertragsbeginn: input.vertragsbeginn.trim().to_string(),
+            vertragsende,
+            kaution_soll_cent: input.kaution_soll_cent,
+            mietkonto_ab: input.mietkonto_ab.trim().to_string(),
+            startsaldo_cent: input.startsaldo_cent,
+            kaution_erhalten_cent: input.kaution_erhalten_cent,
+        })
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn vertrag_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM vertraege WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mietkonditionen_liste(
+    state: State<'_, AppState>,
+    vertrag_id: i64,
+) -> AppResult<Vec<Mietkondition>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
+             FROM mietkonditionen WHERE vertrag_id = ?1 ORDER BY gueltig_ab ASC",
+        )?;
+        let liste = stmt
+            .query_map(params![vertrag_id], |r| {
+                Ok(Mietkondition {
+                    id: r.get(0)?,
+                    vertrag_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    kaltmiete_cent: r.get(3)?,
+                    nk_vorauszahlung_cent: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mietkondition_speichern(
+    state: State<'_, AppState>,
+    input: MietkonditionInput,
+) -> AppResult<Mietkondition> {
+    parse_datum(&input.gueltig_ab)?;
+    if input.kaltmiete_cent < 0 || input.nk_vorauszahlung_cent < 0 {
+        return Err(AppError::Validierung(
+            "Kaltmiete und NK-Vorauszahlung dürfen nicht negativ sein.".into(),
+        ));
+    }
+    state.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO mietkonditionen (vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(vertrag_id, gueltig_ab) DO UPDATE SET
+                kaltmiete_cent = excluded.kaltmiete_cent,
+                nk_vorauszahlung_cent = excluded.nk_vorauszahlung_cent",
+            params![
+                input.vertrag_id,
+                input.gueltig_ab.trim(),
+                input.kaltmiete_cent,
+                input.nk_vorauszahlung_cent
+            ],
+        )?;
+        let eintrag = conn.query_row(
+            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
+             FROM mietkonditionen WHERE vertrag_id = ?1 AND gueltig_ab = ?2",
+            params![input.vertrag_id, input.gueltig_ab.trim()],
+            |r| {
+                Ok(Mietkondition {
+                    id: r.get(0)?,
+                    vertrag_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    kaltmiete_cent: r.get(3)?,
+                    nk_vorauszahlung_cent: r.get(4)?,
+                })
+            },
+        )?;
+        Ok(eintrag)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mietkondition_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM mietkonditionen WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+// ============================================================================
+// Mietkonto (deterministisch in ganzen Cent)
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mietkonto_berechnen(
+    state: State<'_, AppState>,
+    vertrag_id: i64,
+    bis_datum: Option<String>,
+) -> AppResult<MietkontoUebersicht> {
+    let bis = match opt_text_trim(&bis_datum) {
+        Some(d) => parse_datum(&d)?,
+        None => {
+            let heute = Local::now().date_naive();
+            let t = crate::mietkonto::tage_im_monat(heute.year(), heute.month());
+            chrono::NaiveDate::from_ymd_opt(heute.year(), heute.month(), t).unwrap_or(heute)
+        }
+    };
+
+    state.with_conn(|conn| {
+        let (vertrag, einheit_bez, objekt_bez) = conn
+            .query_row(
+                "SELECT v.id, v.einheit_id, v.mietername, v.mitmieter, v.kontaktdaten, v.mieter_iban,
+                        v.vertragsbeginn, v.vertragsende, v.kaution_soll_cent,
+                        v.mietkonto_ab, v.startsaldo_cent, v.kaution_erhalten_cent,
+                        e.bezeichnung, o.bezeichnung
+                 FROM vertraege v
+                 JOIN einheiten e ON e.id = v.einheit_id
+                 JOIN objekte o ON o.id = e.objekt_id
+                 WHERE v.id = ?1",
+                params![vertrag_id],
+                |r| {
+                    Ok((
+                        Vertrag {
+                            id: r.get(0)?,
+                            einheit_id: r.get(1)?,
+                            mietername: r.get(2)?,
+                            mitmieter: r.get(3)?,
+                            kontaktdaten: r.get(4)?,
+                            mieter_iban: r.get(5)?,
+                            vertragsbeginn: r.get(6)?,
+                            vertragsende: r.get(7)?,
+                            kaution_soll_cent: r.get(8)?,
+                            mietkonto_ab: r.get(9)?,
+                            startsaldo_cent: r.get(10)?,
+                            kaution_erhalten_cent: r.get(11)?,
+                        },
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NichtGefunden(format!("Vertrag ID {}", vertrag_id)))?;
+
+        let mut stmt_k = conn.prepare(
+            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
+             FROM mietkonditionen WHERE vertrag_id = ?1 ORDER BY gueltig_ab ASC",
+        )?;
+        let konditionen = stmt_k
+            .query_map(params![vertrag_id], |r| {
+                Ok(Mietkondition {
+                    id: r.get(0)?,
+                    vertrag_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    kaltmiete_cent: r.get(3)?,
+                    nk_vorauszahlung_cent: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt_b = conn.prepare(
+            "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
+                    buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
+                    verwendungszweck, beschreibung, zahlungsdatum,
+                    leistungszeitraum_von, leistungszeitraum_bis,
+                    betrag_brutto_cent, lohnanteil_35a_cent
+             FROM buchungen WHERE vertrag_id = ?1
+             ORDER BY COALESCE(zahlungsdatum, erstellt_am) ASC, id ASC",
+        )?;
+        let buchungen = stmt_b
+            .query_map(params![vertrag_id], buchung_aus_zeile)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rechne_mietkonto(&vertrag, einheit_bez, objekt_bez, &konditionen, &buchungen, bis)
+    })
+}
+
+// ============================================================================
+// Buchungen (Stufe 1: normal bearbeitbar & löschbar) & GiroCode
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn buchungen_liste(
+    state: State<'_, AppState>,
+    filter: Option<BuchungsFilter>,
+) -> AppResult<Vec<Buchung>> {
+    let f = filter.unwrap_or_default();
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
+                    buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
+                    verwendungszweck, beschreibung, zahlungsdatum,
+                    leistungszeitraum_von, leistungszeitraum_bis,
+                    betrag_brutto_cent, lohnanteil_35a_cent
+             FROM buchungen
+             ORDER BY CASE WHEN zahlungsstatus = 'offen' THEN 0 ELSE 1 END,
+                      COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10)) DESC,
+                      id DESC",
+        )?;
+
+        let alle = stmt
+            .query_map([], buchung_aus_zeile)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let such = f
+            .suchtext
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let gefiltert = alle
+            .into_iter()
+            .filter(|b| {
+                if let Some(oid) = f.objekt_id {
+                    if b.objekt_id != oid {
+                        return false;
+                    }
+                }
+                if let Some(eid) = f.einheit_id {
+                    if b.einheit_id != Some(eid) {
+                        return false;
+                    }
+                }
+                if let Some(vid) = f.vertrag_id {
+                    if b.vertrag_id != Some(vid) {
+                        return false;
+                    }
+                }
+                if let Some(ref art) = f.buchungsart {
+                    if !art.is_empty() && &b.buchungsart != art {
+                        return false;
+                    }
+                }
+                if let Some(ref st) = f.zahlungsstatus {
+                    if !st.is_empty() && &b.zahlungsstatus != st {
+                        return false;
+                    }
+                }
+                if let Some(ref ka) = f.kostenart {
+                    if !ka.is_empty() && b.kostenart.as_deref() != Some(ka.as_str()) {
+                        return false;
+                    }
+                }
+                if let Some(jahr) = f.jahr {
+                    let j_str = format!("{:04}", jahr);
+                    let ref_datum = b
+                        .zahlungsdatum
+                        .as_deref()
+                        .or(b.leistungszeitraum_von.as_deref());
+                    if !ref_datum.is_some_and(|d| d.starts_with(&j_str)) {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = such {
+                    let match_text = [
+                        b.aussteller.as_deref(),
+                        b.beschreibung.as_deref(),
+                        b.verwendungszweck.as_deref(),
+                        b.empfaenger_iban.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.to_lowercase().contains(q));
+                    if !match_text {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        Ok(gefiltert)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn buchung_speichern(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    mut input: BuchungInput,
+) -> AppResult<Buchung> {
+    if input.zahlungsstatus == "offen" {
+        input.zahlungsdatum = None;
+    }
+    validiere_buchung_input(&input)?;
+
+    let kostenart = opt_text_trim(&input.kostenart);
+    let aussteller = opt_text_trim(&input.aussteller);
+    let empfaenger_iban = opt_text_trim(&input.empfaenger_iban);
+    let verwendungszweck = opt_text_trim(&input.verwendungszweck);
+    let beschreibung = opt_text_trim(&input.beschreibung);
+    let zahlungsdatum = opt_text_trim(&input.zahlungsdatum);
+    let lz_von = opt_text_trim(&input.leistungszeitraum_von);
+    let lz_bis = opt_text_trim(&input.leistungszeitraum_bis);
+
+    state.with_conn(|conn| {
+        let buchung_id = if let Some(existing_id) = id {
+            let geaendert = conn.execute(
+                "UPDATE buchungen SET
+                    objekt_id = ?1, einheit_id = ?2, vertrag_id = ?3, beleg_id = ?4,
+                    bankumsatz_id = ?5, buchungsart = ?6, zahlungsstatus = ?7, kostenart = ?8,
+                    aussteller = ?9, empfaenger_iban = ?10, verwendungszweck = ?11,
+                    beschreibung = ?12, zahlungsdatum = ?13,
+                    leistungszeitraum_von = ?14, leistungszeitraum_bis = ?15,
+                    betrag_brutto_cent = ?16, lohnanteil_35a_cent = ?17
+                 WHERE id = ?18",
+                params![
+                    input.objekt_id,
+                    input.einheit_id,
+                    input.vertrag_id,
+                    input.beleg_id,
+                    input.bankumsatz_id,
+                    input.buchungsart,
+                    input.zahlungsstatus,
+                    kostenart,
+                    aussteller,
+                    empfaenger_iban,
+                    verwendungszweck,
+                    beschreibung,
+                    zahlungsdatum,
+                    lz_von,
+                    lz_bis,
+                    input.betrag_brutto_cent,
+                    input.lohnanteil_35a_cent,
+                    existing_id,
+                ],
+            )?;
+            if geaendert == 0 {
+                return Err(AppError::NichtGefunden(format!("Buchung ID {}", existing_id)));
+            }
+            existing_id
+        } else {
+            conn.execute(
+                "INSERT INTO buchungen (
+                    objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
+                    buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
+                    verwendungszweck, beschreibung, zahlungsdatum,
+                    leistungszeitraum_von, leistungszeitraum_bis,
+                    betrag_brutto_cent, lohnanteil_35a_cent
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    input.objekt_id,
+                    input.einheit_id,
+                    input.vertrag_id,
+                    input.beleg_id,
+                    input.bankumsatz_id,
+                    input.buchungsart,
+                    input.zahlungsstatus,
+                    kostenart,
+                    aussteller,
+                    empfaenger_iban,
+                    verwendungszweck,
+                    beschreibung,
+                    zahlungsdatum,
+                    lz_von,
+                    lz_bis,
+                    input.betrag_brutto_cent,
+                    input.lohnanteil_35a_cent,
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        buchung_lesen(conn, buchung_id)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn buchung_als_bezahlt_markieren(
+    state: State<'_, AppState>,
+    id: i64,
+    zahlungsdatum: String,
+) -> AppResult<Buchung> {
+    parse_datum(&zahlungsdatum)?;
+    state.with_conn(|conn| {
+        let geaendert = conn.execute(
+            "UPDATE buchungen SET zahlungsstatus = 'bezahlt', zahlungsdatum = ?1 WHERE id = ?2",
+            params![zahlungsdatum.trim(), id],
+        )?;
+        if geaendert == 0 {
+            return Err(AppError::NichtGefunden(format!("Buchung ID {}", id)));
+        }
+        buchung_lesen(conn, id)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn buchung_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state.with_conn(|conn| {
+        conn.execute("DELETE FROM buchungen WHERE id = ?1", params![id])?;
+        Ok(())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn girocode_erzeugen(
+    state: State<'_, AppState>,
+    buchung_id: i64,
+) -> AppResult<GiroCodeErgebnis> {
+    let buchung = state.with_conn(|conn| buchung_lesen(conn, buchung_id))?;
+    let empfaenger = buchung
+        .aussteller
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::Validierung("Für den GiroCode fehlt der Aussteller/Empfängername.".into())
+        })?;
+    let iban = buchung
+        .empfaenger_iban
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::Validierung("Für den GiroCode ist keine Empfänger-IBAN hinterlegt.".into())
+        })?;
+    let verwendungszweck = buchung
+        .verwendungszweck
+        .clone()
+        .or(buchung.beschreibung.clone())
+        .unwrap_or_default();
+
+    girocode::girocode_erzeugen(&GiroCodeInput {
+        empfaenger,
+        iban,
+        betrag_cent: buchung.betrag_brutto_cent,
+        verwendungszweck,
+    })
+}
+
+// ============================================================================
+// Belege, Archiv, Aufteilung & Aussteller-Gedächtnis
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn belege_liste(state: State<'_, AppState>) -> AppResult<Vec<Beleg>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, original_dateiname, relativer_pfad, sha256, mime_type
+             FROM belege ORDER BY id DESC",
+        )?;
+        let liste = stmt
+            .query_map([], |r| {
+                Ok(Beleg {
+                    id: r.get(0)?,
+                    original_dateiname: r.get(1)?,
+                    relativer_pfad: r.get(2)?,
+                    sha256: r.get(3)?,
+                    mime_type: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn beleg_datei_lesen(
+    state: State<'_, AppState>,
+    beleg_id: i64,
+) -> AppResult<BelegDateiInhalt> {
+    let datenordner = state.datenordner()?;
+    state.with_conn(|conn| archiv_datei_lesen(conn, &datenordner, beleg_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn beleg_und_buchungen_speichern(
+    state: State<'_, AppState>,
+    input: BelegUndBuchungenSpeichernInput,
+) -> AppResult<BelegUndBuchungenSpeichernErgebnis> {
+    let datenordner = state.datenordner()?;
+    state.with_conn_mut(|conn| archiv_und_buchen(conn, &datenordner, &input))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn aussteller_gedaechtnis(
+    state: State<'_, AppState>,
+    aussteller: String,
+) -> AppResult<Option<AusstellerGedaechtnis>> {
+    state.with_conn(|conn| aussteller_gedaechtnis_abfragen(conn, &aussteller))
+}
+
+#[cfg(target_os = "windows")]
+fn oeffne_externe_url_os(url: &str) -> AppResult<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op: Vec<u16> = OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file: Vec<u16> = OsStr::new(url)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc <= 32 {
+        return Err(AppError::Intern(
+            "Das Standard-Programm konnte unter Windows nicht geöffnet werden (z. B. kein E-Mail-Programm eingerichtet).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn oeffne_externe_url_os(url: &str) -> AppResult<()> {
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(cmd).arg(url).spawn()?;
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn extern_oeffnen(url: String) -> AppResult<()> {
+    let trimmed = url.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err(AppError::Validierung(
+            "Ungültige Zeichen in der externen URL.".into(),
+        ));
+    }
+    if !trimmed.starts_with("mailto:") && !trimmed.starts_with("https://") {
+        return Err(AppError::Validierung(
+            "Nur 'mailto:'- und 'https://'-Links dürfen extern geöffnet werden.".into(),
+        ));
+    }
+    oeffne_externe_url_os(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beleg_archiv::{
+        beleg_und_buchungen_speichern as archiv_speichern, datei_schreibschutz_setzen,
+    };
+    use crate::db::datenbank_oeffnen_und_migrieren;
+    use crate::models::{BelegArchivBuchungInput, BelegUndBuchungenSpeichernInput};
+    use tempfile::tempdir;
+    use zip::ZipArchive;
+
+    #[test]
+    fn bestand_pruefen_und_zip_export_erkennen_integritaet_und_manipulation() {
+        let dir = tempdir().unwrap();
+        let bestand_dir = dir.path().join("mein_bestand");
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(&bestand_dir).unwrap();
+
+        assert!(bestand_dir.join("NICHT_MANUELL_AENDERN.txt").is_file());
+
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus Ost')", [])
+            .unwrap();
+        let obj_id = conn.last_insert_rowid();
+
+        let quell_pdf = dir.path().join("beleg.pdf");
+        fs::write(&quell_pdf, b"%PDF-1.4 Testinhalt").unwrap();
+
+        let saved = archiv_speichern(
+            &mut conn,
+            &bestand_dir,
+            &BelegUndBuchungenSpeichernInput {
+                quell_pfad: Some(quell_pdf.to_string_lossy().to_string()),
+                datei_base64: None,
+                original_dateiname: "Testbeleg.pdf".into(),
+                mime_type: "application/pdf".into(),
+                belegdatum: Some("2026-04-10".into()),
+                aussteller: "Testfirma".into(),
+                gesamtbetrag_cent: -12000,
+                objekt_id: obj_id,
+                buchungen: vec![BelegArchivBuchungInput {
+                    objekt_id: obj_id,
+                    einheit_id: None,
+                    vertrag_id: None,
+                    buchungsart: "ausgabe".into(),
+                    zahlungsstatus: "bezahlt".into(),
+                    kostenart: Some("instandhaltung".into()),
+                    aussteller: Some("Testfirma".into()),
+                    empfaenger_iban: None,
+                    verwendungszweck: None,
+                    beschreibung: Some("Reparatur".into()),
+                    zahlungsdatum: Some("2026-04-10".into()),
+                    leistungszeitraum_von: Some("2026-04-10".into()),
+                    leistungszeitraum_bis: Some("2026-04-10".into()),
+                    betrag_brutto_cent: -12000,
+                    lohnanteil_35a_cent: 0,
+                }],
+            },
+        )
+        .unwrap();
+
+        // 1. Intakten Bestand prüfen
+        let check1 = bestand_pruefen_intern(&conn, &bestand_dir).unwrap();
+        assert!(check1.alles_ok);
+        assert!(check1.db_integritaet_ok);
+        assert_eq!(check1.belege_gesamt, 1);
+        assert_eq!(check1.belege_ok, 1);
+
+        // 2. Komplett-ZIP exportieren und Inhalt prüfen
+        let zip_pfad = dir.path().join("komplett-backup.zip");
+        let zip_erg = bestand_zip_exportieren_intern(&conn, &bestand_dir, &zip_pfad).unwrap();
+        assert_eq!(zip_erg.anzahl_belege, 1);
+        assert!(zip_erg.groesse_bytes > 0);
+
+        {
+            let f = fs::File::open(&zip_pfad).unwrap();
+            let mut archive = ZipArchive::new(f).unwrap();
+            assert!(archive.by_name("datenbank.sqlite").is_ok());
+            assert!(archive.by_name("NICHT_MANUELL_AENDERN.txt").is_ok());
+            assert!(archive.by_name(&saved.beleg.relativer_pfad).is_ok());
+        }
+
+        // 3. Manipulierte Datei wird von bestand_pruefen erkannt
+        let beleg_voll = bestand_dir.join(&saved.beleg.relativer_pfad);
+        datei_schreibschutz_setzen(&beleg_voll, false).unwrap();
+        fs::write(&beleg_voll, b"MANIPULIERT").unwrap();
+        let check2 = bestand_pruefen_intern(&conn, &bestand_dir).unwrap();
+        assert!(!check2.alles_ok);
+        assert_eq!(check2.geaenderte_belege.len(), 1);
+    }
+}

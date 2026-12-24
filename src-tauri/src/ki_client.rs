@@ -1,0 +1,872 @@
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use base64::Engine;
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::State;
+
+use crate::db::AppState;
+use crate::error::{AppError, AppResult};
+use crate::kostenarten::ist_gueltige_kostenart;
+use crate::settings::api_schluessel_lesen;
+
+// ============================================================================
+// Datenstrukturen für IPC (abgestimmt mit src/types/domain.ts & Abschnitt 7/10)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KiDateiInput {
+    #[serde(default)]
+    pub datei_pfad: Option<String>,
+    #[serde(default)]
+    pub seiten_bilder_base64: Option<Vec<String>>,
+    #[serde(default)]
+    pub pdf_text: Option<String>,
+}
+
+/// Exakt die 10 flachen Felder gemäß Konzept Abschnitt 7.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KiBelegVorschlag {
+    pub aussteller: String,
+    pub rechnungsdatum: Option<String>,
+    pub leistungszeitraum_von: Option<String>,
+    pub leistungszeitraum_bis: Option<String>,
+    pub betrag_brutto_cent: i64,
+    pub lohnanteil_35a_cent: i64,
+    pub kostenart: Option<String>,
+    pub iban: Option<String>,
+    pub verwendungszweck: Option<String>,
+    pub hinweis: Option<String>,
+}
+
+/// KI-Vorausfüllung beim Anlegen eines Mietvertrags (Konzept Abschnitt 10).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KiVertragVorschlag {
+    pub mietername: Option<String>,
+    pub mitmieter: Option<String>,
+    pub kontaktdaten: Option<String>,
+    pub mieter_iban: Option<String>,
+    pub vertragsbeginn: Option<String>,
+    pub vertragsende: Option<String>,
+    pub kaltmiete_cent: Option<i64>,
+    pub nk_vorauszahlung_cent: Option<i64>,
+    pub kaution_soll_cent: Option<i64>,
+    pub hinweis: Option<String>,
+}
+
+// ============================================================================
+// System-Prompts
+// ============================================================================
+
+const BELEG_SYSTEM_PROMPT: &str = r#"Du bist ein präziser Beleg-Ausleseassistent für die deutsche private Immobilienvermietung.
+Analysiere den vorgelegten Beleg (Rechnung, Bescheid, Gutschrift oder Quittung) und antworte AUSSCHLIESSLICH mit einem gültigen JSON-Objekt mit exakt diesen 10 flachen Feldern:
+
+{
+  "aussteller": "Name des Rechnungsstellers / Unternehmens",
+  "rechnungsdatum": "YYYY-MM-DD" oder null,
+  "leistungszeitraum_von": "YYYY-MM-DD" oder null,
+  "leistungszeitraum_bis": "YYYY-MM-DD" oder null,
+  "betrag_brutto_cent": -125000,
+  "lohnanteil_35a_cent": 45000,
+  "kostenart": "schluessel",
+  "iban": "DE..." oder null,
+  "verwendungszweck": "Rechnungs- oder Kundennummer" oder null,
+  "hinweis": null oder kurzer Hinweis auf Unklarheiten
+}
+
+Verbindliche Regeln:
+1. Alle Geldbeträge als GANZZAHL IN CENT (keine Dezimalzahlen, keine Strings!).
+   - Ausgaben / Rechnungen sind NEGATIV (< 0), Gutschriften / Erstattungen POSITIV (> 0).
+2. lohnanteil_35a_cent: ausschließlich ausgewiesene Arbeits-, Fahrt- und Maschinenkosten (brutto) als nicht-negative Ganzzahl in Cent (0, falls keine ausgewiesen). Niemals Materialkosten!
+3. kostenart MUSS exakt einer der folgenden 12 Schlüssel sein:
+   - "grundsteuer"
+   - "wasser_abwasser"
+   - "heizung_warmwasser"
+   - "muell_strassenreinigung"
+   - "reinigung_garten"
+   - "allgemeinstrom"
+   - "schornsteinfeger"
+   - "versicherung"
+   - "sonstige_betriebskosten"
+   - "instandhaltung"
+   - "verwaltung"
+   - "schuldzinsen"
+4. Datumsangaben immer als "YYYY-MM-DD" oder null.
+5. IBAN ohne Leerzeichen in Großbuchstaben oder null.
+6. Bei Unklarheiten (z. B. fehlender §35a-Ausweis oder schwer lesbare Ziffer) dies kurz im Feld "hinweis" vermerken."#;
+
+const VERTRAG_SYSTEM_PROMPT: &str = r#"Du bist ein Assistent zum Vorausfüllen von Stammdaten aus einem deutschen Wohnraummietvertrag.
+Antworte AUSSCHLIESSLICH mit einem gültigen JSON-Objekt mit diesen flachen Feldern:
+
+{
+  "mietername": "Vor- und Nachname des Hauptmieters" oder null,
+  "mitmieter": "Weitere(r) Mieter" oder null,
+  "kontaktdaten": "Telefon / E-Mail" oder null,
+  "mieter_iban": "DE..." oder null,
+  "vertragsbeginn": "YYYY-MM-DD" oder null,
+  "vertragsende": "YYYY-MM-DD" oder null,
+  "kaltmiete_cent": 82000 oder null,
+  "nk_vorauszahlung_cent": 21000 oder null,
+  "kaution_soll_cent": 240000 oder null,
+  "hinweis": null oder kurzer Hinweis auf Unklarheiten/fehlende Angaben
+}
+
+Regeln:
+- Alle Geldbeträge als GANZZAHL IN CENT (>= 0, keine Kommazahlen!).
+- Datumsangaben immer als "YYYY-MM-DD" oder null.
+- Unbefristete Verträge haben "vertragsende": null.
+- IBAN ohne Leerzeichen in Großbuchstaben oder null."#;
+
+// ============================================================================
+// Schlüsselbund & JSON-Bereinigung / Validierung
+// ============================================================================
+
+/// Liest den API-Schlüssel ausschließlich über `settings.rs` / `keyring`.
+pub fn api_schluessel_pruefen_mit<F>(leser: F) -> AppResult<String>
+where
+    F: FnOnce() -> AppResult<Option<String>>,
+{
+    match leser()? {
+        Some(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        _ => Err(AppError::KiFehler(
+            "Kein KI-API-Schlüssel im Schlüsselbund hinterlegt. Bitte in den Einstellungen speichern."
+                .into(),
+        )),
+    }
+}
+
+/// Entfernt optionale Markdown-Codefences (` ```json ... ``` `) oder Begleittext um ein JSON-Objekt.
+pub fn bereinige_json_antwort(roh: &str) -> &str {
+    let mut s = roh.trim();
+
+    if let Some(rest) = s.strip_prefix("```") {
+        // Sprachbezeichnung wie `json` bis zum ersten Zeilenumbruch überspringen
+        if let Some(nl) = rest.find('\n') {
+            s = &rest[nl + 1..];
+        } else {
+            s = rest;
+        }
+        if let Some(ende) = s.rfind("```") {
+            s = &s[..ende];
+        }
+        s = s.trim();
+    }
+
+    if let (Some(start), Some(ende)) = (s.find('{'), s.rfind('}')) {
+        if start <= ende {
+            return &s[start..=ende];
+        }
+    }
+
+    s
+}
+
+fn opt_string_feld(obj: &serde_json::Map<String, Value>, key: &str) -> AppResult<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(t.to_string()))
+            }
+        }
+        Some(andere) => Err(AppError::KiFehler(format!(
+            "Feld '{}' muss ein Text oder null sein (erhalten: {}).",
+            key, andere
+        ))),
+    }
+}
+
+fn opt_datum_feld(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    hinweise: &mut Vec<String>,
+) -> AppResult<Option<String>> {
+    match opt_string_feld(obj, key)? {
+        None => Ok(None),
+        Some(d) => {
+            if NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_ok() {
+                Ok(Some(d))
+            } else {
+                hinweise.push(format!(
+                    "Datumsfeld '{}' ('{}') nicht im Format YYYY-MM-DD — bitte manuell prüfen.",
+                    key, d
+                ));
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn pflicht_i64_feld(obj: &serde_json::Map<String, Value>, key: &str) -> AppResult<i64> {
+    let val = obj.get(key).ok_or_else(|| {
+        AppError::KiFehler(format!("Pflichtfeld '{}' fehlt in der KI-Antwort.", key))
+    })?;
+    val.as_i64().ok_or_else(|| {
+        AppError::KiFehler(format!(
+            "Feld '{}' muss eine Ganzzahl in Cent sein (erhalten: {}).",
+            key, val
+        ))
+    })
+}
+
+fn opt_i64_feld(obj: &serde_json::Map<String, Value>, key: &str) -> AppResult<Option<i64>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val.as_i64().map(Some).ok_or_else(|| {
+            AppError::KiFehler(format!(
+                "Feld '{}' muss eine Ganzzahl in Cent oder null sein (erhalten: {}).",
+                key, val
+            ))
+        }),
+    }
+}
+
+fn normalisiere_iban_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>()
+    })
+    .filter(|s| !s.is_empty())
+}
+
+fn hinweis_zusammenfuehren(basis: Option<String>, zusaetze: Vec<String>) -> Option<String> {
+    let mut teile = Vec::new();
+    if let Some(b) = basis {
+        let t = b.trim();
+        if !t.is_empty() {
+            teile.push(t.to_string());
+        }
+    }
+    for z in zusaetze {
+        let t = z.trim();
+        if !t.is_empty() {
+            teile.push(t.to_string());
+        }
+    }
+    if teile.is_empty() {
+        None
+    } else {
+        Some(teile.join(" | "))
+    }
+}
+
+/// Parst und validiert die 10 flachen Felder der KI-Belegauslesung (Abschnitt 7).
+pub fn parse_und_validiere_beleg_json(roh: &str) -> AppResult<KiBelegVorschlag> {
+    let sauber = bereinige_json_antwort(roh);
+    let val: Value = serde_json::from_str(sauber)
+        .map_err(|e| AppError::KiFehler(format!("Ungültiges KI-JSON: {}", e)))?;
+
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AppError::KiFehler("KI-Antwort ist kein JSON-Objekt.".into()))?;
+
+    let mut hinweise: Vec<String> = Vec::new();
+
+    let aussteller = opt_string_feld(obj, "aussteller")?.unwrap_or_default();
+    if aussteller.is_empty() {
+        hinweise.push("Aussteller konnte nicht eindeutig erkannt werden.".into());
+    }
+
+    let rechnungsdatum = opt_datum_feld(obj, "rechnungsdatum", &mut hinweise)?;
+    let leistungszeitraum_von = opt_datum_feld(obj, "leistungszeitraum_von", &mut hinweise)?;
+    let leistungszeitraum_bis = opt_datum_feld(obj, "leistungszeitraum_bis", &mut hinweise)?;
+
+    let betrag_brutto_cent = pflicht_i64_feld(obj, "betrag_brutto_cent")?;
+    if betrag_brutto_cent == 0 {
+        hinweise.push("Erkannter Gesamtbetrag ist 0,00 € — bitte Betrag prüfen.".into());
+    }
+
+    let lohnanteil_35a_cent = opt_i64_feld(obj, "lohnanteil_35a_cent")?.unwrap_or(0);
+    if lohnanteil_35a_cent < 0 {
+        return Err(AppError::KiFehler(
+            "Feld 'lohnanteil_35a_cent' darf nicht negativ sein.".into(),
+        ));
+    }
+
+    let kostenart_roh = opt_string_feld(obj, "kostenart")?;
+    let kostenart = match kostenart_roh {
+        Some(k) => {
+            let norm = k.to_ascii_lowercase();
+            if ist_gueltige_kostenart(&norm) {
+                Some(norm)
+            } else {
+                hinweise.push(format!(
+                    "Unbekannte Kostenart '{}' vom KI-Modell — bitte manuell aus dem Katalog wählen.",
+                    k
+                ));
+                None
+            }
+        }
+        None => {
+            hinweise.push("Keine Kostenart erkannt — bitte manuell wählen.".into());
+            None
+        }
+    };
+
+    let iban = normalisiere_iban_opt(opt_string_feld(obj, "iban")?);
+    let verwendungszweck = opt_string_feld(obj, "verwendungszweck")?;
+    let modell_hinweis = opt_string_feld(obj, "hinweis")?;
+
+    Ok(KiBelegVorschlag {
+        aussteller,
+        rechnungsdatum,
+        leistungszeitraum_von,
+        leistungszeitraum_bis,
+        betrag_brutto_cent,
+        lohnanteil_35a_cent,
+        kostenart,
+        iban,
+        verwendungszweck,
+        hinweis: hinweis_zusammenfuehren(modell_hinweis, hinweise),
+    })
+}
+
+/// Parst und validiert die KI-Vertragsauslesung (Abschnitt 10).
+pub fn parse_und_validiere_vertrag_json(roh: &str) -> AppResult<KiVertragVorschlag> {
+    let sauber = bereinige_json_antwort(roh);
+    let val: Value = serde_json::from_str(sauber)
+        .map_err(|e| AppError::KiFehler(format!("Ungültiges KI-JSON: {}", e)))?;
+
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AppError::KiFehler("KI-Antwort ist kein JSON-Objekt.".into()))?;
+
+    let mut hinweise: Vec<String> = Vec::new();
+
+    let mietername = opt_string_feld(obj, "mietername")?;
+    let mitmieter = opt_string_feld(obj, "mitmieter")?;
+    let kontaktdaten = opt_string_feld(obj, "kontaktdaten")?;
+    let mieter_iban = normalisiere_iban_opt(opt_string_feld(obj, "mieter_iban")?);
+    let vertragsbeginn = opt_datum_feld(obj, "vertragsbeginn", &mut hinweise)?;
+    let vertragsende = opt_datum_feld(obj, "vertragsende", &mut hinweise)?;
+
+    let kaltmiete_cent = opt_i64_feld(obj, "kaltmiete_cent")?;
+    let nk_vorauszahlung_cent = opt_i64_feld(obj, "nk_vorauszahlung_cent")?;
+    let kaution_soll_cent = opt_i64_feld(obj, "kaution_soll_cent")?;
+
+    for (feld, wert) in [
+        ("kaltmiete_cent", kaltmiete_cent),
+        ("nk_vorauszahlung_cent", nk_vorauszahlung_cent),
+        ("kaution_soll_cent", kaution_soll_cent),
+    ] {
+        if let Some(v) = wert {
+            if v < 0 {
+                return Err(AppError::KiFehler(format!(
+                    "Feld '{}' darf nicht negativ sein.",
+                    feld
+                )));
+            }
+        }
+    }
+
+    let modell_hinweis = opt_string_feld(obj, "hinweis")?;
+
+    Ok(KiVertragVorschlag {
+        mietername,
+        mitmieter,
+        kontaktdaten,
+        mieter_iban,
+        vertragsbeginn,
+        vertragsende,
+        kaltmiete_cent,
+        nk_vorauszahlung_cent,
+        kaution_soll_cent,
+        hinweis: hinweis_zusammenfuehren(modell_hinweis, hinweise),
+    })
+}
+
+// ============================================================================
+// Multimodale Anfrage-Erstellung (Bilder + PDF-Seiten/PDF-Text/PDF-Datei)
+// ============================================================================
+
+fn mime_fuer_bild_pfad(pfad: &Path) -> Option<&'static str> {
+    let ext = pfad
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn als_data_url(eintrag: &str) -> String {
+    let trimmed = eintrag.trim();
+    if trimmed.starts_with("data:") {
+        trimmed.to_string()
+    } else {
+        format!("data:image/png;base64,{}", trimmed)
+    }
+}
+
+/// Einfacher Pure-Rust-Fallback zur Extraktion unkomprimierter Textliterale aus PDF-Dateien,
+/// falls weder gerenderte Seitenbilder noch extrahierter Text mitgegeben wurden.
+fn extrahiere_pdf_text_fallback(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut gesammelt = String::new();
+    let mut in_klammer = false;
+    let mut escaped = false;
+    let mut aktuell = String::new();
+
+    for ch in text.chars() {
+        if !in_klammer {
+            if ch == '(' {
+                in_klammer = true;
+                aktuell.clear();
+            }
+            continue;
+        }
+        if escaped {
+            aktuell.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            ')' => {
+                in_klammer = false;
+                let sauber = aktuell.trim();
+                if sauber.len() >= 2 && sauber.chars().any(|c| c.is_alphanumeric()) {
+                    if !gesammelt.is_empty() {
+                        gesammelt.push(' ');
+                    }
+                    gesammelt.push_str(sauber);
+                    if gesammelt.len() >= 12_000 {
+                        break;
+                    }
+                }
+            }
+            c if !c.is_control() || c == ' ' => aktuell.push(c),
+            _ => {}
+        }
+    }
+    gesammelt
+}
+
+pub fn baue_user_content(input: &KiDateiInput, anweisung: &str) -> AppResult<Vec<Value>> {
+    let mut teile: Vec<Value> = Vec::new();
+    let mut text_block = anweisung.to_string();
+
+    if let Some(ref pdf_t) = input.pdf_text {
+        let trimmed = pdf_t.trim();
+        if !trimmed.is_empty() {
+            text_block.push_str("\n\nExtrahierter PDF-Text:\n");
+            text_block.push_str(&trimmed.chars().take(16_000).collect::<String>());
+        }
+    }
+
+    let mut bild_urls: Vec<String> = Vec::new();
+    if let Some(ref bilder) = input.seiten_bilder_base64 {
+        for b in bilder {
+            if !b.trim().is_empty() {
+                bild_urls.push(als_data_url(b));
+            }
+        }
+    }
+
+    let mut pdf_file_part: Option<Value> = None;
+
+    if bild_urls.is_empty() {
+        if let Some(ref pfad_str) = input.datei_pfad {
+            let trimmed_pfad = pfad_str.trim();
+            if !trimmed_pfad.is_empty() {
+                let pfad = Path::new(trimmed_pfad);
+                let bytes = fs::read(pfad)?;
+                if let Some(mime) = mime_fuer_bild_pfad(pfad) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    bild_urls.push(format!("data:{};base64,{}", mime, b64));
+                } else if pfad
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false)
+                {
+                    if input
+                        .pdf_text
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        let fallback_text = extrahiere_pdf_text_fallback(&bytes);
+                        if !fallback_text.is_empty() {
+                            text_block.push_str("\n\nExtrahierter PDF-Text:\n");
+                            text_block.push_str(&fallback_text);
+                        }
+                    }
+                    let dateiname = pfad
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("dokument.pdf")
+                        .to_string();
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    pdf_file_part = Some(json!({
+                        "type": "file",
+                        "file": {
+                            "filename": dateiname,
+                            "file_data": format!("data:application/pdf;base64,{}", b64)
+                        }
+                    }));
+                } else {
+                    return Err(AppError::Validierung(
+                        "Nicht unterstütztes Dateiformat für die KI-Auslesung (erlaubt: JPEG, PNG, WebP, PDF)."
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let hat_pdf_text = input
+        .pdf_text
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    if bild_urls.is_empty() && pdf_file_part.is_none() && !hat_pdf_text {
+        return Err(AppError::Validierung(
+            "Keine Bild- oder PDF-Daten für die KI-Auslesung übergeben.".into(),
+        ));
+    }
+
+    teile.push(json!({
+        "type": "text",
+        "text": text_block
+    }));
+
+    for url in bild_urls {
+        teile.push(json!({
+            "type": "image_url",
+            "image_url": { "url": url }
+        }));
+    }
+
+    if let Some(file_part) = pdf_file_part {
+        teile.push(file_part);
+    }
+
+    Ok(teile)
+}
+
+// ============================================================================
+// HTTP-Client (ein Aufruf an {base_url}/chat/completions)
+// ============================================================================
+
+async fn sende_chat_completion(
+    base_url: &str,
+    modell: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_content: Vec<Value>,
+) -> AppResult<String> {
+    let sauber_base = base_url.trim().trim_end_matches('/');
+    if !sauber_base.starts_with("http://") && !sauber_base.starts_with("https://") {
+        return Err(AppError::Validierung(
+            "Die KI-Basis-URL muss mit http:// oder https:// beginnen.".into(),
+        ));
+    }
+    let sauber_modell = modell.trim();
+    if sauber_modell.is_empty() {
+        return Err(AppError::Validierung(
+            "In den Einstellungen muss ein KI-Modellname konfiguriert sein.".into(),
+        ));
+    }
+
+    let url = format!("{}/chat/completions", sauber_base);
+    let body = json!({
+        "model": sauber_modell,
+        "temperature": 0.0,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(api_key)
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    let text = resp.text().await?;
+
+    if !status.is_success() {
+        let fehler_detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| text.chars().take(300).collect());
+        return Err(AppError::KiFehler(format!(
+            "KI-API antwortete mit HTTP {}: {}",
+            status.as_u16(),
+            fehler_detail
+        )));
+    }
+
+    let json_resp: Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::KiFehler(format!("Ungültige Antwort der KI-API: {}", e)))?;
+
+    let content = json_resp
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c0| c0.get("message"))
+        .and_then(|m| m.get("content"))
+        .ok_or_else(|| AppError::KiFehler("KI-Antwort enthält kein choices[0].message.content.".into()))?;
+
+    if let Some(s) = content.as_str() {
+        return Ok(s.to_string());
+    }
+
+    if let Some(arr) = content.as_array() {
+        let zusammen: String = arr
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !zusammen.is_empty() {
+            return Ok(zusammen);
+        }
+    }
+
+    Err(AppError::KiFehler(
+        "Unerwartetes Format von message.content in der KI-Antwort.".into(),
+    ))
+}
+
+// ============================================================================
+// Tauri-Commands (keine Archivierung, keine Speicherung!)
+// ============================================================================
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ki_beleg_auslesen(
+    state: State<'_, AppState>,
+    input: KiDateiInput,
+) -> AppResult<KiBelegVorschlag> {
+    let api_key = api_schluessel_pruefen_mit(api_schluessel_lesen)?;
+    let ki_konfig = state.einstellungen_kopie()?.ki_konfiguration;
+    let user_content = baue_user_content(
+        &input,
+        "Bitte lies diesen Beleg aus und liefere exakt das geforderte 10-Felder-JSON.",
+    )?;
+
+    let antwort = sende_chat_completion(
+        &ki_konfig.base_url,
+        &ki_konfig.modell,
+        &api_key,
+        BELEG_SYSTEM_PROMPT,
+        user_content,
+    )
+    .await?;
+
+    parse_und_validiere_beleg_json(&antwort)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ki_vertrag_auslesen(
+    state: State<'_, AppState>,
+    input: KiDateiInput,
+) -> AppResult<KiVertragVorschlag> {
+    let api_key = api_schluessel_pruefen_mit(api_schluessel_lesen)?;
+    let ki_konfig = state.einstellungen_kopie()?.ki_konfiguration;
+    let user_content = baue_user_content(
+        &input,
+        "Bitte lies die Vertragsdaten aus diesem Mietvertrag aus und liefere exakt das geforderte JSON.",
+    )?;
+
+    let antwort = sende_chat_completion(
+        &ki_konfig.base_url,
+        &ki_konfig.modell,
+        &api_key,
+        VERTRAG_SYSTEM_PROMPT,
+        user_content,
+    )
+    .await?;
+
+    parse_und_validiere_vertrag_json(&antwort)
+}
+
+// ============================================================================
+// Unit-Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn json_parsing_mit_markdown_fences_und_10_feldern() {
+        let antwort = r#"Hier ist das Ergebnis:
+```json
+{
+  "aussteller": "Musterfirma GmbH",
+  "rechnungsdatum": "2026-03-15",
+  "leistungszeitraum_von": "2026-01-01",
+  "leistungszeitraum_bis": "2026-12-31",
+  "betrag_brutto_cent": -125000,
+  "lohnanteil_35a_cent": 45000,
+  "kostenart": "instandhaltung",
+  "iban": "DE89 3704 0044 0532 0130 00",
+  "verwendungszweck": "RE-2026-0412",
+  "hinweis": null
+}
+```"#;
+
+        let erg = parse_und_validiere_beleg_json(antwort).unwrap();
+        assert_eq!(erg.aussteller, "Musterfirma GmbH");
+        assert_eq!(erg.rechnungsdatum.as_deref(), Some("2026-03-15"));
+        assert_eq!(erg.leistungszeitraum_von.as_deref(), Some("2026-01-01"));
+        assert_eq!(erg.leistungszeitraum_bis.as_deref(), Some("2026-12-31"));
+        assert_eq!(erg.betrag_brutto_cent, -125_000);
+        assert_eq!(erg.lohnanteil_35a_cent, 45_000);
+        assert_eq!(erg.kostenart.as_deref(), Some("instandhaltung"));
+        assert_eq!(erg.iban.as_deref(), Some("DE89370400440532013000"));
+        assert_eq!(erg.verwendungszweck.as_deref(), Some("RE-2026-0412"));
+        assert_eq!(erg.hinweis, None);
+    }
+
+    #[test]
+    fn unbekannte_kostenart_setzt_fallback_none_und_hinweis() {
+        let antwort = r#"{
+          "aussteller": "Testdienstleister",
+          "rechnungsdatum": "2026-04-01",
+          "leistungszeitraum_von": null,
+          "leistungszeitraum_bis": null,
+          "betrag_brutto_cent": -9900,
+          "lohnanteil_35a_cent": 0,
+          "kostenart": "fantasie_kategorie",
+          "iban": null,
+          "verwendungszweck": null,
+          "hinweis": null
+        }"#;
+
+        let erg = parse_und_validiere_beleg_json(antwort).unwrap();
+        assert_eq!(erg.kostenart, None);
+        assert!(erg
+            .hinweis
+            .as_deref()
+            .unwrap_or("")
+            .contains("fantasie_kategorie"));
+    }
+
+    #[test]
+    fn float_betraege_werden_abgelehnt_und_gutschrift_vorzeichen_erhalten() {
+        let mit_float = r#"{
+          "aussteller": "Test",
+          "rechnungsdatum": "2026-04-01",
+          "leistungszeitraum_von": null,
+          "leistungszeitraum_bis": null,
+          "betrag_brutto_cent": -125.50,
+          "lohnanteil_35a_cent": 0,
+          "kostenart": "instandhaltung",
+          "iban": null,
+          "verwendungszweck": null,
+          "hinweis": null
+        }"#;
+        assert!(matches!(
+            parse_und_validiere_beleg_json(mit_float),
+            Err(AppError::KiFehler(_))
+        ));
+
+        let gutschrift = r#"{
+          "aussteller": "Stadtwerke",
+          "rechnungsdatum": "2026-04-01",
+          "leistungszeitraum_von": "2025-01-01",
+          "leistungszeitraum_bis": "2025-12-31",
+          "betrag_brutto_cent": 18450,
+          "lohnanteil_35a_cent": 0,
+          "kostenart": "wasser_abwasser",
+          "iban": null,
+          "verwendungszweck": "Gutschrift",
+          "hinweis": null
+        }"#;
+        let erg = parse_und_validiere_beleg_json(gutschrift).unwrap();
+        assert_eq!(erg.betrag_brutto_cent, 18_450);
+    }
+
+    #[test]
+    fn vertrag_json_validierung_und_fehlender_api_schluessel() {
+        let fehlend = api_schluessel_pruefen_mit(|| Ok(None));
+        assert!(matches!(fehlend, Err(AppError::KiFehler(_))));
+
+        let leer = api_schluessel_pruefen_mit(|| Ok(Some("   ".into())));
+        assert!(matches!(leer, Err(AppError::KiFehler(_))));
+
+        let vertrag_json = r#"```json
+        {
+          "mietername": "Erika Mustermann",
+          "mitmieter": "Max Mustermann",
+          "kontaktdaten": "erika@beispiel.de",
+          "mieter_iban": "DE44 5001 0517 5407 3249 31",
+          "vertragsbeginn": "2026-05-01",
+          "vertragsende": null,
+          "kaltmiete_cent": 85000,
+          "nk_vorauszahlung_cent": 22000,
+          "kaution_soll_cent": 255000,
+          "hinweis": null
+        }
+        ```"#;
+        let erg = parse_und_validiere_vertrag_json(vertrag_json).unwrap();
+        assert_eq!(erg.mietername.as_deref(), Some("Erika Mustermann"));
+        assert_eq!(erg.mieter_iban.as_deref(), Some("DE44500105175407324931"));
+        assert_eq!(erg.kaltmiete_cent, Some(85_000));
+        assert_eq!(erg.kaution_soll_cent, Some(255_000));
+    }
+
+    #[test]
+    fn user_content_unterstuetzt_bilddatei_und_pdf_fallback() {
+        let dir = tempdir().unwrap();
+        let bild_pfad = dir.path().join("beleg.png");
+        fs::write(&bild_pfad, b"\x89PNG\r\n\x1a\nDummy").unwrap();
+
+        let content = baue_user_content(
+            &KiDateiInput {
+                datei_pfad: Some(bild_pfad.to_string_lossy().to_string()),
+                seiten_bilder_base64: None,
+                pdf_text: None,
+            },
+            "Test",
+        )
+        .unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "image_url");
+
+        let pdf_pfad = dir.path().join("vertrag.pdf");
+        fs::write(&pdf_pfad, b"%PDF-1.4 (Mietvertrag Kaltmiete 800 EUR) Tj").unwrap();
+        let pdf_content = baue_user_content(
+            &KiDateiInput {
+                datei_pfad: Some(pdf_pfad.to_string_lossy().to_string()),
+                seiten_bilder_base64: None,
+                pdf_text: None,
+            },
+            "Test",
+        )
+        .unwrap();
+        assert!(pdf_content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Mietvertrag Kaltmiete"));
+        assert_eq!(pdf_content[1]["type"], "file");
+    }
+}
