@@ -646,7 +646,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
     <div className="w-full space-y-6">
       {!embedded && (
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Bankimport (CSV) &amp; Abgleich
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
@@ -668,9 +668,9 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       )}
 
       {/* Bereich 1: CSV-Import & Spaltenzuordnung */}
-      <section className="card p-5 space-y-5">
+      <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">
+          <h2 className="section-heading">
             1. Bank-CSV einlesen
           </h2>
 
@@ -709,89 +709,88 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
           )}
         </div>
 
-        {/* Datei-Auswahl / Dropzone */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            const file = e.dataTransfer.files?.[0];
-            if (file && !isTauriRuntime()) {
-              void handleBrowserFile(file);
-            }
-          }}
-          className={`rounded-xl border-2 border-dashed p-5 flex flex-wrap items-center justify-between gap-4 ${
-            dragOver
-              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-              : "border-[var(--border-strong)] bg-[var(--bg-subtle)]"
-          }`}
-        >
-          <div className="space-y-1">
-            <div className="text-sm font-medium text-[var(--text-primary)]">
-              {csvDateiName
-                ? `Gewählte Datei: ${csvDateiName}`
-                : "Bank-CSV-Datei wählen (UTF-8 oder Windows-1252)"}
+        <div className="surface-panel divide-y divide-[var(--border-hairline)] overflow-hidden">
+          {/* Datei-Auswahl / Dropzone */}
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              const file = e.dataTransfer.files?.[0];
+              if (file && !isTauriRuntime()) {
+                void handleBrowserFile(file);
+              }
+            }}
+            className={`p-5 flex flex-wrap items-center justify-between gap-4 transition-colors ${
+              dragOver ? "bg-[var(--accent-soft)]" : ""
+            }`}
+          >
+            <div className="space-y-1">
+              <div className="text-sm font-medium text-[var(--text-primary)]">
+                {csvDateiName
+                  ? `Gewählte Datei: ${csvDateiName}`
+                  : "Bank-CSV-Datei wählen (UTF-8 oder Windows-1252)"}
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                Sichere Duplikaterkennung auch bei zwei identischen Zahlungen am selben Tag.
+              </p>
             </div>
-            <p className="text-xs text-[var(--text-muted)]">
-              Sichere Duplikaterkennung auch bei zwei identischen Zahlungen am selben Tag.
-            </p>
-          </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {isTauriRuntime() ? (
-              <button
-                type="button"
-                onClick={() => void handleSelectTauriCsv()}
-                className="btn-primary"
-              >
-                <FolderOpen className="h-4 w-4" />
-                CSV-Datei wählen
-              </button>
-            ) : (
-              <>
-                <label className="btn-primary cursor-pointer">
-                  <Upload className="h-4 w-4" />
-                  CSV-Datei wählen
-                  <input
-                    type="file"
-                    accept=".csv,.txt"
-                    className="hidden"
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (file) void handleBrowserFile(file);
-                      e.target.value = "";
-                    }}
-                  />
-                </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {isTauriRuntime() ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    const demoCsv =
-                      "Buchungstag;Beguenstigter/Zahlungspflichtiger;Kontonummer/IBAN;Verwendungszweck;Betrag\n" +
-                      "02.04.2026;Hannah Weber;DE44500105175407324931;Miete April 2026;1.090,00\n" +
-                      "03.04.2026;Bezirksschornsteinfeger K. Meier;DE12500105170648489890;Kehrgebuehr 2026-118;-118,50\n";
-                    setCsvPfad("demo-bankauszug.csv");
-                    setCsvBrowserInhalt(demoCsv);
-                    setCsvDateiName("demo-bankauszug.csv");
-                    setImportErgebnis(null);
-                    setImportAutoStats(null);
-                    void refreshPreview("demo-bankauszug.csv", demoCsv);
-                  }}
-                  className="btn-secondary"
+                  onClick={() => void handleSelectTauriCsv()}
+                  className="btn-primary"
                 >
-                  Beispiel-CSV laden
+                  <FolderOpen className="h-4 w-4" />
+                  CSV-Datei wählen
                 </button>
-              </>
-            )}
+              ) : (
+                <>
+                  <label className="btn-primary cursor-pointer">
+                    <Upload className="h-4 w-4" />
+                    CSV-Datei wählen
+                    <input
+                      type="file"
+                      accept=".csv,.txt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void handleBrowserFile(file);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const demoCsv =
+                        "Buchungstag;Beguenstigter/Zahlungspflichtiger;Kontonummer/IBAN;Verwendungszweck;Betrag\n" +
+                        "02.04.2026;Hannah Weber;DE44500105175407324931;Miete April 2026;1.090,00\n" +
+                        "03.04.2026;Bezirksschornsteinfeger K. Meier;DE12500105170648489890;Kehrgebuehr 2026-118;-118,50\n";
+                      setCsvPfad("demo-bankauszug.csv");
+                      setCsvBrowserInhalt(demoCsv);
+                      setCsvDateiName("demo-bankauszug.csv");
+                      setImportErgebnis(null);
+                      setImportAutoStats(null);
+                      void refreshPreview("demo-bankauszug.csv", demoCsv);
+                    }}
+                    className="btn-secondary"
+                  >
+                    Beispiel-CSV laden
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-        </div>
 
-        {/* Kontozuordnung & Hintergrund-Abgleich */}
-        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 p-4 space-y-3">
+          {/* Kontozuordnung & Hintergrund-Abgleich */}
+          <div className="p-5 space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
@@ -911,7 +910,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
         {/* Vorschau & Spaltenzuordnung */}
         {vorschau && (
-          <div className="space-y-4 pt-2 border-t border-[var(--border-hairline)]">
+          <div className="space-y-4 p-5">
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
@@ -1147,7 +1146,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
         {/* Import-Ergebnis */}
         {importErgebnis && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 dark:border-emerald-900/70 dark:bg-emerald-950/50 p-4 text-sm text-emerald-950 dark:text-emerald-100 space-y-1">
+          <div className="bg-emerald-50/70 dark:bg-emerald-950/35 p-5 text-sm text-emerald-950 dark:text-emerald-100 space-y-1">
             <div className="flex items-center gap-2 font-semibold">
               <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
               CSV-Import abgeschlossen ({importErgebnis.gesamt_zeilen} Zeilen)
@@ -1177,20 +1176,14 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             )}
           </div>
         )}
-
-        <p className="text-xs text-[var(--text-muted)]">
-          Hinweis: Automatischer Bankabruf (FinTS / Open Banking) ist für eine
-          künftige Ausbaustufe vorgesehen – mit gespeicherten Profilen und
-          Hintergrund-Abgleich lassen sich Exporte bis dahin in einem Schritt
-          verbuchen.
-        </p>
+        </div>
       </section>
 
       {/* Bereich 2: Abgleich importierter Bankumsätze */}
-      <section className="card overflow-hidden">
-        <div className="border-b border-[var(--border-hairline)] px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            <h2 className="section-heading">
               2. Bankumsätze abgleichen ({angezeigteUmsaetze.length})
             </h2>
             <p className="text-xs text-[var(--text-muted)]">
@@ -1198,7 +1191,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
             {statusFilter === "offen" && eindeutigeVorschlaege.length >= 1 && (
               <button
                 type="button"
@@ -1210,24 +1203,28 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                 Alle {eindeutigeVorschlaege.length} eindeutigen Vorschläge übernehmen
               </button>
             )}
-            {(["offen", "zugeordnet", "ignoriert", "alle"] as const).map(
-              (st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`rounded-lg px-3 py-1.5 font-medium capitalize transition-colors ${
-                    statusFilter === st
-                      ? "bg-[var(--accent)] text-[var(--accent-fg)]"
-                      : "bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  {st}
-                </button>
-              ),
-            )}
+            <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
+              {(["offen", "zugeordnet", "ignoriert", "alle"] as const).map(
+                (st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
+                      statusFilter === st
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ),
+              )}
+            </div>
           </div>
         </div>
+
+        <div className="surface-panel overflow-hidden">
 
         {loading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">
@@ -1538,6 +1535,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             })}
           </div>
         )}
+        </div>
       </section>
     </div>
   );

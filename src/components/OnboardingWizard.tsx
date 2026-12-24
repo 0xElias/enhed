@@ -18,6 +18,7 @@ import {
   ki_api_schluessel_speichern,
 } from "../lib/tauri";
 import { formatDatum } from "../lib/format";
+import { WindowTitlebar } from "./WindowTitlebar";
 
 interface OnboardingWizardProps {
   initialEinstellungen: Einstellungen;
@@ -208,8 +209,10 @@ export function OnboardingWizard({
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-      <div className="card w-full max-w-2xl p-8">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <WindowTitlebar title="Enhed einrichten" />
+      <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
+        <div className="card w-full max-w-2xl p-8">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-5">
           <div>
             <h1 className="text-xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
@@ -489,6 +492,7 @@ export function OnboardingWizard({
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

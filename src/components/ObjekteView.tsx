@@ -1161,10 +1161,10 @@ export function ObjekteView({
         </button>
       </div>
 
-      {/* Fixierte Steuerleiste: Tab-Schalter bleibt exakt an derselben Stelle */}
-      <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-3">
+      {/* Einheitliche Underline-Tab-Leiste wie in Belege & Import */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)]">
         <div
-          className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+          className="flex items-center gap-6"
           role="tablist"
           aria-label="Ansicht wählen"
         >
@@ -1173,10 +1173,10 @@ export function ObjekteView({
             role="tab"
             aria-selected={activeTab === "belegung"}
             onClick={() => setActiveTab("belegung")}
-            className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors ${
+            className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
               activeTab === "belegung"
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+                ? "border-[var(--accent)] text-[var(--accent-text)]"
+                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
             Belegung
@@ -1186,10 +1186,10 @@ export function ObjekteView({
             role="tab"
             aria-selected={activeTab === "verwalten"}
             onClick={() => setActiveTab("verwalten")}
-            className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors ${
+            className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
               activeTab === "verwalten"
-                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+                ? "border-[var(--accent)] text-[var(--accent-text)]"
+                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             }`}
           >
             Verwalten
@@ -1197,7 +1197,7 @@ export function ObjekteView({
         </div>
 
         {activeTab === "belegung" ? (
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 pb-2">
             <span className="text-xs text-[var(--text-muted)] tabular-nums">
               {zeitstrahlFenster.zeitraumLabel}
             </span>
@@ -1256,7 +1256,7 @@ export function ObjekteView({
             </div>
           </div>
         ) : (
-          <div className="text-xs text-[var(--text-muted)] tabular-nums">
+          <div className="pb-2 text-xs text-[var(--text-muted)] tabular-nums">
             {objekte.length} {objekte.length === 1 ? "Objekt" : "Objekte"} ·{" "}
             {einheiten.length}{" "}
             {einheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
@@ -1320,13 +1320,11 @@ export function ObjekteView({
               auslaufendeImFenster.length - ohneNachfolgeAnzahl;
 
             return (
-              <section key={obj.id} className="surface-panel overflow-hidden">
-                <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <section key={obj.id} className="space-y-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2.5">
-                      <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                        {obj.bezeichnung}
-                      </h2>
+                      <h2 className="section-heading">{obj.bezeichnung}</h2>
                       {ohneNachfolgeAnzahl > 0 && (
                         <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 dark:border-amber-700/70 dark:bg-amber-950/75 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:text-amber-200 tabular-nums">
                           {ohneNachfolgeAnzahl} Nachmieter gesucht
@@ -1338,7 +1336,7 @@ export function ObjekteView({
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                    <p className="text-xs text-[var(--text-muted)] mt-0.5">
                       {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
                         .filter(Boolean)
                         .join(" · ") || "Keine Adresse hinterlegt"}
@@ -1351,35 +1349,37 @@ export function ObjekteView({
                   </div>
                 </div>
 
-                {objEinheiten.length === 0 ? (
-                  <div className="p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-[var(--text-muted)]">
-                    <span>
-                      Noch keine Einheiten in diesem Objekt angelegt.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTab("verwalten");
-                        openNewEinheit(obj.id);
-                      }}
-                      className="btn-secondary text-xs px-3 py-1.5"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Einheit anlegen
-                    </button>
-                  </div>
-                ) : (
-                  <BelegungsZeitstrahl
-                    einheiten={objEinheiten}
-                    vertraege={vertraege}
-                    konditionenByVertrag={konditionenByVertrag}
-                    fenster={zeitstrahlFenster}
-                    heuteIso={heuteIso}
-                    onOpenVertrag={onOpenVertrag}
-                    onCreateVertragForEinheit={onCreateVertragForEinheit}
-                    onHoverSegment={setTooltip}
-                  />
-                )}
+                <div className="surface-panel overflow-hidden">
+                  {objEinheiten.length === 0 ? (
+                    <div className="p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-[var(--text-muted)]">
+                      <span>
+                        Noch keine Einheiten in diesem Objekt angelegt.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab("verwalten");
+                          openNewEinheit(obj.id);
+                        }}
+                        className="btn-secondary text-xs px-3 py-1.5"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Einheit anlegen
+                      </button>
+                    </div>
+                  ) : (
+                    <BelegungsZeitstrahl
+                      einheiten={objEinheiten}
+                      vertraege={vertraege}
+                      konditionenByVertrag={konditionenByVertrag}
+                      fenster={zeitstrahlFenster}
+                      heuteIso={heuteIso}
+                      onOpenVertrag={onOpenVertrag}
+                      onCreateVertragForEinheit={onCreateVertragForEinheit}
+                      onHoverSegment={setTooltip}
+                    />
+                  )}
+                </div>
               </section>
             );
           })}
@@ -1396,21 +1396,19 @@ export function ObjekteView({
             );
 
             return (
-              <section key={obj.id} className="surface-panel overflow-hidden">
-                {/* Identische Objekt-Kopfzeile wie im Belegungs-Tab */}
-                <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+              <section key={obj.id} className="space-y-2.5">
+                {/* Freistehende Objekt-Kopfzeile über ruhiger Arbeitsfläche */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-baseline gap-2.5">
-                      <h2 className="text-base font-semibold text-[var(--text-primary)]">
-                        {obj.bezeichnung}
-                      </h2>
+                      <h2 className="section-heading">{obj.bezeichnung}</h2>
                       <span className="text-xs text-[var(--text-muted)] tabular-nums">
                         {objEinheiten.length}{" "}
                         {objEinheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
                         {formatWohnflaeche(gesamtFlaeche)}
                       </span>
                     </div>
-                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                    <p className="text-xs text-[var(--text-muted)] mt-0.5">
                       {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
                         .filter(Boolean)
                         .join(" · ") || "Keine Adresse hinterlegt"}
@@ -1447,6 +1445,7 @@ export function ObjekteView({
                   </div>
                 </div>
 
+                <div className="surface-panel overflow-hidden">
                 {/* Einheiten-Raster: einheitliche Spaltenbreiten über alle Objekte */}
                 {objEinheiten.length === 0 ? (
                   <div className="p-5 text-sm text-[var(--text-muted)]">
@@ -1457,7 +1456,7 @@ export function ObjekteView({
                   <div className="overflow-x-auto">
                     <div className="min-w-[920px]">
                       <div
-                        className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 px-4 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
+                        className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
                       >
                         <div>Einheit</div>
                         <div>Aktueller Status</div>
@@ -1615,6 +1614,7 @@ export function ObjekteView({
                     </div>
                   </div>
                 )}
+                </div>
               </section>
             );
           })}

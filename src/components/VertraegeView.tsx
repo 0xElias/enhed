@@ -61,57 +61,6 @@ interface VertraegeViewProps {
   onOpenMietkonto?: (vertragId: number) => void;
 }
 
-function gruppiereVertragsKetten(
-  objVertraege: Vertrag[],
-  einheiten: Einheit[],
-): Vertrag[][] {
-  const einheitName = new Map(einheiten.map((e) => [e.id, e.bezeichnung]));
-  const sortiert = [...objVertraege].sort((a, b) => {
-    const ea = einheitName.get(a.einheit_id) ?? "";
-    const eb = einheitName.get(b.einheit_id) ?? "";
-    const eCmp = ea.localeCompare(eb, "de");
-    if (eCmp !== 0) return eCmp;
-    const dCmp = a.vertragsbeginn.localeCompare(b.vertragsbeginn);
-    return dCmp !== 0 ? dCmp : a.id - b.id;
-  });
-
-  const idsImObjekt = new Set(sortiert.map((v) => v.id));
-  const nextById = new Map<number, Vertrag>();
-  const hatVorgaenger = new Set<number>();
-
-  for (const v of sortiert) {
-    const nach = findeNachfolgeVertrag(v, sortiert);
-    if (nach && idsImObjekt.has(nach.id) && !hatVorgaenger.has(nach.id)) {
-      nextById.set(v.id, nach);
-      hatVorgaenger.add(nach.id);
-    }
-  }
-
-  const ketten: Vertrag[][] = [];
-  const visited = new Set<number>();
-
-  for (const v of sortiert) {
-    if (hatVorgaenger.has(v.id) || visited.has(v.id)) continue;
-    const kette: Vertrag[] = [];
-    let cur: Vertrag | undefined = v;
-    while (cur && !visited.has(cur.id)) {
-      visited.add(cur.id);
-      kette.push(cur);
-      cur = nextById.get(cur.id);
-    }
-    if (kette.length > 0) ketten.push(kette);
-  }
-
-  for (const v of sortiert) {
-    if (!visited.has(v.id)) {
-      visited.add(v.id);
-      ketten.push([v]);
-    }
-  }
-
-  return ketten;
-}
-
 export function VertraegeView({
   focusVertragId = null,
   onFocusVertragHandled,
@@ -166,10 +115,31 @@ export function VertraegeView({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [savingKondition, setSavingKondition] = useState(false);
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
+  const [expandedFolgeIds, setExpandedFolgeIds] = useState<
+    Record<number, boolean>
+  >({});
+  const [statusFilter, setStatusFilter] = useState<
+    "alle" | "uebergang" | "nachmieter"
+  >("alle");
   const [archivOffen, setArchivOffen] = useState(false);
   const cardRefs = useRef<Record<number, HTMLElement | null>>({});
   const loadSeqRef = useRef(0);
   const heuteIso = useMemo(() => getHeuteIso(), []);
+
+  const partnerLinks = useMemo(() => {
+    const nachfolgerById = new Map<number, Vertrag>();
+    const sortiert = [...vertraege].sort((a, b) => {
+      const d = a.vertragsbeginn.localeCompare(b.vertragsbeginn);
+      return d !== 0 ? d : a.id - b.id;
+    });
+    for (const v of sortiert) {
+      const nach = findeNachfolgeVertrag(v, sortiert);
+      if (nach) {
+        nachfolgerById.set(v.id, nach);
+      }
+    }
+    return { nachfolgerById };
+  }, [vertraege]);
 
   useEscapeKey(modalOpen && !saving, () => setModalOpen(false));
   useEscapeKey(kondVertrag !== null && !savingKondition, () =>
@@ -233,6 +203,7 @@ export function VertraegeView({
     if (target.vertragsende && target.vertragsende < heuteIso) {
       setArchivOffen(true);
     }
+    setExpandedFolgeIds((prev) => ({ ...prev, [focusVertragId]: true }));
     setHighlightedId(focusVertragId);
     const timer = window.setTimeout(() => {
       const el = cardRefs.current[focusVertragId];
@@ -584,11 +555,13 @@ export function VertraegeView({
       : null;
 
   return (
-    <div className="w-full space-y-6">
+    <div className="w-full space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[var(--text-primary)]">Mietverträge</h1>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            Mietverträge
+          </h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
             Mietverhältnisse, Stichtags-Startwerte, Kautionen und zeitlich versionierte Mietkonditionen.
           </p>
         </div>
@@ -615,11 +588,11 @@ export function VertraegeView({
       )}
 
       {loading ? (
-        <div className="card p-8 text-center text-sm text-[var(--text-muted)]">
+        <div className="surface-panel p-8 text-center text-sm text-[var(--text-muted)]">
           Verträge werden geladen …
         </div>
       ) : einheiten.length === 0 ? (
-        <div className="card p-10 text-center space-y-2">
+        <div className="surface-panel p-10 text-center space-y-2">
           <FileSignature className="h-10 w-10 text-[var(--text-muted)] mx-auto" />
           <div className="text-base font-semibold text-[var(--text-primary)]">
             Zuerst eine Einheit anlegen
@@ -629,7 +602,7 @@ export function VertraegeView({
           </p>
         </div>
       ) : vertraege.length === 0 ? (
-        <div className="card p-10 text-center space-y-3">
+        <div className="surface-panel p-10 text-center space-y-3">
           <FileSignature className="h-10 w-10 text-[var(--text-muted)] mx-auto" />
           <div className="text-base font-semibold text-[var(--text-primary)]">
             Noch keine Mietverträge erfasst
@@ -652,48 +625,109 @@ export function VertraegeView({
               (v) => v.vertragsende !== null && v.vertragsende < heuteIso,
             );
 
-            const renderVertragCard = (
+            const einheitNameById = new Map(
+              einheiten.map((e) => [e.id, e.bezeichnung]),
+            );
+
+            interface EinheitVertragsGruppe {
+              einheitId: number;
+              einheitName: string;
+              hauptVertrag: Vertrag;
+              folgeVertraege: Vertrag[];
+            }
+
+            const nachEinheitMap = new Map<number, Vertrag[]>();
+            for (const v of laufende) {
+              const bucket = nachEinheitMap.get(v.einheit_id);
+              if (bucket) bucket.push(v);
+              else nachEinheitMap.set(v.einheit_id, [v]);
+            }
+
+            const alleGruppen: EinheitVertragsGruppe[] = Array.from(
+              nachEinheitMap.entries(),
+            )
+              .map(([einhId, list]) => {
+                const sortiert = [...list].sort((a, b) => {
+                  const dCmp = a.vertragsbeginn.localeCompare(b.vertragsbeginn);
+                  return dCmp !== 0 ? dCmp : a.id - b.id;
+                });
+                const aktuellIdx = sortiert.findIndex(
+                  (v) => v.vertragsbeginn <= heuteIso,
+                );
+                const hauptVertrag =
+                  aktuellIdx >= 0 ? sortiert[aktuellIdx] : sortiert[0];
+                const folgeVertraege = sortiert.filter(
+                  (v) => v.id !== hauptVertrag.id,
+                );
+                return {
+                  einheitId: einhId,
+                  einheitName:
+                    einheitNameById.get(einhId) ?? getEinheitLabel(einhId),
+                  hauptVertrag,
+                  folgeVertraege,
+                };
+              })
+              .sort((a, b) => a.einheitName.localeCompare(b.einheitName, "de"));
+
+            const uebergaengeCount = alleGruppen.filter(
+              (g) => g.folgeVertraege.length > 0,
+            ).length;
+            const nachmieterOffenCount = alleGruppen.filter(
+              (g) =>
+                Boolean(g.hauptVertrag.vertragsende) &&
+                g.folgeVertraege.length === 0,
+            ).length;
+
+            const sichtbareGruppen = alleGruppen.filter((g) => {
+              if (statusFilter === "uebergang") {
+                return g.folgeVertraege.length > 0;
+              }
+              if (statusFilter === "nachmieter") {
+                return (
+                  Boolean(g.hauptVertrag.vertragsende) &&
+                  g.folgeVertraege.length === 0
+                );
+              }
+              return true;
+            });
+
+            const renderVertragRow = (
               v: Vertrag,
               istBeendet = false,
-              istNachfolgerInKette = false,
+              hatFolgevertrag = false,
             ) => {
               const aktKond = getAktuelleKondition(v.id);
               const kondCount = (konditionenMap[v.id] ?? []).length;
               const einh = einheiten.find((e) => e.id === v.einheit_id);
-              const nachfolger =
-                !istBeendet && v.vertragsende
-                  ? findeNachfolgeVertrag(v, vertraege)
-                  : null;
+              const nachfolgerOffen =
+                !istBeendet &&
+                Boolean(v.vertragsende) &&
+                !hatFolgevertrag &&
+                !partnerLinks.nachfolgerById.has(v.id);
+
               return (
                 <article
                   key={v.id}
                   ref={(el) => {
                     cardRefs.current[v.id] = el;
                   }}
-                  className={`card p-5 space-y-4 transition-shadow ${
-                    highlightedId === v.id
-                      ? "ring-2 ring-[var(--accent)]/40"
-                      : ""
+                  className={`p-5 space-y-3.5 transition-colors ${
+                    highlightedId === v.id ? "bg-[var(--accent-soft)]/65" : ""
                   }`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="space-y-1.5">
+                    <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-lg font-semibold text-[var(--text-primary)]">
+                        <h3 className="text-base font-semibold text-[var(--text-primary)]">
                           {v.mietername}
                         </h3>
                         <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
                           {einh ? einh.bezeichnung : getEinheitLabel(v.einheit_id)}
                         </span>
-                        {istNachfolgerInKette && (
-                          <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
-                            Folgevertrag ab {formatDatum(v.vertragsbeginn)}
-                          </span>
-                        )}
                         {v.vertragsende && (
                           <span
-                            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                              istBeendet || nachfolger
+                            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums ${
+                              !nachfolgerOffen
                                 ? "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
                                 : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200"
                             }`}
@@ -702,35 +736,28 @@ export function VertraegeView({
                             {formatDatum(v.vertragsende)}
                           </span>
                         )}
-                        {!istBeendet &&
-                          v.vertragsende &&
-                          (nachfolger ? (
-                            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
-                              Nachfolgevertrag: {nachfolger.mietername} ab{" "}
-                              {formatDatum(nachfolger.vertragsbeginn)}
+                        {nachfolgerOffen && (
+                          <span className="inline-flex items-center gap-2">
+                            <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200">
+                              Nachmieter gesucht
                             </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-2">
-                              <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200">
-                                Nachmieter gesucht
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => openNewVertrag(v.einheit_id)}
-                                className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                              >
-                                + Nachfolgevertrag
-                              </button>
-                            </span>
-                          ))}
+                            <button
+                              type="button"
+                              onClick={() => openNewVertrag(v.einheit_id)}
+                              className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                            >
+                              + Nachfolgevertrag
+                            </button>
+                          </span>
+                        )}
                       </div>
-                      <div className="text-[13px] text-[var(--text-secondary)] flex flex-wrap gap-x-4 gap-y-1">
+                      <div className="text-xs text-[var(--text-secondary)] flex flex-wrap gap-x-4 gap-y-1 tabular-nums">
                         <span>
                           Vertragsbeginn: {formatDatum(v.vertragsbeginn)}
                         </span>
                         <span>Mietkonto ab: {formatDatum(v.mietkonto_ab)}</span>
                         {v.mieter_iban && (
-                          <span className="font-mono text-xs">
+                          <span className="font-mono">
                             IBAN: {formatIban(v.mieter_iban)}
                           </span>
                         )}
@@ -738,12 +765,12 @@ export function VertraegeView({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {onOpenMietkonto && (
                         <button
                           type="button"
                           onClick={() => onOpenMietkonto(v.id)}
-                          className="btn-secondary text-xs px-3 py-1.5"
+                          className="btn-secondary text-xs px-2.5 py-1.5"
                         >
                           <Wallet className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                           Mietkonto
@@ -752,15 +779,15 @@ export function VertraegeView({
                       <button
                         type="button"
                         onClick={() => openKonditionenModal(v)}
-                        className="btn-secondary text-xs px-3 py-1.5"
+                        className="btn-secondary text-xs px-2.5 py-1.5"
                       >
                         <History className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        Mietkonditionen ({kondCount})
+                        Konditionen ({kondCount})
                       </button>
                       <button
                         type="button"
                         onClick={() => openEditVertrag(v)}
-                        className="btn-secondary text-xs px-3 py-1.5"
+                        className="btn-secondary text-xs px-2.5 py-1.5"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                         Bearbeiten
@@ -768,7 +795,7 @@ export function VertraegeView({
                       <button
                         type="button"
                         onClick={() => void deleteVertrag(v)}
-                        className="btn-secondary text-xs px-2.5 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                        className="btn-secondary text-xs px-2 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
                         title="Vertrag löschen"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -776,137 +803,293 @@ export function VertraegeView({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2.5 border-t border-[var(--border-hairline)] text-sm tabular-nums">
+                  <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1.5 pt-2.5 border-t border-[var(--border-hairline)] text-xs tabular-nums">
                     <div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        Aktuelle Kaltmiete
-                      </div>
-                      <div className="font-semibold text-[var(--text-primary)]">
+                      <span className="text-[var(--text-muted)]">Kaltmiete </span>
+                      <span className="font-semibold text-[var(--text-primary)]">
                         {aktKond ? formatCent(aktKond.kaltmiete_cent) : "—"}
-                      </div>
+                      </span>
                     </div>
                     <div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        NK-Vorauszahlung
-                      </div>
-                      <div className="font-semibold text-[var(--text-primary)]">
+                      <span className="text-[var(--text-muted)]">NK </span>
+                      <span className="font-semibold text-[var(--text-primary)]">
                         {aktKond
                           ? formatCent(aktKond.nk_vorauszahlung_cent)
                           : "—"}
-                      </div>
+                      </span>
                     </div>
                     <div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        Gesamtmiete / Monat
-                      </div>
-                      <div className="font-bold text-[var(--accent-text)]">
+                      <span className="text-[var(--text-muted)]">Gesamt / Monat </span>
+                      <span className="font-bold text-[var(--accent-text)]">
                         {aktKond
                           ? formatCent(
                               aktKond.kaltmiete_cent +
                                 aktKond.nk_vorauszahlung_cent,
                             )
                           : "—"}
-                      </div>
+                      </span>
                     </div>
                     <div>
-                      <div className="text-xs text-[var(--text-muted)]">
-                        Kaution Soll / Vor Stichtag
-                      </div>
-                      <div className="font-medium text-[var(--text-primary)]">
+                      <span className="text-[var(--text-muted)]">
+                        Kaution Soll / Vor Stichtag{" "}
+                      </span>
+                      <span className="font-medium text-[var(--text-primary)]">
                         {formatCent(v.kaution_soll_cent)} /{" "}
                         <span className="text-[var(--text-secondary)]">
                           {formatCent(v.kaution_erhalten_cent)}
                         </span>
-                      </div>
+                      </span>
                     </div>
                   </div>
                 </article>
               );
             };
 
+            const renderFolgeStrip = (f: Vertrag) => {
+              const aktKond = getAktuelleKondition(f.id);
+              const kondCount = (konditionenMap[f.id] ?? []).length;
+              const isExpanded = Boolean(expandedFolgeIds[f.id]);
+
+              return (
+                <div
+                  key={f.id}
+                  ref={(el) => {
+                    cardRefs.current[f.id] = el;
+                  }}
+                  className={`border-t border-dashed border-[var(--border-strong)]/80 px-5 py-3 transition-colors ${
+                    highlightedId === f.id
+                      ? "bg-[var(--accent-soft)]/55"
+                      : "bg-[var(--bg-subtle)]/75"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                      <span className="text-xs font-medium text-[var(--accent-text)] tabular-nums">
+                        ↳ Folgevertrag ab {formatDatum(f.vertragsbeginn)}
+                      </span>
+                      <span className="text-sm font-semibold text-[var(--text-primary)]">
+                        {f.mietername}
+                      </span>
+                      {aktKond && (
+                        <span className="text-xs font-medium tabular-nums text-[var(--text-secondary)]">
+                          {formatCent(
+                            aktKond.kaltmiete_cent +
+                              aktKond.nk_vorauszahlung_cent,
+                          )}{" "}
+                          / Monat
+                        </span>
+                      )}
+                      {f.vertragsende && (
+                        <span className="text-xs tabular-nums text-[var(--text-muted)]">
+                          Ende: {formatDatum(f.vertragsende)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedFolgeIds((prev) => ({
+                            ...prev,
+                            [f.id]: !prev[f.id],
+                          }))
+                        }
+                        className="btn-ghost text-xs px-2 py-1 text-[var(--text-secondary)]"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                        Details
+                      </button>
+                      {onOpenMietkonto && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenMietkonto(f.id)}
+                          className="btn-secondary text-xs px-2 py-1"
+                        >
+                          <Wallet className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                          Mietkonto
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => openKonditionenModal(f)}
+                        className="btn-secondary text-xs px-2 py-1"
+                      >
+                        <History className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                        Konditionen ({kondCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditVertrag(f)}
+                        className="btn-secondary text-xs px-2 py-1"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Bearbeiten
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteVertrag(f)}
+                        className="btn-secondary text-xs px-2 py-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                        title="Vertrag löschen"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="mt-2.5 pt-2.5 border-t border-[var(--border-hairline)] flex flex-wrap gap-x-5 gap-y-1 text-xs tabular-nums text-[var(--text-secondary)]">
+                      <span>Mietkonto ab: {formatDatum(f.mietkonto_ab)}</span>
+                      {f.mieter_iban && (
+                        <span className="font-mono">
+                          IBAN: {formatIban(f.mieter_iban)}
+                        </span>
+                      )}
+                      {f.kontaktdaten && <span>{f.kontaktdaten}</span>}
+                      <span>
+                        Kaltmiete:{" "}
+                        <strong className="text-[var(--text-primary)]">
+                          {aktKond ? formatCent(aktKond.kaltmiete_cent) : "—"}
+                        </strong>
+                      </span>
+                      <span>
+                        NK:{" "}
+                        <strong className="text-[var(--text-primary)]">
+                          {aktKond
+                            ? formatCent(aktKond.nk_vorauszahlung_cent)
+                            : "—"}
+                        </strong>
+                      </span>
+                      <span>
+                        Kaution Soll / Vor Stichtag:{" "}
+                        <strong className="text-[var(--text-primary)]">
+                          {formatCent(f.kaution_soll_cent)}
+                        </strong>{" "}
+                        / {formatCent(f.kaution_erhalten_cent)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            };
+
             return (
               <>
-                {laufende.length === 0 ? (
-                  <div className="card p-6 text-sm text-[var(--text-secondary)]">
-                    Keine laufenden Mietverträge aktiv.
+                {/* Schlanke Inline-Übersichts- und Filterzeile unterhalb des Seitenkopfs */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 tabular-nums text-[var(--text-secondary)]">
+                    <span>
+                      <strong className="text-[var(--text-primary)]">
+                        {laufende.length}
+                      </strong>{" "}
+                      laufend
+                    </span>
+                    {beendete.length > 0 && (
+                      <span>
+                        ·{" "}
+                        <strong className="text-[var(--text-primary)]">
+                          {beendete.length}
+                        </strong>{" "}
+                        beendet
+                      </span>
+                    )}
+                    {(uebergaengeCount > 0 || nachmieterOffenCount > 0) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                        <button
+                          type="button"
+                          onClick={() => setStatusFilter("alle")}
+                          className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                            statusFilter === "alle"
+                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                          }`}
+                        >
+                          Alle
+                        </button>
+                        {uebergaengeCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStatusFilter((prev) =>
+                                prev === "uebergang" ? "alle" : "uebergang",
+                              )
+                            }
+                            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                              statusFilter === "uebergang"
+                                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                            }`}
+                          >
+                            {uebergaengeCount}{" "}
+                            {uebergaengeCount === 1
+                              ? "Übergang geplant"
+                              : "Übergänge geplant"}
+                          </button>
+                        )}
+                        {nachmieterOffenCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStatusFilter((prev) =>
+                                prev === "nachmieter" ? "alle" : "nachmieter",
+                              )
+                            }
+                            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                              statusFilter === "nachmieter"
+                                ? "bg-amber-100 text-amber-900 dark:bg-amber-950/75 dark:text-amber-200"
+                                : "text-amber-800 dark:text-amber-300 hover:bg-[var(--bg-subtle)]"
+                            }`}
+                          >
+                            {nachmieterOffenCount} Nachmieter offen
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {sichtbareGruppen.length === 0 ? (
+                  <div className="surface-panel p-6 text-sm text-[var(--text-secondary)]">
+                    Keine laufenden Mietverträge in dieser Auswahl.
                   </div>
                 ) : (
                   objekte.map((obj) => {
-                    const objVertraege = laufende.filter((v) => {
-                      const einh = einheiten.find((e) => e.id === v.einheit_id);
+                    const objGruppen = sichtbareGruppen.filter((g) => {
+                      const einh = einheiten.find((e) => e.id === g.einheitId);
                       return einh?.objekt_id === obj.id;
                     });
-                    if (objVertraege.length === 0) return null;
+                    if (objGruppen.length === 0) return null;
                     return (
-                      <section key={obj.id} className="space-y-3">
-                        <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
-                          <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                      <section key={obj.id} className="space-y-2.5">
+                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                          <h2 className="section-heading">
                             {obj.bezeichnung}
                           </h2>
-                          <span className="text-xs text-[var(--text-secondary)]">
+                          <span className="text-xs text-[var(--text-muted)] tabular-nums">
                             {obj.strasse ? `${obj.strasse}, ` : ""}
-                            {obj.plz} {obj.ort} · {objVertraege.length}{" "}
-                            {objVertraege.length === 1
-                              ? "laufender Vertrag"
-                              : "laufende Verträge"}
+                            {obj.plz} {obj.ort} · {objGruppen.length}{" "}
+                            {objGruppen.length === 1
+                              ? "Einheit"
+                              : "Einheiten"}
                           </span>
                         </div>
-                        <div className="grid grid-cols-1 gap-4">
-                          {gruppiereVertragsKetten(objVertraege, einheiten).map(
-                            (kette) => {
-                              if (kette.length === 1) {
-                                return renderVertragCard(kette[0], false);
-                              }
-                              const einh = einheiten.find(
-                                (e) => e.id === kette[0].einheit_id,
-                              );
-                              return (
-                                <div
-                                  key={`kette-${kette.map((item) => item.id).join("-")}`}
-                                  className="space-y-2.5"
-                                >
-                                  <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-[var(--text-secondary)]">
-                                    <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 font-semibold text-[var(--accent-text)]">
-                                      Nahtlose Nachfolge
-                                    </span>
-                                    <span className="font-semibold text-[var(--text-primary)]">
-                                      {einh
-                                        ? einh.bezeichnung
-                                        : getEinheitLabel(kette[0].einheit_id)}
-                                    </span>
-                                    <span className="truncate">
-                                      {kette
-                                        .map((item) => item.mietername)
-                                        .join(" → ")}
-                                    </span>
-                                  </div>
-                                  <div className="relative pl-7 space-y-3">
-                                    <span
-                                      aria-hidden="true"
-                                      className="pointer-events-none absolute left-2.5 top-7 bottom-7 w-px bg-[var(--accent)]/45"
-                                    />
-                                    {kette.map((v, idx) => (
-                                      <div key={v.id} className="relative">
-                                        <span
-                                          aria-hidden="true"
-                                          className="pointer-events-none absolute -left-[18px] top-7 h-px w-[18px] bg-[var(--accent)]/45"
-                                        />
-                                        <span
-                                          aria-hidden="true"
-                                          className={`pointer-events-none absolute -left-[22px] top-[23px] h-2.5 w-2.5 rounded-full border-2 ${
-                                            idx === 0
-                                              ? "border-[var(--accent)] bg-[var(--accent)]"
-                                              : "border-[var(--accent)] bg-[var(--bg-surface)]"
-                                          }`}
-                                        />
-                                        {renderVertragCard(v, false, idx > 0)}
-                                      </div>
-                                    ))}
-                                  </div>
-                                </div>
-                              );
-                            },
-                          )}
+                        <div className="surface-panel divide-y divide-[var(--border-strong)]/70 overflow-hidden">
+                          {objGruppen.map((gruppe) => (
+                            <div key={gruppe.einheitId}>
+                              {renderVertragRow(
+                                gruppe.hauptVertrag,
+                                false,
+                                gruppe.folgeVertraege.length > 0,
+                              )}
+                              {gruppe.folgeVertraege.map((folge) =>
+                                renderFolgeStrip(folge),
+                              )}
+                            </div>
+                          ))}
                         </div>
                       </section>
                     );
@@ -914,11 +1097,11 @@ export function VertraegeView({
                 )}
 
                 {beendete.length > 0 && (
-                  <section className="pt-2 space-y-3">
+                  <section className="pt-2 space-y-2.5">
                     <button
                       type="button"
                       onClick={() => setArchivOffen((prev) => !prev)}
-                      className="flex w-full items-center justify-between rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-3 text-left text-sm font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+                      className="flex w-full items-center justify-between border-b border-[var(--border-hairline)] pb-2.5 text-left text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] transition-colors cursor-pointer"
                     >
                       <span className="inline-flex items-center gap-2">
                         {archivOffen ? (
@@ -928,14 +1111,14 @@ export function VertraegeView({
                         )}
                         Beendete Verträge (Archiv)
                       </span>
-                      <span className="rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-2.5 py-0.5 text-xs font-medium tabular-nums text-[var(--text-secondary)]">
+                      <span className="text-xs font-medium tabular-nums text-[var(--text-muted)]">
                         {beendete.length}
                       </span>
                     </button>
 
                     {archivOffen && (
-                      <div className="grid grid-cols-1 gap-4">
-                        {beendete.map((v) => renderVertragCard(v, true))}
+                      <div className="surface-panel divide-y divide-[var(--border-hairline)] overflow-hidden">
+                        {beendete.map((v) => renderVertragRow(v, true))}
                       </div>
                     )}
                   </section>

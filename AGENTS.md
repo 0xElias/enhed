@@ -9,6 +9,8 @@
 
 ## UI- & Designregeln (Anti-KI-Schablonen & Markencharakter)
 
+> Verbindlicher Detailstandard: siehe [DESIGN.md](DESIGN.md) (`SettingsView.tsx` und `BuchungenView.tsx` als Referenz-Ansichten).
+
 - **Eigene Marke statt Standard-Schablonen:**
   - **Typografie:** `Plus Jakarta Sans Variable` (`--font-sans`) + `IBM Plex Mono` (`--font-mono`), offline/CSP-konform über `@fontsource` gebündelt.
   - **Farbpalette:** Warm Alabaster (`#F6F5F1`) & Nordic Stone (`#EFECE6`) im Light Mode, Obsidian (`#0E0F0E` / `#181A18`) im Dark Mode, mit architektonischem Waldgrün (`#1A4D2E` / `#2EB86A` im Dark Mode) als einziger Marken-Akzentfarbe. **Keine** generischen `teal-*`- oder `slate-*`-Standardflächen.

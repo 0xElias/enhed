@@ -1,7 +1,7 @@
 import type { KostenartInfo, KostenartSchluessel } from "../types/domain";
 
 /**
- * Fester 12er-Kostenartenkatalog (Stufe 1) gemäß Abschnitt 6 des Konzepts.
+ * Fester 12er-Kostenartenkatalog gemäß Abschnitt 6 des Konzepts.
  */
 export const KOSTENARTEN_KATALOG: readonly KostenartInfo[] = [
   {

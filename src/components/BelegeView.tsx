@@ -720,7 +720,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
           const file = e.dataTransfer.files?.[0];
           if (file) void handleFileSelect(file);
         }}
-        className={`card border border-dashed p-5 transition-colors ${
+        className={`rounded-xl border border-dashed bg-[var(--bg-surface)] p-5 transition-colors ${
           dragOver
             ? "border-[var(--accent)] bg-[var(--accent-soft)]"
             : "border-[var(--border-strong)] hover:border-[var(--accent)]"
@@ -763,7 +763,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-2.5">
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
+            <h2 className="section-heading">
               Abgelegte Originalbelege
             </h2>
             <span className="text-xs text-[var(--text-muted)] tabular-nums">
@@ -804,7 +804,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
           </div>
         )}
 
-        <div className="card overflow-hidden">
+        <div className="surface-panel overflow-hidden">
           {loading ? (
             <div className="p-8 text-center text-sm text-[var(--text-secondary)]">
               Belege werden geladen …
@@ -813,7 +813,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead>
-                  <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                     <th className="py-2.5 px-4">
                       <button
                         ref={datumBtnRef}

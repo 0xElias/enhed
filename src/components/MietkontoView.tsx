@@ -680,7 +680,7 @@ export function MietkontoView({
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-sm">
                         <thead>
-                          <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                          <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                             <th className="py-2.5 px-4">Jahr / Monat</th>
                             <th className="py-2.5 px-3">Monate</th>
                             <th className="py-2.5 px-3 text-right">Soll Kalt</th>
@@ -822,7 +822,7 @@ export function MietkontoView({
                         return (
                           <table className="w-full text-left text-sm">
                             <thead>
-                              <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                              <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                                 <th className="py-2.5 px-4">Monat</th>
                                 <th className="py-2.5 px-3">Tage</th>
                                 <th className="py-2.5 px-3 text-right">

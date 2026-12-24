@@ -847,10 +847,10 @@ export function BuchungenView() {
   return (
     <div className="w-full space-y-4">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-[var(--text-primary)]">
+        <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
           Buchungen
         </h1>
-        <p className="text-sm text-[var(--text-secondary)] mt-0.5">
+        <p className="mt-1 text-sm text-[var(--text-secondary)]">
           Alle Einnahmen, Ausgaben, Kautionen und Vorjahres-Abrechnungen – jederzeit bearbeitbar.
         </p>
       </div>
@@ -952,7 +952,7 @@ export function BuchungenView() {
       )}
 
       {/* Buchungsliste */}
-      <div className="card overflow-hidden">
+      <div className="surface-panel overflow-hidden">
         {loading ? (
           <div className="p-8 text-center text-sm text-[var(--text-muted)]">
             Buchungen werden geladen …
@@ -961,7 +961,7 @@ export function BuchungenView() {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
-                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                   <th className="py-2.5 px-4">
                     <button
                       ref={datumBtnRef}

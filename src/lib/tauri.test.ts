@@ -12,7 +12,7 @@ import {
   vertraege_liste,
 } from "./tauri";
 
-describe("tauri.ts Demo-Fallback (Stufe 1)", () => {
+describe("tauri.ts Demo-Fallback", () => {
   it("lädt Beispielbestand und liefert deterministische Mietkonto- & GiroCode-Daten", async () => {
     const status = await beispielbestand_laden("C:\\Demo\\Enhed");
     expect(status.verbunden).toBe(true);

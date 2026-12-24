@@ -75,6 +75,7 @@ import {
   type BankKontoScope,
 } from "../lib/bankMatching";
 import { istBeispielBestandPfad } from "../lib/bestandScope";
+import { APP_FALLBACK_VERSION, getAppVersion } from "../lib/appVersion";
 import {
   type ManuelleUpdatePruefung,
   sucheNachUpdateManuell,
@@ -158,6 +159,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
     useState<ManuelleUpdatePruefung | null>(null);
   const [updatePrueft, setUpdatePrueft] = useState(false);
   const [updateInstalliert, setUpdateInstalliert] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(APP_FALLBACK_VERSION);
   const [savedBadge, setSavedBadge] = useState<Record<string, string>>({});
   const [sectionError, setSectionError] = useState<{
     section: string;
@@ -167,6 +169,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
 
   useEffect(() => {
     void laden();
+    void getAppVersion().then((v) => setAppVersion(v));
     return () => {
       for (const timer of Object.values(timersRef.current)) {
         window.clearTimeout(timer);
@@ -1495,7 +1498,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 <div className="pb-5 flex items-center justify-between gap-4 text-sm">
                   <span className="text-[var(--text-secondary)]">Version</span>
                   <span className="font-mono font-medium text-[var(--text-primary)]">
-                    Enhed v0.1.0 (Stufe 1)
+                    Enhed v{appVersion}
                   </span>
                 </div>
 

@@ -25,6 +25,7 @@ import {
 } from "./lib/bestandScope";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
+import { WindowTitlebar } from "./components/WindowTitlebar";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { DashboardView } from "./components/DashboardView";
 import { SettingsView } from "./components/SettingsView";
@@ -34,8 +35,20 @@ import { MietkontoView } from "./components/MietkontoView";
 import { BelegeImportView } from "./components/BelegeImportView";
 import { BuchungenView } from "./components/BuchungenView";
 
+const SEITEN_TITEL: Record<AppSeite, string> = {
+  dashboard: "Übersicht",
+  objekte: "Objekte & Einheiten",
+  vertraege: "Verträge",
+  mietkonto: "Mietkonto",
+  belege_import: "Belege & Import",
+  buchungen: "Buchungen",
+  einstellungen: "Einstellungen",
+};
+
 export function App() {
-  const [aktiveSeite, setAktiveSeite] = useState<AppSeite>("dashboard");
+  const [history, setHistory] = useState<AppSeite[]>(["dashboard"]);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const aktiveSeite = history[historyIdx] ?? "dashboard";
   const [belegeImportTab, setBelegeImportTab] =
     useState<BelegeImportTab>("belege");
   const [focusVertragId, setFocusVertragId] = useState<number | null>(null);
@@ -106,6 +119,17 @@ export function App() {
     }
   }
 
+  function setAktiveSeite(seite: AppSeite) {
+    setHistory((prev) => {
+      const current = prev[historyIdx];
+      if (current === seite) return prev;
+      const sliced = prev.slice(0, historyIdx + 1);
+      const next = [...sliced, seite];
+      setHistoryIdx(next.length - 1);
+      return next;
+    });
+  }
+
   function navigate(seite: AppSeite, tab?: BelegeImportTab) {
     if (seite === "belege_import" && tab) {
       setBelegeImportTab(tab);
@@ -113,24 +137,35 @@ export function App() {
     setAktiveSeite(seite);
   }
 
+  function handleBack() {
+    setHistoryIdx((idx) => Math.max(0, idx - 1));
+  }
+
+  function handleForward() {
+    setHistoryIdx((idx) => Math.min(history.length - 1, idx + 1));
+  }
+
   if (ladefehler) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-        <div className="card max-w-lg p-6 space-y-3">
-          <h1 className="text-lg font-semibold text-rose-700 dark:text-rose-400">
-            Startfehler in Enhed
-          </h1>
-          <p className="text-sm text-[var(--text-secondary)]">{ladefehler}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setLadefehler(null);
-              void initialisieren();
-            }}
-            className="btn-primary"
-          >
-            Erneut versuchen
-          </button>
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        <WindowTitlebar title="Enhed" />
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div className="card max-w-lg p-6 space-y-3">
+            <h1 className="text-lg font-semibold text-rose-700 dark:text-rose-400">
+              Startfehler in Enhed
+            </h1>
+            <p className="text-sm text-[var(--text-secondary)]">{ladefehler}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setLadefehler(null);
+                void initialisieren();
+              }}
+              className="btn-primary"
+            >
+              Erneut versuchen
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -138,8 +173,11 @@ export function App() {
 
   if (!status || !einstellungen) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-muted)]">
-        Enhed wird geladen…
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        <WindowTitlebar title="Enhed" />
+        <div className="flex flex-1 items-center justify-center text-sm text-[var(--text-muted)]">
+          Enhed wird geladen…
+        </div>
       </div>
     );
   }
@@ -165,8 +203,10 @@ export function App() {
 
   if (status.schreibgeschuetzt) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-        <div className="card max-w-xl p-7 space-y-5 border-amber-300 dark:border-amber-800">
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        <WindowTitlebar title="Enhed" />
+        <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
+          <div className="card max-w-xl p-7 space-y-5 border-amber-300 dark:border-amber-800">
           <div className="flex items-start gap-3.5">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
               <ShieldAlert className="h-5 w-5" />
@@ -217,6 +257,7 @@ export function App() {
           </div>
         </div>
       </div>
+      </div>
     );
   }
 
@@ -264,7 +305,12 @@ export function App() {
   return (
     <Layout
       aktiveSeite={aktiveSeite}
+      seitenTitel={SEITEN_TITEL[aktiveSeite]}
       onNavigate={(seite) => navigate(seite)}
+      canGoBack={historyIdx > 0}
+      canGoForward={historyIdx < history.length - 1}
+      onBack={handleBack}
+      onForward={handleForward}
       status={status}
       fullHeight={aktiveSeite === "mietkonto"}
       istBeispielBestand={istBeispielBestandPfad(
