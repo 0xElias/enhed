@@ -27,9 +27,6 @@ pub struct AppState {
     einstellungen: Mutex<Einstellungen>,
 }
 
-/// Alias für Integrationsmodule, falls `DbState` importiert wird.
-pub type DbState = AppState;
-
 impl AppState {
     pub fn neu(einstellungen: Einstellungen) -> Self {
         Self {
@@ -265,6 +262,7 @@ pub fn datenbank_migrieren_mit_liste(
     // 1. Schreibgeschützte Versionsprüfung VOR jeglichem Schreibzugriff!
     if existierte_mit_inhalt {
         let ro_conn = Connection::open_with_flags(&db_pfad, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ro_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         let aktuelle_version: i32 =
             ro_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if aktuelle_version > ziel_version {
@@ -376,6 +374,7 @@ pub fn sicherung_erstellen(
 
 pub fn pruefe_sicherung_integritaet(pfad: &Path) -> AppResult<()> {
     let ro = Connection::open_with_flags(pfad, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ro.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let mut stmt = ro.prepare("PRAGMA integrity_check")?;
     let zeilen: Vec<String> = stmt
         .query_map([], |row| row.get::<_, String>(0))?

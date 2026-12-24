@@ -154,6 +154,156 @@ export function formatIban(iban: string | null | undefined): string {
 }
 
 /**
+ * Formatiert Benutzereingaben live als IBAN in 4er-Blöcken (max. 34 Zeichen).
+ */
+export function formatIbanInput(eingabe: string): string {
+  const clean = eingabe.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 34);
+  if (!clean) return "";
+  return clean.replace(/(.{4})/g, "$1 ").trim();
+}
+
+export interface IbanPruefung {
+  status: "leer" | "unvollstaendig" | "gueltig" | "ungueltig";
+  meldung: string;
+}
+
+/**
+ * Prüft das IBAN-Format (Länge & Modulo-97-Prüfziffer) für ruhiges Eingabe-Feedback.
+ */
+export function pruefeIban(eingabe: string): IbanPruefung {
+  const norm = eingabe.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  if (!norm) {
+    return { status: "leer", meldung: "" };
+  }
+  if ((norm.length >= 2 && !/^[A-Z]{2}/.test(norm)) || (norm.length === 1 && !/^[A-Z]$/.test(norm))) {
+    return {
+      status: "ungueltig",
+      meldung: "Eine IBAN beginnt mit zwei Länderbuchstaben (z. B. DE).",
+    };
+  }
+  if (norm.startsWith("DE")) {
+    if (norm.length < 22) {
+      return {
+        status: "unvollstaendig",
+        meldung: `Noch ${22 - norm.length} Zeichen (deutsche IBAN: 22 Stellen)`,
+      };
+    }
+    if (norm.length > 22) {
+      return {
+        status: "ungueltig",
+        meldung: "Deutsche IBANs haben genau 22 Zeichen.",
+      };
+    }
+    if (!/^DE\d{20}$/.test(norm)) {
+      return {
+        status: "ungueltig",
+        meldung: "Deutsche IBANs bestehen nach DE aus 20 Ziffern.",
+      };
+    }
+    return isValidIban(norm)
+      ? { status: "gueltig", meldung: "Gültige IBAN (Prüfziffer OK)" }
+      : {
+          status: "ungueltig",
+          meldung: "Prüfziffer ungültig — bitte auf Tippfehler prüfen.",
+        };
+  }
+
+  if (norm.length < 15) {
+    return {
+      status: "unvollstaendig",
+      meldung: "IBAN noch unvollständig",
+    };
+  }
+  return isValidIban(norm)
+    ? { status: "gueltig", meldung: "Gültige IBAN (Prüfziffer OK)" }
+    : {
+        status: "ungueltig",
+        meldung: "Prüfziffer ungültig — bitte auf Tippfehler prüfen.",
+      };
+}
+
+/**
+ * Formatiert deutsche Festnetz- und Mobilnummern sauber mit Vorwahl-Trennung (idempotent).
+ */
+export function formatTelefonDeutsch(
+  eingabe: string,
+  typ: "festnetz" | "mobil" = "festnetz",
+): string {
+  const trimmed = eingabe.trim();
+  if (!trimmed) return "";
+
+  let isIntl = false;
+  let rest = trimmed;
+  if (/^\+49/.test(rest)) {
+    isIntl = true;
+    rest = rest.slice(3).trim();
+  } else if (/^0049/.test(rest)) {
+    isIntl = true;
+    rest = rest.slice(4).trim();
+  }
+
+  if (isIntl) {
+    rest = rest.replace(/^\(0\)\s*/, "").replace(/^0+/, "");
+  } else {
+    rest = rest.replace(/^\(0\)/, "0");
+  }
+
+  const digits = rest.replace(/\D/g, "");
+  if (!digits) return isIntl ? "+49" : "";
+
+  // Prüfe, ob eine explizite Vorwahl-Trennungsposition vorhanden ist
+  const sepMatch = /^([0-9]+)\s*[\/\-\s]\s*([0-9].*)$/.exec(
+    rest.replace(/[()]/g, ""),
+  );
+  const sepPrefixDigits = sepMatch ? sepMatch[1] : null;
+
+  let areaLen: number;
+  if (isIntl) {
+    const looksMobile = /^1[567]/.test(digits);
+    if (
+      sepPrefixDigits &&
+      sepPrefixDigits.length >= 2 &&
+      sepPrefixDigits.length <= 5 &&
+      digits.startsWith(sepPrefixDigits) &&
+      digits.length > sepPrefixDigits.length
+    ) {
+      areaLen = sepPrefixDigits.length;
+    } else if (typ === "mobil" || looksMobile) {
+      areaLen = digits.startsWith("15") && digits.length >= 11 ? 4 : 3;
+    } else if (/^(30|40|69|89)/.test(digits)) {
+      areaLen = 2;
+    } else {
+      areaLen = 3;
+    }
+  } else {
+    const looksMobile = /^01[567]/.test(digits);
+    if (
+      sepPrefixDigits &&
+      sepPrefixDigits.length >= 3 &&
+      sepPrefixDigits.length <= 6 &&
+      digits.startsWith(sepPrefixDigits) &&
+      digits.length > sepPrefixDigits.length
+    ) {
+      areaLen = sepPrefixDigits.length;
+    } else if (typ === "mobil" || looksMobile) {
+      areaLen = digits.startsWith("015") && digits.length >= 12 ? 5 : 4;
+    } else if (/^(030|040|069|089)/.test(digits)) {
+      areaLen = 3;
+    } else {
+      areaLen = 4;
+    }
+  }
+
+  if (digits.length <= areaLen) {
+    return isIntl ? `+49 ${digits}` : digits;
+  }
+
+  const area = digits.slice(0, areaLen);
+  const number = digits.slice(areaLen);
+  return isIntl ? `+49 ${area} ${number}` : `${area} ${number}`;
+}
+
+/**
  * Prüft grob das IBAN-Format inkl. Modulo-97-Prüfsumme.
  */
 export function isValidIban(iban: string): boolean {

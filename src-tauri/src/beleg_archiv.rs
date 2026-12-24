@@ -51,6 +51,32 @@ pub fn normalisiere_ascii_slug(eingabe: &str) -> String {
     let final_slug = begrenzt.trim_matches(|c| c == '-' || c == '_');
     if final_slug.is_empty() {
         "unbekannt".to_string()
+    } else if matches!(
+        final_slug,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    ) {
+        format!("{}-1", final_slug)
     } else {
         final_slug.to_string()
     }
@@ -420,7 +446,9 @@ pub fn beleg_und_buchungen_speichern(
 
     match db_ergebnis {
         Ok(res) => {
-            datei_schreibschutz_setzen(&ziel_pfad, true)?;
+            if let Err(err) = datei_schreibschutz_setzen(&ziel_pfad, true) {
+                crate::error_log::log_fehler("beleg_archiv::schreibschutz", &err.to_string());
+            }
             Ok(res)
         }
         Err(e) => {
@@ -587,6 +615,10 @@ mod tests {
             "ueberpruefung_aeoeuess"
         );
         assert_eq!(normalisiere_ascii_slug("   "), "unbekannt");
+        assert_eq!(normalisiere_ascii_slug("CON"), "con-1");
+        assert_eq!(normalisiere_ascii_slug("nul"), "nul-1");
+        assert_eq!(normalisiere_ascii_slug("COM1"), "com1-1");
+        assert_eq!(normalisiere_ascii_slug("LPT9"), "lpt9-1");
         assert_eq!(betrag_fuer_dateiname(-125_050), "1250-50eur");
     }
 

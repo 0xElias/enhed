@@ -32,7 +32,6 @@ export function OnboardingWizard({
   const [aktuelleEinstellungen, setAktuelleEinstellungen] = useState<Einstellungen>(
     initialEinstellungen,
   );
-  const [bestandName, setBestandName] = useState("Mein Bestand");
   const [ordnerPfad, setOrdnerPfad] = useState(
     initialEinstellungen.datenordner ?? "",
   );
@@ -73,16 +72,11 @@ export function OnboardingWizard({
     setStichtag(geladen.stichtag_standard);
   }
 
-  async function handleNeuenBestandAnlegen() {
-    const zielName = bestandName.trim();
-    if (!zielName) {
-      setFehler("Bitte einen Namen für Ihren Bestand eingeben.");
-      return;
-    }
+  async function handleEigenenBestandStarten() {
     setLaedt(true);
     setFehler(null);
     try {
-      const res = await bestand_neu_anlegen(zielName);
+      const res = await bestand_neu_anlegen("Mein Bestand");
       if (!res.verbunden) {
         setFehler(res.fehler ?? "Bestand konnte nicht angelegt werden.");
         return;
@@ -134,17 +128,13 @@ export function OnboardingWizard({
     setLaedt(true);
     setFehler(null);
     try {
-      const res = await beispielbestand_laden(ordnerPfad.trim() || null);
+      const res = await beispielbestand_laden(null);
       if (!res.verbunden) {
         setFehler(res.fehler ?? "Beispielbestand konnte nicht geladen werden.");
         return;
       }
-      if (res.datenordner) {
-        setOrdnerPfad(res.datenordner);
-      }
-      setStatus(res);
-      await syncEinstellungenNachSchritt1();
-      setSchritt(2);
+      const geladen = await einstellungen_laden();
+      onComplete(res, geladen);
     } catch (err) {
       setFehler(
         err instanceof Error
@@ -255,41 +245,39 @@ export function OnboardingWizard({
           <div className="mt-6 space-y-5">
             <div>
               <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                1. Bestand anlegen oder auswählen
+                1. Mit Enhed starten
               </h2>
               <p className="mt-1 text-sm text-[var(--text-secondary)]">
                 Alle Datenbankdateien, Originalbelege und Sicherungen werden
-                lokal und geschützt in Ihrem Benutzer-App-Ordner (
-                <code className="text-xs">%LOCALAPPDATA%\Enhed\bestaende</code>
-                ) abgelegt – strikt getrennt von den Programmdateien.
+                automatisch lokal in Ihrem Benutzerordner abgelegt – ohne
+                Ordner-Einrichtung.
               </p>
             </div>
 
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3">
-              <label className="block text-sm font-medium text-[var(--text-primary)]">
-                Neuen Bestand anlegen
-              </label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="text"
-                  value={bestandName}
-                  onChange={(e) => setBestandName(e.target.value)}
-                  placeholder="z. B. Mein Bestand"
-                  className="input-field"
-                />
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-5 space-y-3">
+              <div>
+                <div className="text-sm font-semibold text-[var(--text-primary)]">
+                  Eigener Bestand
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                  Legt Ihre eigene lokale Datenbank automatisch im
+                  Standard-Datenordner an.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={handleNeuenBestandAnlegen}
-                  disabled={laedt || !bestandName.trim()}
-                  className="btn-primary shrink-0"
+                  onClick={handleEigenenBestandStarten}
+                  disabled={laedt}
+                  className="btn-primary"
                 >
-                  Neuen Bestand anlegen
+                  Mit eigenem Bestand starten
                   <ArrowRight className="h-4 w-4" />
                 </button>
               </div>
             </div>
 
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] p-4">
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] p-5">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-text)]">
@@ -297,8 +285,8 @@ export function OnboardingWizard({
                     Erst einmal gefahrlos ausprobieren?
                   </div>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Lädt ein realistisches Beispielobjekt mit Mietverträgen,
-                    Belegen, GiroCode und Bankumsätzen.
+                    Öffnet direkt den fertig ausgefüllten Beispielbestand –
+                    später mit einem Klick in Ihren eigenen Bestand wechseln.
                   </p>
                 </div>
                 <button
@@ -307,7 +295,7 @@ export function OnboardingWizard({
                   disabled={laedt}
                   className="btn-secondary shrink-0"
                 >
-                  Beispielbestand laden
+                  Beispiel ansehen
                 </button>
               </div>
             </div>

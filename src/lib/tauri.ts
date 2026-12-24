@@ -1658,6 +1658,19 @@ export async function extern_oeffnen(url: string): Promise<void> {
   }
 }
 
+export async function frontend_fehler_loggen(
+  quelle: string,
+  fehlertyp: string,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke<void>("frontend_fehler_loggen", { quelle, fehlertyp });
+    } catch {
+      // Best-effort Logging
+    }
+  }
+}
+
 export async function bankumsatz_ignorieren(
   bankumsatzId: number,
 ): Promise<Bankumsatz> {
@@ -1682,6 +1695,20 @@ export async function bankumsatz_status_zuruecksetzen(
   }
   const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
   if (!u) throw new Error("Bankumsatz nicht gefunden");
+
+  demoStore.buchungen = demoStore.buchungen
+    .filter((b) => !(b.bankumsatz_id === bankumsatzId && b.beleg_id === null))
+    .map((b) =>
+      b.bankumsatz_id === bankumsatzId
+        ? {
+            ...b,
+            zahlungsstatus: "offen",
+            zahlungsdatum: null,
+            bankumsatz_id: null,
+          }
+        : b,
+    );
+
   u.status = "offen";
   return { ...u };
 }

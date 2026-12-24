@@ -1,6 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, Mail, Printer, Settings2, X } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  FileText,
+  Mail,
+  Printer,
+  Settings2,
+  X,
+} from "lucide-react";
 import type { MietkontoUebersicht, VermieterAbsender } from "../types/domain";
 import {
   formatCent,
@@ -9,14 +18,20 @@ import {
   getHeuteIso,
 } from "../lib/format";
 import {
+  type EmailClientModus,
   type ErinnerungsStufe,
   addDaysIso,
+  buildEmailComposeUrl,
   buildZahlungserinnerungBetreff,
   buildZahlungserinnerungText,
   extractEmailFromKontakt,
   formatEmpfaengerName,
+  getAbsenderKontaktZeile,
+  getAbsenderVollerName,
   hasAbsenderDetails,
+  loadEmailClientModus,
   loadVermieterAbsender,
+  saveEmailClientModus,
 } from "../lib/absender";
 import { extern_oeffnen } from "../lib/tauri";
 
@@ -47,7 +62,10 @@ export function buildBriefPrintHtml(params: {
   const heuteIso = params.heuteIso ?? getHeuteIso();
   const rueckstandCent = Math.abs(Math.min(0, mietkonto.aktueller_saldo_cent));
 
-  const absenderZeile = [absender.name, absender.strasse, absender.plz_ort]
+  const vollerName = getAbsenderVollerName(absender);
+  const kontaktZeile = getAbsenderKontaktZeile(absender);
+
+  const absenderZeile = [vollerName, absender.strasse, absender.plz_ort]
     .filter(Boolean)
     .join(" · ");
 
@@ -56,20 +74,27 @@ export function buildBriefPrintHtml(params: {
     mietkonto.vertrag.mitmieter,
   );
 
-  const absenderBlockHtml = [
-    absender.name
-      ? `<strong>${escapeHtml(absender.name)}</strong>`
-      : `<strong>Vermieter / Verwaltung</strong>`,
+  const absenderLines = [
+    vollerName
+      ? `<strong>${escapeHtml(vollerName)}</strong>`
+      : `<strong>Vermieter</strong>`,
     absender.strasse ? escapeHtml(absender.strasse) : "",
     absender.plz_ort ? escapeHtml(absender.plz_ort) : "",
-    absender.kontakt ? escapeHtml(absender.kontakt) : "",
-  ]
-    .filter(Boolean)
-    .join("<br/>");
+    kontaktZeile ? escapeHtml(kontaktZeile) : "",
+  ].filter(Boolean);
 
   const ibanAnzeige = absender.iban.trim()
     ? formatIban(absender.iban)
     : "Siehe Mietvertrag";
+
+  const footerLeft = [
+    vollerName,
+    absender.strasse,
+    absender.plz_ort,
+    kontaktZeile,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return `<!doctype html>
 <html lang="de">
@@ -88,7 +113,7 @@ export function buildBriefPrintHtml(params: {
     margin: 0;
     padding: 0;
     background: #ffffff;
-    color: #141413;
+    color: #18181b;
     font-family: "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
@@ -97,55 +122,48 @@ export function buildBriefPrintHtml(params: {
     position: relative;
     width: 210mm;
     min-height: 297mm;
-    padding: 18mm 20mm 18mm 25mm;
+    padding: 20mm 20mm 18mm 25mm;
     display: flex;
     flex-direction: column;
   }
-  /* Dezente Falzmarken nach DIN 5008 Form B (links 4mm) */
+  /* Dezente Falzmarken nach DIN 5008 Form B */
   .fold-mark {
     position: absolute;
-    left: 4mm;
-    width: 4mm;
-    height: 0.4pt;
-    background: #b8b4aa;
+    left: 5mm;
+    width: 3.5mm;
+    height: 0.35pt;
+    background: #b5b5b5;
   }
   .fold-top { top: 105mm; }
-  .fold-mid { top: 148.5mm; width: 6mm; }
+  .fold-mid { top: 148.5mm; width: 5mm; }
   .fold-bot { top: 210mm; }
 
   .letterhead {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    padding-bottom: 5mm;
-    border-bottom: 1.5pt solid #1A4D2E;
+    justify-content: flex-end;
+    padding-bottom: 4mm;
+    border-bottom: 0.5pt solid #d4d4d4;
     margin-bottom: 8mm;
-  }
-  .brand-mark {
-    font-size: 9pt;
-    font-weight: 600;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: #1A4D2E;
   }
   .sender-head {
     text-align: right;
-    font-size: 9.5pt;
+    font-size: 9pt;
     line-height: 1.45;
-    color: #46443e;
+    color: #52525b;
   }
   .sender-head strong {
-    color: #141413;
-    font-size: 10.5pt;
+    color: #18181b;
+    font-size: 10pt;
+    font-weight: 600;
   }
 
   .address-info-row {
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
-    gap: 12mm;
-    min-height: 40mm;
-    margin-bottom: 10mm;
+    gap: 14mm;
+    min-height: 42mm;
+    margin-bottom: 12mm;
   }
   .address-window {
     width: 85mm;
@@ -153,81 +171,72 @@ export function buildBriefPrintHtml(params: {
   }
   .return-zone {
     font-size: 7.5pt;
-    color: #5c5a52;
-    border-bottom: 0.5pt solid #c9c4b8;
+    color: #52525b;
+    border-bottom: 0.4pt solid #a1a1aa;
     padding-bottom: 2px;
-    margin-bottom: 4mm;
+    margin-bottom: 4.5mm;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .recipient {
     font-size: 10.5pt;
-    line-height: 1.45;
-    color: #141413;
+    line-height: 1.48;
+    color: #18181b;
   }
-  .info-box {
-    width: 66mm;
-    background: #f6f5f1;
-    border: 0.75pt solid #e0dcd2;
-    border-radius: 4px;
-    padding: 3.5mm 4mm;
+
+  .info-block {
+    width: 68mm;
+    padding-top: 2mm;
     font-size: 8.5pt;
-    line-height: 1.5;
+    line-height: 1.65;
   }
   .info-row {
     display: flex;
     justify-content: space-between;
-    gap: 6px;
+    gap: 8px;
   }
   .info-label {
-    color: #5c5a52;
+    color: #52525b;
   }
   .info-val {
     font-weight: 600;
-    color: #141413;
+    color: #18181b;
     font-variant-numeric: tabular-nums;
     text-align: right;
   }
 
   .subject {
-    font-size: 12.5pt;
+    font-size: 11.5pt;
     font-weight: 700;
-    color: #141413;
+    color: #18181b;
     margin: 0 0 6mm 0;
   }
   .body {
     white-space: pre-wrap;
     font-size: 10.5pt;
-    line-height: 1.58;
-    color: #1f1e1b;
+    line-height: 1.55;
+    color: #27272a;
   }
-  .payment-box {
-    margin-top: 7mm;
-    border: 0.75pt solid #d1ccc0;
-    border-left: 2.5pt solid #1A4D2E;
-    background: #faf9f6;
-    border-radius: 4px;
-    padding: 3.5mm 4.5mm;
-    font-size: 9pt;
-    display: grid;
-    grid-template-columns: 38mm 1fr;
-    row-gap: 2mm;
-    column-gap: 4mm;
-  }
-  .pay-k { color: #5c5a52; }
-  .pay-v { font-weight: 600; color: #141413; font-variant-numeric: tabular-nums; }
-  .pay-mono { font-family: "IBM Plex Mono", Consolas, monospace; font-size: 8.8pt; }
 
   .footer {
     margin-top: auto;
     padding-top: 4mm;
-    border-top: 0.5pt solid #e0dcd2;
+    border-top: 0.5pt solid #d4d4d4;
     display: flex;
     justify-content: space-between;
-    font-size: 8pt;
-    color: #6b685f;
+    gap: 8mm;
+    font-size: 7.8pt;
+    line-height: 1.45;
+    color: #52525b;
     font-variant-numeric: tabular-nums;
+  }
+  .footer-right {
+    text-align: right;
+    white-space: nowrap;
+  }
+  .mono {
+    font-family: "IBM Plex Mono", Consolas, monospace;
   }
 </style>
 </head>
@@ -238,8 +247,7 @@ export function buildBriefPrintHtml(params: {
     <div class="fold-mark fold-bot"></div>
 
     <div class="letterhead">
-      <div class="brand-mark">Mietverwaltung</div>
-      <div class="sender-head">${absenderBlockHtml}</div>
+      <div class="sender-head">${absenderLines.join("<br/>")}</div>
     </div>
 
     <div class="address-info-row">
@@ -252,7 +260,7 @@ export function buildBriefPrintHtml(params: {
         </div>
       </div>
 
-      <div class="info-box">
+      <div class="info-block">
         <div class="info-row"><span class="info-label">Datum</span><span class="info-val">${escapeHtml(formatDatum(heuteIso))}</span></div>
         <div class="info-row"><span class="info-label">Mietobjekt</span><span class="info-val">${escapeHtml(mietkonto.objekt_bezeichnung)}</span></div>
         <div class="info-row"><span class="info-label">Einheit</span><span class="info-val">${escapeHtml(mietkonto.einheit_bezeichnung)}</span></div>
@@ -264,16 +272,15 @@ export function buildBriefPrintHtml(params: {
     <h1 class="subject">${escapeHtml(betreff)}</h1>
     <div class="body">${escapeHtml(nachricht)}</div>
 
-    <div class="payment-box">
-      <span class="pay-k">Zahlungsempfänger</span><span class="pay-v">${escapeHtml(absender.name || "Vermieter")}</span>
-      <span class="pay-k">IBAN</span><span class="pay-v pay-mono">${escapeHtml(ibanAnzeige)}</span>
-      <span class="pay-k">Offener Betrag</span><span class="pay-v">${escapeHtml(formatCent(rueckstandCent))} (bis ${escapeHtml(formatDatum(fristIso))})</span>
-      <span class="pay-k">Verwendungszweck</span><span class="pay-v">Miete ${escapeHtml(mietkonto.einheit_bezeichnung)}</span>
-    </div>
-
     <div class="footer">
-      <span>${escapeHtml(absenderZeile || "Mietverwaltung")}</span>
-      <span>Stand Mietkonto: ${escapeHtml(formatDatum(heuteIso))} · Rückstand ${escapeHtml(formatCent(rueckstandCent))}</span>
+      <div>
+        <div>${escapeHtml(footerLeft || "Private Vermietung")}</div>
+        <div>Bankverbindung: <span class="mono">${escapeHtml(ibanAnzeige)}</span></div>
+      </div>
+      <div class="footer-right">
+        <div>Stand Mietkonto: ${escapeHtml(formatDatum(heuteIso))}</div>
+        <div>Offener Betrag: ${escapeHtml(formatCent(rueckstandCent))}</div>
+      </div>
     </div>
   </div>
 </body>
@@ -289,6 +296,7 @@ export function ZahlungserinnerungModal({
   const heuteIso = getHeuteIso();
   const absender = loadVermieterAbsender();
 
+  const [ansicht, setAnsicht] = useState<"entwurf" | "vorschau">("entwurf");
   const [stufe, setStufe] = useState<ErinnerungsStufe>("erinnerung");
   const [fristIso, setFristIso] = useState<string>(() =>
     addDaysIso(heuteIso, 10),
@@ -296,14 +304,19 @@ export function ZahlungserinnerungModal({
   const [empfaengerEmail, setEmpfaengerEmail] = useState("");
   const [betreff, setBetreff] = useState("");
   const [nachricht, setNachricht] = useState("");
+  const [emailModus, setEmailModus] = useState<EmailClientModus>(() =>
+    loadEmailClientModus(),
+  );
   const [copied, setCopied] = useState(false);
   const [emailOpened, setEmailOpened] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
+  const [printHinweis, setPrintHinweis] = useState(false);
 
   useEffect(() => {
     if (!open || !mietkonto) return;
     const defaultFrist = addDaysIso(getHeuteIso(), 10);
     const loadedAbsender = loadVermieterAbsender();
+    setAnsicht("entwurf");
     setStufe("erinnerung");
     setFristIso(defaultFrist);
     setEmpfaengerEmail(
@@ -318,9 +331,11 @@ export function ZahlungserinnerungModal({
         loadedAbsender,
       ),
     );
+    setEmailModus(loadEmailClientModus());
     setCopied(false);
     setEmailOpened(false);
     setEmailError(null);
+    setPrintHinweis(false);
   }, [open, mietkonto]);
 
   useEffect(() => {
@@ -334,6 +349,18 @@ export function ZahlungserinnerungModal({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+
+  const printHtml = useMemo(() => {
+    if (!mietkonto) return "";
+    return buildBriefPrintHtml({
+      absender: loadVermieterAbsender(),
+      mietkonto,
+      betreff,
+      nachricht,
+      fristIso,
+      heuteIso: getHeuteIso(),
+    });
+  }, [mietkonto, betreff, nachricht, fristIso]);
 
   if (!open || !mietkonto) return null;
 
@@ -366,12 +393,20 @@ export function ZahlungserinnerungModal({
     );
   }
 
-  async function handleOpenEmail() {
+  function handleEmailModusChange(next: EmailClientModus) {
+    setEmailModus(next);
+    saveEmailClientModus(next);
     setEmailError(null);
-    const to = encodeURIComponent(empfaengerEmail.trim());
-    const subject = encodeURIComponent(betreff);
-    const body = encodeURIComponent(nachricht);
-    const href = `mailto:${to}?subject=${subject}&body=${body}`;
+  }
+
+  async function handleOpenEmail(overrideModus?: EmailClientModus) {
+    setEmailError(null);
+    const activeModus = overrideModus ?? emailModus;
+    const href = buildEmailComposeUrl(activeModus, {
+      to: empfaengerEmail,
+      subject: betreff,
+      body: nachricht,
+    });
     try {
       await extern_oeffnen(href);
       setEmailOpened(true);
@@ -380,7 +415,7 @@ export function ZahlungserinnerungModal({
       setEmailError(
         err instanceof Error
           ? err.message
-          : "Standard-E-Mail-Programm konnte nicht geöffnet werden. Nutzen Sie alternativ „Text kopieren“.",
+          : "Standard-E-Mail-Programm konnte nicht geöffnet werden.",
       );
     }
   }
@@ -396,15 +431,8 @@ export function ZahlungserinnerungModal({
   }
 
   function handlePrintLetter() {
-    if (!mietkonto) return;
-    const html = buildBriefPrintHtml({
-      absender: loadVermieterAbsender(),
-      mietkonto,
-      betreff,
-      nachricht,
-      fristIso,
-      heuteIso: getHeuteIso(),
-    });
+    if (!mietkonto || !printHtml) return;
+    setPrintHinweis(true);
 
     const iframe = document.createElement("iframe");
     iframe.style.position = "fixed";
@@ -418,17 +446,26 @@ export function ZahlungserinnerungModal({
     const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
     if (doc) {
       doc.open();
-      doc.write(html);
+      doc.write(printHtml);
       doc.close();
       setTimeout(() => {
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
         setTimeout(() => {
-          document.body.removeChild(iframe);
+          if (iframe.parentNode) {
+            iframe.parentNode.removeChild(iframe);
+          }
         }, 1000);
       }, 150);
     }
   }
+
+  const emailButtonLabel =
+    emailModus === "gmail"
+      ? "In Google Mail öffnen"
+      : emailModus === "outlook_web"
+        ? "In Outlook Web öffnen"
+        : "E-Mail öffnen";
 
   return createPortal(
     <div
@@ -440,12 +477,12 @@ export function ZahlungserinnerungModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="card w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-4">
-          <div>
+      <div className="card w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-6 py-4">
+          <div className="min-w-0">
             <h3
               id="zahlungserinnerung-title"
-              className="text-base font-semibold text-[var(--text-primary)]"
+              className="text-base font-semibold text-[var(--text-primary)] truncate"
             >
               Zahlungserinnerung · {mietkonto.vertrag.mietername}
             </h3>
@@ -457,181 +494,310 @@ export function ZahlungserinnerungModal({
               </strong>
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            aria-label="Schließen"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
 
-        <div className="flex-1 overflow-y-auto p-6 space-y-4">
-          {!hasAbsenderDetails(absender) && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
-              <span>
-                Tipp: Hinterlegen Sie Name, Anschrift und IBAN einmalig in den
-                Einstellungen, damit Schreiben automatisch vollständig sind.
-              </span>
-              {onOpenSettings && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenSettings();
-                  }}
-                  className="btn-secondary px-2.5 py-1 text-xs shrink-0"
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                  Zu Einstellungen
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Tonart-Umschaltung */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
             <div
-              className="inline-flex rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
-              role="radiogroup"
-              aria-label="Art des Schreibens"
+              className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+              role="tablist"
+              aria-label="Ansicht"
             >
               <button
                 type="button"
-                role="radio"
-                aria-checked={stufe === "erinnerung"}
-                onClick={() => updateStufe("erinnerung")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  stufe === "erinnerung"
+                role="tab"
+                aria-selected={ansicht === "entwurf"}
+                onClick={() => {
+                  setAnsicht("entwurf");
+                  setPrintHinweis(false);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  ansicht === "entwurf"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Freundliche Erinnerung
+                <FileText className="h-3.5 w-3.5" />
+                Entwurf
               </button>
               <button
                 type="button"
-                role="radio"
-                aria-checked={stufe === "mahnung"}
-                onClick={() => updateStufe("mahnung")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  stufe === "mahnung"
+                role="tab"
+                aria-selected={ansicht === "vorschau"}
+                onClick={() => setAnsicht("vorschau")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  ansicht === "vorschau"
                     ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 }`}
               >
-                Formelle Mahnung (Post / Nachweis)
+                <Printer className="h-3.5 w-3.5" />
+                Briefvorschau (DIN A4)
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-medium text-[var(--text-secondary)]">
-                Zahlungsfrist
-              </label>
-              <input
-                type="date"
-                value={fristIso}
-                onChange={(e) => updateFrist(e.target.value)}
-                className="input-field w-40 py-1.5 text-xs tabular-nums"
-              />
-            </div>
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Empfänger-E-Mail
-              </label>
-              <input
-                type="email"
-                value={empfaengerEmail}
-                onChange={(e) => setEmpfaengerEmail(e.target.value)}
-                placeholder="mieter@beispiel.de"
-                className="input-field"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                Betreff
-              </label>
-              <input
-                type="text"
-                value={betreff}
-                onChange={(e) => setBetreff(e.target.value)}
-                className="input-field"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-              Text (direkt anpassbar)
-            </label>
-            <textarea
-              rows={11}
-              value={nachricht}
-              onChange={(e) => setNachricht(e.target.value)}
-              className="input-field font-sans leading-relaxed"
-            />
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
+              aria-label="Schließen"
+            >
+              <X className="h-5 w-5" />
+            </button>
           </div>
         </div>
 
-        {emailError && (
-          <div className="border-t border-rose-200 bg-rose-50 px-6 py-2.5 text-xs text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
-            {emailError}
+        {ansicht === "entwurf" ? (
+          <div className="flex-1 overflow-y-auto p-6 space-y-4">
+            {!hasAbsenderDetails(absender) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                <span>
+                  Tipp: Hinterlegen Sie Name, Anschrift und IBAN einmalig in den
+                  Einstellungen, damit Schreiben automatisch vollständig sind.
+                </span>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenSettings();
+                    }}
+                    className="btn-secondary px-2.5 py-1 text-xs shrink-0"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                    Zu Einstellungen
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Tonart-Umschaltung */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                className="inline-flex rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1"
+                role="radiogroup"
+                aria-label="Art des Schreibens"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={stufe === "erinnerung"}
+                  onClick={() => updateStufe("erinnerung")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                    stufe === "erinnerung"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Freundliche Erinnerung
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={stufe === "mahnung"}
+                  onClick={() => updateStufe("mahnung")}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                    stufe === "mahnung"
+                      ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  Formelle Mahnung (Post / Nachweis)
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-medium text-[var(--text-secondary)]">
+                  Zahlungsfrist
+                </label>
+                <input
+                  type="date"
+                  value={fristIso}
+                  onChange={(e) => updateFrist(e.target.value)}
+                  className="input-field w-40 py-1.5 text-xs tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  Empfänger-E-Mail
+                </label>
+                <input
+                  type="email"
+                  value={empfaengerEmail}
+                  onChange={(e) => setEmpfaengerEmail(e.target.value)}
+                  placeholder="mieter@beispiel.de"
+                  className="input-field"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  Betreff
+                </label>
+                <input
+                  type="text"
+                  value={betreff}
+                  onChange={(e) => setBetreff(e.target.value)}
+                  className="input-field"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                Text (direkt anpassbar)
+              </label>
+              <textarea
+                rows={11}
+                value={nachricht}
+                onChange={(e) => setNachricht(e.target.value)}
+                className="input-field font-sans leading-relaxed"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 flex flex-col overflow-hidden bg-[var(--bg-subtle)]">
+            {printHinweis && (
+              <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-6 py-2 text-xs text-[var(--text-secondary)]">
+                Im Druckdialog unten links auf <strong>„Abbrechen“</strong>{" "}
+                klicken, um zur Vorschau zurückzukehren (nicht das Fenster-X
+                oben rechts).
+              </div>
+            )}
+            <div className="flex-1 overflow-y-auto p-5 flex justify-center">
+              <div className="w-full max-w-[740px] rounded-lg border border-[var(--border-strong)] bg-white shadow-md overflow-hidden">
+                <iframe
+                  title="DIN-5008-Briefvorschau"
+                  srcDoc={printHtml}
+                  className="w-full h-[680px] border-0 bg-white"
+                />
+              </div>
+            </div>
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-6 py-4">
-          <button type="button" onClick={onClose} className="btn-secondary">
-            Schließen
-          </button>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              className="btn-secondary"
-            >
-              {copied ? (
-                <>
-                  <Check className="h-4 w-4 text-[var(--accent-text)] animate-save-pop" />
-                  <span>Kopiert</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-4 w-4" />
-                  <span>Text kopieren</span>
-                </>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handlePrintLetter}
-              className="btn-secondary"
-            >
-              <Printer className="h-4 w-4" />
-              Als Brief drucken / PDF
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleOpenEmail()}
-              className="btn-primary"
-            >
-              {emailOpened ? (
-                <>
-                  <Check className="h-4 w-4 animate-save-pop" />
-                  E-Mail-App geöffnet
-                </>
-              ) : (
-                <>
-                  <Mail className="h-4 w-4" />
-                  E-Mail öffnen
-                </>
-              )}
-            </button>
+        {emailError && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rose-200 bg-rose-50 px-6 py-2.5 text-xs text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
+            <span>{emailError}</span>
+            {emailModus === "system" && (
+              <button
+                type="button"
+                onClick={() => {
+                  handleEmailModusChange("gmail");
+                  void handleOpenEmail("gmail");
+                }}
+                className="btn-secondary px-2.5 py-1 text-xs shrink-0"
+              >
+                Stattdessen in Google Mail öffnen
+              </button>
+            )}
           </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-6 py-3.5">
+          {ansicht === "vorschau" ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setAnsicht("entwurf");
+                  setPrintHinweis(false);
+                }}
+                className="btn-secondary"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Zurück zum Entwurf
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="btn-secondary"
+                >
+                  Schließen
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintLetter}
+                  className="btn-primary"
+                >
+                  <Printer className="h-4 w-4" />
+                  Jetzt drucken / als PDF speichern
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onClose}
+                className="btn-secondary"
+              >
+                Schließen
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopy()}
+                  className="btn-secondary"
+                >
+                  {copied ? (
+                    <>
+                      <Check className="h-4 w-4 text-[var(--accent-text)] animate-save-pop" />
+                      <span>Kopiert</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-4 w-4" />
+                      <span>Text kopieren</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setAnsicht("vorschau")}
+                  className="btn-secondary"
+                >
+                  <Printer className="h-4 w-4" />
+                  Briefvorschau / Drucken
+                </button>
+
+                <div className="inline-flex items-stretch">
+                  <select
+                    aria-label="E-Mail-Programm wählen"
+                    value={emailModus}
+                    onChange={(e) =>
+                      handleEmailModusChange(e.target.value as EmailClientModus)
+                    }
+                    className="input-field w-auto rounded-r-none border-r-0 py-1.5 text-xs bg-[var(--bg-surface)]"
+                  >
+                    <option value="system">E-Mail-App (Windows)</option>
+                    <option value="gmail">Google Mail</option>
+                    <option value="outlook_web">Outlook Web</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenEmail()}
+                    className="btn-primary rounded-l-none"
+                  >
+                    {emailOpened ? (
+                      <>
+                        <Check className="h-4 w-4 animate-save-pop" />
+                        <span>Geöffnet</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="h-4 w-4" />
+                        <span>{emailButtonLabel}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>,

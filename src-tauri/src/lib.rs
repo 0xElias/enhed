@@ -4,6 +4,7 @@ pub mod csv_import;
 pub mod db;
 pub mod demo_data;
 pub mod error;
+pub mod error_log;
 pub mod girocode;
 pub mod ki_client;
 pub mod kostenarten;
@@ -14,15 +15,48 @@ pub mod settings;
 pub use db::AppState;
 
 use std::path::PathBuf;
+use tauri::Manager;
+
+use crate::error::AppError;
+
+fn installiere_panic_hook() {
+    let alter_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ort = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unbekannt".to_string());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("Panic ohne Nachricht");
+        error_log::log_fehler("panic", &format!("{} ({})", msg, ort));
+        alter_hook(info);
+    }));
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let einstellungen = settings::einstellungen_laden().unwrap_or_default();
+    installiere_panic_hook();
+
+    let einstellungen = match settings::einstellungen_laden() {
+        Ok(e) => e,
+        Err(err) => {
+            error_log::log_fehler("start::einstellungen_laden", &err.to_string());
+            settings::Einstellungen::default()
+        }
+    };
     let app_state = AppState::neu(einstellungen.clone());
 
     if let Some(ref pfad) = einstellungen.datenordner {
         if !pfad.trim().is_empty() {
-            let _ = app_state.oeffne_datenordner(&PathBuf::from(pfad));
+            if let Err(err) = app_state.oeffne_datenordner(&PathBuf::from(pfad)) {
+                if !matches!(err, AppError::DbZuNeu { .. }) {
+                    error_log::log_fehler("start::oeffne_datenordner", &err.to_string());
+                }
+            }
         }
     }
 
@@ -33,7 +67,15 @@ pub fn run() {
 
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+        builder = builder
+            .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }))
+            .plugin(tauri_plugin_updater::Builder::new().build());
     }
 
     builder
@@ -77,6 +119,7 @@ pub fn run() {
             commands_core::beleg_und_buchungen_speichern,
             commands_core::aussteller_gedaechtnis,
             commands_core::extern_oeffnen,
+            error_log::frontend_fehler_loggen,
             csv_import::csv_vorschau,
             csv_import::csv_importieren,
             csv_import::bankumsaetze_mit_vorschlaegen,

@@ -1100,10 +1100,31 @@ pub fn bankumsatz_status_zuruecksetzen_db(
 ) -> AppResult<Bankumsatz> {
     let tx = conn.transaction()?;
     let _ = bankumsatz_lesen(&tx, bankumsatz_id)?;
-    tx.execute(
-        "UPDATE buchungen SET bankumsatz_id = NULL WHERE bankumsatz_id = ?1",
-        params![bankumsatz_id],
-    )?;
+
+    let verknuepft: Vec<(i64, Option<i64>)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, beleg_id FROM buchungen WHERE bankumsatz_id = ?1")?;
+        let rows = stmt
+            .query_map(params![bankumsatz_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    for (buchung_id, beleg_id) in verknuepft {
+        if beleg_id.is_some() {
+            tx.execute(
+                "UPDATE buchungen
+                 SET zahlungsstatus = 'offen',
+                     zahlungsdatum = NULL,
+                     bankumsatz_id = NULL
+                 WHERE id = ?1",
+                params![buchung_id],
+            )?;
+        } else {
+            tx.execute("DELETE FROM buchungen WHERE id = ?1", params![buchung_id])?;
+        }
+    }
+
     tx.execute(
         "UPDATE bankumsaetze SET status = 'offen' WHERE id = ?1",
         params![bankumsatz_id],
@@ -1494,5 +1515,119 @@ mod tests {
 
         assert_eq!(paul_iban.as_deref(), Some("DE89370400440532013000"));
         assert_eq!(klara_iban.as_deref(), Some("DE12500105170648489890"));
+    }
+
+    #[test]
+    fn zuruecksetzen_entfernt_direkte_buchung_und_verhindert_duplikat() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus Ost')", [])
+            .unwrap();
+        let obj_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'OG', 'vermietet', 6000)",
+            params![obj_id],
+        )
+        .unwrap();
+        let einheit_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, mietkonto_ab)
+             VALUES (?1, 'Lisa Test', '2026-01-01', '2026-01-01')",
+            params![einheit_id],
+        )
+        .unwrap();
+        let vertrag_id = conn.last_insert_rowid();
+
+        let pfad = dir.path().join("umsaetze.csv");
+        let csv_inhalt = "Buchungstag;Empfänger/Auftraggeber;IBAN;Verwendungszweck;Betrag\n\
+                          02.06.2026;Lisa Test;DE44500105175407324931;Miete Juni;850,00\n";
+        fs::write(&pfad, csv_inhalt).unwrap();
+        csv_importieren_in_db(&mut conn, &pfad, &test_profil(";", "utf-8")).unwrap();
+
+        let umsatz_id = bankumsaetze_mit_vorschlaegen_laden(&conn, Some("offen")).unwrap()[0]
+            .bankumsatz
+            .id;
+
+        let input = BankumsatzZuordnungInput {
+            bankumsatz_id: umsatz_id,
+            buchungsart: "miete_ist".into(),
+            objekt_id: obj_id,
+            einheit_id: Some(einheit_id),
+            vertrag_id: Some(vertrag_id),
+            kostenart: None,
+            aussteller: None,
+            beschreibung: Some("Miete Juni".into()),
+            leistungszeitraum_von: None,
+            leistungszeitraum_bis: None,
+            lohnanteil_35a_cent: None,
+        };
+
+        // 1. Zuordnen -> 1 Buchung
+        bankumsatz_als_buchung_zuordnen_db(&mut conn, &input).unwrap();
+        let count_nach_zuordnung: i64 = conn
+            .query_row("SELECT COUNT(*) FROM buchungen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_nach_zuordnung, 1);
+
+        // 2. Zurücksetzen -> direkte Buchung wird entfernt, Umsatz wieder offen
+        let reset = bankumsatz_status_zuruecksetzen_db(&mut conn, umsatz_id).unwrap();
+        assert_eq!(reset.status, "offen");
+        let count_nach_reset: i64 = conn
+            .query_row("SELECT COUNT(*) FROM buchungen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_nach_reset, 0);
+
+        // 3. Erneut zuordnen -> exakt 1 Buchung, kein Duplikat
+        bankumsatz_als_buchung_zuordnen_db(&mut conn, &input).unwrap();
+        let count_nach_re_zuordnung: i64 = conn
+            .query_row("SELECT COUNT(*) FROM buchungen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_nach_re_zuordnung, 1);
+    }
+
+    #[test]
+    fn zuruecksetzen_setzt_beleg_buchung_zurueck_auf_offen() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus West')", [])
+            .unwrap();
+        let obj_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO belege (original_dateiname, relativer_pfad, sha256, mime_type)
+             VALUES ('re.pdf', 'belege/2026/haus-west/re.pdf', '0000000000000000000000000000000000000000000000000000000000000000', 'application/pdf')",
+            [],
+        )
+        .unwrap();
+        let beleg_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO buchungen (
+                objekt_id, beleg_id, buchungsart, zahlungsstatus, kostenart,
+                aussteller, zahlungsdatum, betrag_brutto_cent
+             ) VALUES (?1, ?2, 'ausgabe', 'offen', 'instandhaltung', 'Maler', NULL, -12000)",
+            params![obj_id, beleg_id],
+        )
+        .unwrap();
+        let buchung_id = conn.last_insert_rowid();
+
+        let pfad = dir.path().join("ausgabe.csv");
+        let csv_inhalt = "Buchungstag;Empfänger/Auftraggeber;IBAN;Verwendungszweck;Betrag\n\
+                          04.06.2026;Maler;DE89370400440532013000;Rechnung;-120,00\n";
+        fs::write(&pfad, csv_inhalt).unwrap();
+        csv_importieren_in_db(&mut conn, &pfad, &test_profil(";", "utf-8")).unwrap();
+        let umsatz_id = bankumsaetze_mit_vorschlaegen_laden(&conn, Some("offen")).unwrap()[0]
+            .bankumsatz
+            .id;
+
+        bankumsatz_mit_offener_buchung_abgleichen_db(&mut conn, umsatz_id, buchung_id).unwrap();
+        bankumsatz_status_zuruecksetzen_db(&mut conn, umsatz_id).unwrap();
+
+        let b = buchung_lesen(&conn, buchung_id).unwrap();
+        assert_eq!(b.zahlungsstatus, "offen");
+        assert_eq!(b.zahlungsdatum, None);
+        assert_eq!(b.bankumsatz_id, None);
     }
 }

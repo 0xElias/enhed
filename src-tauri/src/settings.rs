@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::Datelike;
@@ -233,7 +234,25 @@ pub fn einstellungen_speichern_nach_pfad(pfad: &Path, einstellungen: &Einstellun
         vermieter_absender: einstellungen.vermieter_absender.clone(),
     };
     let json = serde_json::to_string_pretty(&datei)?;
-    fs::write(pfad, json)?;
+    let mut tmp_pfad = pfad.to_path_buf();
+    tmp_pfad.set_file_name(format!("einstellungen.json.tmp.{}", std::process::id()));
+
+    let write_res: AppResult<()> = (|| {
+        let mut f = fs::File::create(&tmp_pfad)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_pfad);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_pfad, pfad) {
+        let _ = fs::remove_file(&tmp_pfad);
+        return Err(err.into());
+    }
     Ok(())
 }
 

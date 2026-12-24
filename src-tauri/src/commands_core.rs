@@ -353,11 +353,17 @@ pub fn bestand_zip_exportieren_intern(
         let _ = fs::remove_file(&snapshot_pfad);
     }
 
-    let escaped = snapshot_pfad.to_string_lossy().replace('\'', "''");
-    conn.execute_batch(&format!("VACUUM INTO '{}';", escaped))?;
+    let snapshot_str = snapshot_pfad
+        .to_str()
+        .ok_or_else(|| AppError::Intern("Ungültiger UTF-8-Pfad für Snapshot".into()))?;
+    conn.execute("VACUUM INTO ?1", params![snapshot_str])?;
 
     let snapshot_check: AppResult<()> = (|| {
-        let check_conn = Connection::open(&snapshot_pfad)?;
+        let check_conn = Connection::open_with_flags(
+            &snapshot_pfad,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        check_conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
         let res: String = check_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if !res.eq_ignore_ascii_case("ok") {
             return Err(AppError::SicherungIntegritaet(format!(

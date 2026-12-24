@@ -4,10 +4,13 @@ import {
   formatCentInput,
   formatDatum,
   formatIban,
+  formatIbanInput,
+  formatTelefonDeutsch,
   formatWohnflaeche,
   isValidIban,
   parseEuroToCent,
   parseWohnflaecheToHundertstel,
+  pruefeIban,
 } from "./format";
 
 describe("formatCent & parseEuroToCent", () => {
@@ -60,5 +63,33 @@ describe("Wohnfläche, Datum & IBAN", () => {
     );
     expect(isValidIban("DE89 3704 0044 0532 0130 00")).toBe(true);
     expect(isValidIban("DE00 3704 0044 0532 0130 00")).toBe(false);
+
+    expect(formatIbanInput("de89-3704 0044 0532013000")).toBe(
+      "DE89 3704 0044 0532 0130 00",
+    );
+    expect(pruefeIban("").status).toBe("leer");
+    expect(pruefeIban("DE893704").status).toBe("unvollstaendig");
+    expect(pruefeIban("DE89 3704 0044 0532 0130 00").status).toBe("gueltig");
+    expect(pruefeIban("DE89 3704 0044 0532 0130 01").status).toBe("ungueltig");
+  });
+
+  it("formatiert deutsche Festnetz- und Mobilnummern idempotent", () => {
+    expect(formatTelefonDeutsch("0891234567", "festnetz")).toBe("089 1234567");
+    expect(formatTelefonDeutsch("08341/948210", "festnetz")).toBe(
+      "08341 948210",
+    );
+    expect(formatTelefonDeutsch("08217740192", "festnetz")).toBe(
+      "0821 7740192",
+    );
+    expect(formatTelefonDeutsch("01701234567", "mobil")).toBe("0170 1234567");
+    expect(formatTelefonDeutsch("+49 (0) 1512 3456789", "mobil")).toBe(
+      "+49 1512 3456789",
+    );
+    expect(
+      formatTelefonDeutsch(
+        formatTelefonDeutsch("08341/948210", "festnetz"),
+        "festnetz",
+      ),
+    ).toBe("08341 948210");
   });
 });

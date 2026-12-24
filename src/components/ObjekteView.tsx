@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
@@ -36,6 +36,7 @@ import {
   type ZeitstrahlFenster,
   type ZeitstrahlPreset,
 } from "../lib/belegung";
+import { findeNachfolgeVertrag } from "../lib/vertragsStatus";
 import {
   einheit_loeschen,
   einheit_person_loeschen,
@@ -50,6 +51,7 @@ import {
   vertraege_liste,
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 export interface ObjekteViewProps {
   onOpenVertrag?: (vertragId: number) => void;
@@ -62,6 +64,14 @@ const LEERSTAND_MUSTER_STYLE: React.CSSProperties = {
   backgroundImage:
     "repeating-linear-gradient(-45deg, var(--bg-surface), var(--bg-surface) 5px, var(--border-hairline) 5px, var(--border-hairline) 9px)",
 };
+
+const LETZTER_MONAT_SCHRAFFUR_STYLE: React.CSSProperties = {
+  backgroundImage:
+    "repeating-linear-gradient(-45deg, transparent 0px, transparent 5px, color-mix(in srgb, var(--accent-fg) 22%, transparent) 5px, color-mix(in srgb, var(--accent-fg) 22%, transparent) 9px)",
+};
+
+const VERWALTEN_GRID_COLS =
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(240px,1.7fr)_96px_minmax(220px,1.25fr)_136px] items-center gap-x-4 min-w-[920px]";
 
 const PRESET_OPTIONEN: { id: ZeitstrahlPreset; label: string }[] = [
   { id: "pm12", label: "± 12 Monate" },
@@ -124,12 +134,18 @@ function BelegungsTooltip({
   state,
   heuteIso,
   hatKlickAktion,
+  alleVertraege,
 }: {
   state: TooltipState;
   heuteIso: string;
   hatKlickAktion: boolean;
+  alleVertraege: Vertrag[];
 }) {
   const { segment, einheitBezeichnung, anchorX, rectTop, rectBottom } = state;
+  const nachfolger =
+    segment.typ === "gekuendigt" && segment.vertrag
+      ? findeNachfolgeVertrag(segment.vertrag, alleVertraege)
+      : null;
   const tooltipWidth = 296;
   const padding = 12;
   const viewportWidth =
@@ -146,8 +162,10 @@ function BelegungsTooltip({
       ? diffDaysInclusive(heuteIso, segment.vertrag.vertragsende) - 1
       : null;
 
-  const badgeClass =
-    segment.typ === "gekuendigt"
+  const hatGeplanteNachfolge = segment.typ === "gekuendigt" && nachfolger !== null;
+  const badgeClass = hatGeplanteNachfolge
+    ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent)]/30"
+    : segment.typ === "gekuendigt"
       ? "bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/75 dark:text-amber-200 dark:border-amber-700/70"
       : segment.typ === "vermietet"
         ? segment.istHistorisch
@@ -184,7 +202,9 @@ function BelegungsTooltip({
         <span
           className={`shrink-0 rounded-full border px-2 py-0.5 text-xs font-medium ${badgeClass}`}
         >
-          {getSegmentStatusLabel(segment)}
+          {hatGeplanteNachfolge
+            ? "Übergang geplant"
+            : getSegmentStatusLabel(segment)}
         </span>
       </div>
 
@@ -203,15 +223,41 @@ function BelegungsTooltip({
         </div>
 
         {restTageBisEnde !== null && (
-          <div className="flex items-baseline justify-between gap-2 text-amber-900 dark:text-amber-200">
+          <div
+            className={`flex items-baseline justify-between gap-2 ${
+              hatGeplanteNachfolge
+                ? "text-[var(--text-secondary)]"
+                : "text-amber-900 dark:text-amber-200"
+            }`}
+          >
             <span>Verbleibend</span>
-            <span className="font-semibold tabular-nums">
+            <span
+              className={`font-semibold tabular-nums ${
+                hatGeplanteNachfolge ? "text-[var(--text-primary)]" : ""
+              }`}
+            >
               {restTageBisEnde === 0
                 ? "Endet heute"
                 : restTageBisEnde === 1
                   ? "noch 1 Tag"
                   : `noch ${restTageBisEnde} Tage`}
             </span>
+          </div>
+        )}
+
+        {segment.typ === "gekuendigt" && segment.vertrag && (
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[var(--text-muted)]">Nachfolge</span>
+            {nachfolger ? (
+              <span className="font-medium text-[var(--accent-text)] text-right tabular-nums">
+                Hinterlegt ({nachfolger.mietername}, ab{" "}
+                {formatDatum(nachfolger.vertragsbeginn)})
+              </span>
+            ) : (
+              <span className="font-semibold text-amber-800 dark:text-amber-200">
+                Nachmieter gesucht
+              </span>
+            )}
           </div>
         )}
 
@@ -490,11 +536,40 @@ function BelegungsZeitstrahl({
                     let barClass = "";
                     let barStyle: React.CSSProperties | undefined;
                     let textLabel = "";
+                    let schraffurBreiteProzent: number | null = null;
 
                     if (seg.typ === "gekuendigt" && seg.vertrag) {
-                      barClass =
-                        "bg-amber-100 hover:bg-amber-200/75 text-amber-950 border border-amber-400 dark:bg-amber-950/65 dark:hover:bg-amber-900/70 dark:text-amber-200 dark:border-amber-700/80";
+                      const nachfolger = findeNachfolgeVertrag(
+                        seg.vertrag,
+                        vertraege,
+                      );
                       textLabel = `${seg.vertrag.mietername} · bis ${formatDatum(seg.vertrag.vertragsende)}`;
+                      if (nachfolger) {
+                        barClass =
+                          "relative bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-[var(--accent-fg)] border border-black/10 dark:border-white/15";
+                        const endeIso = seg.vertrag.vertragsende;
+                        if (endeIso && seg.sichtbareTage > 0) {
+                          const letzterMonatStartIso = `${endeIso.slice(0, 7)}-01`;
+                          const von =
+                            letzterMonatStartIso > seg.sichtbarStartIso
+                              ? letzterMonatStartIso
+                              : seg.sichtbarStartIso;
+                          const bis =
+                            endeIso < seg.sichtbarEndeIso
+                              ? endeIso
+                              : seg.sichtbarEndeIso;
+                          if (von <= bis) {
+                            const tage = diffDaysInclusive(von, bis);
+                            schraffurBreiteProzent = Math.min(
+                              100,
+                              Math.max(4, (tage / seg.sichtbareTage) * 100),
+                            );
+                          }
+                        }
+                      } else {
+                        barClass =
+                          "bg-amber-100 hover:bg-amber-200/75 text-amber-950 border border-amber-400 dark:bg-amber-950/65 dark:hover:bg-amber-900/70 dark:text-amber-200 dark:border-amber-700/80";
+                      }
                     } else if (seg.typ === "vermietet" && seg.vertrag) {
                       barClass = seg.istHistorisch
                         ? "bg-[var(--accent-soft)] hover:opacity-90 text-[var(--accent-text)] border border-[var(--accent)]/30"
@@ -568,8 +643,18 @@ function BelegungsZeitstrahl({
                             className={`${commonClasses} cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] focus-visible:ring-offset-1`}
                             aria-label={`${einheit.bezeichnung}: ${seg.vertrag.mietername}, ${formatDatum(seg.vertrag.vertragsbeginn)} bis ${seg.vertrag.vertragsende ? formatDatum(seg.vertrag.vertragsende) : "unbefristet"}`}
                           >
+                            {schraffurBreiteProzent !== null && (
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute top-0 bottom-0 right-0 border-l border-[var(--accent-fg)]/20"
+                                style={{
+                                  ...LETZTER_MONAT_SCHRAFFUR_STYLE,
+                                  width: `${schraffurBreiteProzent}%`,
+                                }}
+                              />
+                            )}
                             {showText && (
-                              <span className="truncate tabular-nums">
+                              <span className="relative z-10 truncate tabular-nums">
                                 {textLabel}
                               </span>
                             )}
@@ -737,8 +822,23 @@ export function ObjekteView({
     | null
   >(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [savingObjekt, setSavingObjekt] = useState(false);
+  const [savingEinheit, setSavingEinheit] = useState(false);
+  const [savingPerson, setSavingPerson] = useState(false);
+  const loadSeqRef = useRef(0);
+
+  useEscapeKey(objektModalOpen && !savingObjekt, () =>
+    setObjektModalOpen(false),
+  );
+  useEscapeKey(einheitModalOpen && !savingEinheit, () =>
+    setEinheitModalOpen(false),
+  );
+  useEscapeKey(personenEinheit !== null && !savingPerson, () =>
+    setPersonenEinheit(null),
+  );
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -747,9 +847,7 @@ export function ObjekteView({
         einheiten_liste(),
         vertraege_liste(),
       ]);
-      setObjekte(objs);
-      setEinheiten(einhs);
-      setVertraege(vertr);
+      if (seq !== loadSeqRef.current) return;
 
       const [personenEntries, konditionEntries] = await Promise.all([
         Promise.all(
@@ -765,26 +863,34 @@ export function ObjekteView({
           }),
         ),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
       const personenMap: Record<number, EinheitPerson[]> = {};
       for (const [id, list] of personenEntries) {
         personenMap[id] = list;
       }
-      setPersonenByEinheit(personenMap);
 
       const konditionenMap: Record<number, Mietkondition[]> = {};
       for (const [id, list] of konditionEntries) {
         konditionenMap[id] = list;
       }
+
+      setObjekte(objs);
+      setEinheiten(einhs);
+      setVertraege(vertr);
+      setPersonenByEinheit(personenMap);
       setKonditionenByVertrag(konditionenMap);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Objekte konnten nicht geladen werden.",
       );
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -845,11 +951,13 @@ export function ObjekteView({
 
   async function saveObjekt(e: React.FormEvent) {
     e.preventDefault();
+    if (savingObjekt) return;
     setError(null);
     if (!objForm.bezeichnung.trim()) {
       setError("Bitte eine Bezeichnung für das Objekt eingeben.");
       return;
     }
+    setSavingObjekt(true);
     try {
       await objekt_speichern(editingObjekt?.id ?? null, {
         ...objForm,
@@ -867,6 +975,8 @@ export function ObjekteView({
           ? err.message
           : "Objekt konnte nicht gespeichert werden.",
       );
+    } finally {
+      setSavingObjekt(false);
     }
   }
 
@@ -894,6 +1004,7 @@ export function ObjekteView({
 
   async function saveEinheit(e: React.FormEvent) {
     e.preventDefault();
+    if (savingEinheit) return;
     setError(null);
     const flaeche = parseWohnflaecheToHundertstel(einhFlaecheText);
     if (!einhBezeichnung.trim()) {
@@ -921,6 +1032,7 @@ export function ObjekteView({
       wohnflaeche_hundertstel: flaeche,
     };
 
+    setSavingEinheit(true);
     try {
       await einheit_speichern(editingEinheit?.id ?? null, input);
       setEinheitModalOpen(false);
@@ -931,6 +1043,8 @@ export function ObjekteView({
           ? err.message
           : "Einheit konnte nicht gespeichert werden.",
       );
+    } finally {
+      setSavingEinheit(false);
     }
   }
 
@@ -966,12 +1080,13 @@ export function ObjekteView({
 
   async function addPersonenEintrag(e: React.FormEvent) {
     e.preventDefault();
-    if (!personenEinheit) return;
+    if (!personenEinheit || savingPerson) return;
     const count = Number.parseInt(personAnzahl, 10);
     if (!personGueltigAb || Number.isNaN(count) || count < 0) {
       setError("Bitte gültiges Datum und nicht-negative Personenzahl angeben.");
       return;
     }
+    setSavingPerson(true);
     setError(null);
     try {
       await einheit_person_speichern({
@@ -990,10 +1105,14 @@ export function ObjekteView({
           ? err.message
           : "Personenzahl konnte nicht gespeichert werden.",
       );
+    } finally {
+      setSavingPerson(false);
     }
   }
 
   async function removePersonenEintrag(einheitId: number, personId: number) {
+    if (savingPerson) return;
+    setSavingPerson(true);
     setError(null);
     try {
       await einheit_person_loeschen(personId);
@@ -1005,6 +1124,8 @@ export function ObjekteView({
           ? err.message
           : "Eintrag konnte nicht gelöscht werden.",
       );
+    } finally {
+      setSavingPerson(false);
     }
   }
 
@@ -1017,11 +1138,16 @@ export function ObjekteView({
     return sorted[0];
   }
 
+  const gesamtBestandFlaeche = useMemo(
+    () => einheiten.reduce((acc, e) => acc + e.wohnflaeche_hundertstel, 0),
+    [einheiten],
+  );
+
   return (
-    <div className="w-full space-y-6">
+    <div className="w-full space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-[var(--text-primary)]">
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Objekte &amp; Einheiten
           </h1>
           <p className="text-sm text-[var(--text-secondary)] mt-1">
@@ -1029,46 +1155,114 @@ export function ObjekteView({
             Einheiten und Personenzahlen.
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div
-            className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
-            role="tablist"
-            aria-label="Ansicht wählen"
+        <button type="button" onClick={openNewObjekt} className="btn-primary">
+          <Plus className="h-4 w-4" />
+          Neues Objekt
+        </button>
+      </div>
+
+      {/* Fixierte Steuerleiste: Tab-Schalter bleibt exakt an derselben Stelle */}
+      <div className="flex min-h-[40px] flex-wrap items-center justify-between gap-3">
+        <div
+          className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+          role="tablist"
+          aria-label="Ansicht wählen"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "belegung"}
+            onClick={() => setActiveTab("belegung")}
+            className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors ${
+              activeTab === "belegung"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+            }`}
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "belegung"}
-              onClick={() => setActiveTab("belegung")}
-              className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === "belegung"
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
-              }`}
-            >
-              Belegung
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "verwalten"}
-              onClick={() => setActiveTab("verwalten")}
-              className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
-                activeTab === "verwalten"
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
-              }`}
-            >
-              Verwalten
-            </button>
-          </div>
-          {(activeTab === "verwalten" || objekte.length === 0) && (
-            <button type="button" onClick={openNewObjekt} className="btn-primary">
-              <Plus className="h-4 w-4" />
-              Neues Objekt
-            </button>
-          )}
+            Belegung
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "verwalten"}
+            onClick={() => setActiveTab("verwalten")}
+            className={`rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors ${
+              activeTab === "verwalten"
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+            }`}
+          >
+            Verwalten
+          </button>
         </div>
+
+        {activeTab === "belegung" ? (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs text-[var(--text-muted)] tabular-nums">
+              {zeitstrahlFenster.zeitraumLabel}
+            </span>
+
+            <div
+              className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+              role="group"
+              aria-label="Zeitraum wählen"
+            >
+              {PRESET_OPTIONEN.map((opt) => {
+                const aktiv = preset === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handlePresetChange(opt.id)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      aktiv
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+              <button
+                type="button"
+                onClick={() => handleShiftOffset(-1)}
+                className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-l-lg transition-colors"
+                title="Zeitraum zurück"
+                aria-label="Zeitraum zurück"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleResetHeute}
+                disabled={offsetSteps === 0}
+                className="px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)] disabled:hover:bg-[var(--bg-surface)] border-x border-[var(--border-hairline)] transition-colors"
+              >
+                Heute
+              </button>
+              <button
+                type="button"
+                onClick={() => handleShiftOffset(1)}
+                className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-r-lg transition-colors"
+                title="Zeitraum vor"
+                aria-label="Zeitraum vor"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="text-xs text-[var(--text-muted)] tabular-nums">
+            {objekte.length} {objekte.length === 1 ? "Objekt" : "Objekte"} ·{" "}
+            {einheiten.length}{" "}
+            {einheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
+            {formatWohnflaeche(gesamtBestandFlaeche)}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -1078,11 +1272,11 @@ export function ObjekteView({
       )}
 
       {loading ? (
-        <div className="card p-8 text-sm text-[var(--text-muted)]">
+        <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
           Objekte und Einheiten werden geladen …
         </div>
       ) : objekte.length === 0 ? (
-        <div className="card p-8 space-y-3">
+        <div className="surface-panel p-8 space-y-3">
           <div className="text-base font-semibold text-[var(--text-primary)]">
             Noch keine Objekte angelegt
           </div>
@@ -1103,105 +1297,6 @@ export function ObjekteView({
         </div>
       ) : activeTab === "belegung" ? (
         <div className="space-y-5">
-          {/* Gemeinsame Zeitraum-Steuerung und Legende (einmalig für alle Objekte) */}
-          <div className="card px-5 py-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                <span className="text-sm font-semibold text-[var(--text-primary)]">
-                  Belegungszeitraum
-                </span>
-                <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                  {zeitstrahlFenster.zeitraumLabel}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div
-                  className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
-                  role="group"
-                  aria-label="Zeitraum wählen"
-                >
-                  {PRESET_OPTIONEN.map((opt) => {
-                    const aktiv = preset === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => handlePresetChange(opt.id)}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                          aktiv
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-                  <button
-                    type="button"
-                    onClick={() => handleShiftOffset(-1)}
-                    className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] rounded-l-lg cursor-pointer"
-                    title="Zeitraum zurück"
-                    aria-label="Zeitraum zurück"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleResetHeute}
-                    disabled={offsetSteps === 0}
-                    className="px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)] disabled:hover:bg-[var(--bg-surface)] border-x border-[var(--border-hairline)] cursor-pointer disabled:cursor-default"
-                  >
-                    Heute
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleShiftOffset(1)}
-                    className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] rounded-r-lg cursor-pointer"
-                    title="Zeitraum vor"
-                    aria-label="Zeitraum vor"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-[var(--text-secondary)]">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-4 rounded-xs bg-[var(--accent)] border border-black/10 dark:border-white/15" />
-                Vermietet
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-4 rounded-xs bg-[var(--accent-soft)] border border-[var(--accent)]/30" />
-                Beendet
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-4 rounded-xs bg-amber-100 border border-amber-400 dark:bg-amber-950/70 dark:border-amber-700" />
-                Vertragsende geplant
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className="h-2.5 w-4 rounded-xs border border-[var(--border-strong)]"
-                  style={LEERSTAND_MUSTER_STYLE}
-                />
-                Leerstand / Puffer
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-4 rounded-xs bg-sky-50 border border-sky-200 dark:bg-sky-950/60 dark:border-sky-800" />
-                Eigennutzung
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-3 w-0.5 bg-[var(--text-primary)]" />
-                Heute ({formatDatum(heuteIso)})
-              </span>
-            </div>
-          </div>
-
           {objekte.map((obj) => {
             const objEinheiten = einheiten.filter(
               (e) => e.objekt_id === obj.id,
@@ -1210,28 +1305,36 @@ export function ObjekteView({
               (acc, e) => acc + e.wohnflaeche_hundertstel,
               0,
             );
-            const gekuendigtAnzahl = vertraege.filter(
+            const auslaufendeImFenster = vertraege.filter(
               (v) =>
                 objEinheiten.some((e) => e.id === v.einheit_id) &&
                 Boolean(v.vertragsende) &&
                 v.vertragsende! >= zeitstrahlFenster.startIso &&
-                v.vertragsbeginn <= zeitstrahlFenster.endIso,
+                v.vertragsbeginn <= zeitstrahlFenster.endIso &&
+                v.vertragsende! >= heuteIso,
+            );
+            const ohneNachfolgeAnzahl = auslaufendeImFenster.filter(
+              (v) => !findeNachfolgeVertrag(v, vertraege),
             ).length;
+            const mitNachfolgeAnzahl =
+              auslaufendeImFenster.length - ohneNachfolgeAnzahl;
 
             return (
-              <section key={obj.id} className="card overflow-hidden">
+              <section key={obj.id} className="surface-panel overflow-hidden">
                 <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2.5">
                       <h2 className="text-base font-semibold text-[var(--text-primary)]">
                         {obj.bezeichnung}
                       </h2>
-                      {gekuendigtAnzahl > 0 && (
+                      {ohneNachfolgeAnzahl > 0 && (
                         <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 dark:border-amber-700/70 dark:bg-amber-950/75 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:text-amber-200 tabular-nums">
-                          {gekuendigtAnzahl}{" "}
-                          {gekuendigtAnzahl === 1
-                            ? "Vertragsende im Zeitraum"
-                            : "Vertragsenden im Zeitraum"}
+                          {ohneNachfolgeAnzahl} Nachmieter gesucht
+                        </span>
+                      )}
+                      {mitNachfolgeAnzahl > 0 && (
+                        <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
+                          {mitNachfolgeAnzahl} Übergang geplant
                         </span>
                       )}
                     </div>
@@ -1282,7 +1385,7 @@ export function ObjekteView({
           })}
         </div>
       ) : (
-        <div className="space-y-6">
+        <div className="space-y-5">
           {objekte.map((obj) => {
             const objEinheiten = einheiten.filter(
               (e) => e.objekt_id === obj.id,
@@ -1293,41 +1396,41 @@ export function ObjekteView({
             );
 
             return (
-              <section key={obj.id} className="card">
-                {/* Objekt-Kopf */}
-                <div className="rounded-t-xl border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-4 flex flex-wrap items-start justify-between gap-4">
-                  <div className="space-y-1">
+              <section key={obj.id} className="surface-panel overflow-hidden">
+                {/* Identische Objekt-Kopfzeile wie im Belegungs-Tab */}
+                <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
                     <div className="flex flex-wrap items-baseline gap-2.5">
-                      <h2 className="text-lg font-semibold text-[var(--text-primary)]">
+                      <h2 className="text-base font-semibold text-[var(--text-primary)]">
                         {obj.bezeichnung}
                       </h2>
                       <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                        {objEinheiten.length}{" "}
+                        {objEinheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
                         {formatWohnflaeche(gesamtFlaeche)}
                       </span>
                     </div>
-                    <p className="text-sm text-[var(--text-secondary)]">
+                    <p className="text-xs text-[var(--text-secondary)] mt-0.5">
                       {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
                         .filter(Boolean)
                         .join(" · ") || "Keine Adresse hinterlegt"}
+                      {obj.notizen ? ` · ${obj.notizen}` : ""}
                     </p>
-                    {obj.notizen && (
-                      <p className="text-xs text-[var(--text-muted)]">{obj.notizen}</p>
-                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => openNewEinheit(obj.id)}
-                      className="btn-secondary text-xs px-3 py-1.5"
+                      className="btn-secondary text-xs px-2.5 py-1"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      Einheit hinzufügen
+                      Einheit
                     </button>
                     <button
                       type="button"
                       onClick={() => openEditObjekt(obj)}
-                      className="btn-secondary text-xs px-3 py-1.5"
+                      className="btn-secondary text-xs px-2.5 py-1"
                     >
                       <Edit3 className="h-3.5 w-3.5" />
                       Bearbeiten
@@ -1335,7 +1438,7 @@ export function ObjekteView({
                     <button
                       type="button"
                       onClick={() => void deleteObjekt(obj)}
-                      className="btn-secondary text-xs px-2.5 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                      className="btn-secondary text-xs px-2 py-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
                       title="Objekt löschen"
                       aria-label={`Objekt ${obj.bezeichnung} löschen`}
                     >
@@ -1344,145 +1447,174 @@ export function ObjekteView({
                   </div>
                 </div>
 
-                {/* Einheiten-Tabelle */}
-                <div className="p-5">
-                  {objEinheiten.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] p-6 text-sm text-[var(--text-muted)]">
-                      Noch keine Einheiten in diesem Objekt. Klicken Sie oben
-                      auf „Einheit hinzufügen“.
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm">
-                        <thead>
-                          <tr className="border-b border-[var(--border-hairline)] text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                            <th className="pb-2.5 pr-4">Einheit</th>
-                            <th className="pb-2.5 pr-4">Aktueller Status</th>
-                            <th className="pb-2.5 pr-4 text-right">
-                              Wohnfläche
-                            </th>
-                            <th className="pb-2.5 pr-4">
-                              Personenzahl (historisch)
-                            </th>
-                            <th className="pb-2.5 text-right">Aktionen</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[var(--border-hairline)]">
-                          {objEinheiten.map((einh) => {
-                            const aktiverVertrag = getAktiverVertrag(
-                              einh.id,
-                              vertraege,
-                              heuteIso,
-                            );
-                            const aktPers = getAktuellePersonen(einh.id);
-                            const histCount =
-                              (personenByEinheit[einh.id] ?? []).length;
+                {/* Einheiten-Raster: einheitliche Spaltenbreiten über alle Objekte */}
+                {objEinheiten.length === 0 ? (
+                  <div className="p-5 text-sm text-[var(--text-muted)]">
+                    Noch keine Einheiten in diesem Objekt. Klicken Sie oben
+                    auf „+ Einheit“.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <div className="min-w-[920px]">
+                      <div
+                        className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 px-4 py-2 text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
+                      >
+                        <div>Einheit</div>
+                        <div>Aktueller Status</div>
+                        <div className="text-right">Wohnfläche</div>
+                        <div>Personenzahl (historisch)</div>
+                        <div className="text-right">Aktionen</div>
+                      </div>
+                      <div className="divide-y divide-[var(--border-hairline)]">
+                        {objEinheiten.map((einh) => {
+                          const aktiverVertrag = getAktiverVertrag(
+                            einh.id,
+                            vertraege,
+                            heuteIso,
+                          );
+                          const nachfolger = aktiverVertrag?.vertragsende
+                            ? findeNachfolgeVertrag(aktiverVertrag, vertraege)
+                            : null;
+                          const aktPers = getAktuellePersonen(einh.id);
+                          const histCount =
+                            (personenByEinheit[einh.id] ?? []).length;
 
-                            return (
-                              <tr
-                                key={einh.id}
-                                className="hover:bg-[var(--bg-subtle)]"
+                          return (
+                            <div
+                              key={einh.id}
+                              className={`${VERWALTEN_GRID_COLS} px-4 py-2.5 text-sm hover:bg-[var(--bg-subtle)]/40`}
+                            >
+                              <div
+                                className="min-w-0 truncate font-medium text-[var(--text-primary)]"
+                                title={einh.bezeichnung}
                               >
-                                <td className="py-3 pr-4 font-medium text-[var(--text-primary)]">
-                                  {einh.bezeichnung}
-                                </td>
-                                <td className="py-3 pr-4">
-                                  {aktiverVertrag ? (
+                                {einh.bezeichnung}
+                              </div>
+                              <div className="min-w-0">
+                                {aktiverVertrag ? (
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <button
                                       type="button"
                                       onClick={() =>
                                         onOpenVertrag?.(aktiverVertrag.id)
                                       }
-                                      className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] hover:opacity-85 cursor-pointer"
+                                      className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] hover:opacity-85"
                                       title="Mietvertrag öffnen"
                                     >
                                       Vermietet · {aktiverVertrag.mietername}
                                     </button>
-                                  ) : einh.nutzungsart === "eigengenutzt" ? (
-                                    <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-800/70 dark:bg-sky-950/70 dark:text-sky-200">
-                                      Eigennutzung
+                                    {aktiverVertrag.vertragsende &&
+                                      (nachfolger ? (
+                                        <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
+                                          Nachfolger: {nachfolger.mietername} (ab{" "}
+                                          {formatDatum(nachfolger.vertragsbeginn)}
+                                          )
+                                        </span>
+                                      ) : (
+                                        <span className="inline-flex items-center gap-1.5">
+                                          <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200">
+                                            Nachmieter gesucht
+                                          </span>
+                                          {onCreateVertragForEinheit && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                onCreateVertragForEinheit(
+                                                  einh.id,
+                                                )
+                                              }
+                                              className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                                            >
+                                              + Folgevertrag
+                                            </button>
+                                          )}
+                                        </span>
+                                      ))}
+                                  </div>
+                                ) : einh.nutzungsart === "eigengenutzt" ? (
+                                  <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-800/70 dark:bg-sky-950/70 dark:text-sky-200">
+                                    Eigennutzung
+                                  </span>
+                                ) : (
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="inline-flex items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                                      Leerstand / frei
+                                    </span>
+                                    {onCreateVertragForEinheit && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onCreateVertragForEinheit(einh.id)
+                                        }
+                                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                                      >
+                                        + Vertrag
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="text-right tabular-nums font-medium text-[var(--text-primary)] whitespace-nowrap">
+                                {formatWohnflaeche(
+                                  einh.wohnflaeche_hundertstel,
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPersonenEinheit(einh);
+                                    setPersonGueltigAb(getStandardStichtag());
+                                    setPersonAnzahl(
+                                      aktPers ? String(aktPers.anzahl) : "1",
+                                    );
+                                  }}
+                                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
+                                >
+                                  <Users className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                  {aktPers ? (
+                                    <span className="truncate tabular-nums">
+                                      {aktPers.anzahl}{" "}
+                                      {aktPers.anzahl === 1
+                                        ? "Person"
+                                        : "Personen"}{" "}
+                                      <span className="text-[var(--text-muted)]">
+                                        (seit {formatDatum(aktPers.gueltig_ab)}{" "}
+                                        · {histCount} Eintr.)
+                                      </span>
                                     </span>
                                   ) : (
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="inline-flex items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-                                        Leerstand / frei
-                                      </span>
-                                      {onCreateVertragForEinheit && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            onCreateVertragForEinheit(einh.id)
-                                          }
-                                          className="text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
-                                        >
-                                          + Vertrag
-                                        </button>
-                                      )}
-                                    </div>
+                                    <span className="truncate text-[var(--text-muted)]">
+                                      Personenzahl hinterlegen
+                                    </span>
                                   )}
-                                </td>
-                                <td className="py-3 pr-4 text-right tabular-nums font-medium text-[var(--text-primary)]">
-                                  {formatWohnflaeche(
-                                    einh.wohnflaeche_hundertstel,
-                                  )}
-                                </td>
-                                <td className="py-3 pr-4">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setPersonenEinheit(einh);
-                                      setPersonGueltigAb(getStandardStichtag());
-                                      setPersonAnzahl(
-                                        aktPers ? String(aktPers.anzahl) : "1",
-                                      );
-                                    }}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                                  >
-                                    <Users className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                                    {aktPers ? (
-                                      <span className="tabular-nums">
-                                        {aktPers.anzahl}{" "}
-                                        {aktPers.anzahl === 1
-                                          ? "Person"
-                                          : "Personen"}{" "}
-                                        <span className="text-[var(--text-muted)]">
-                                          (seit {formatDatum(aktPers.gueltig_ab)}{" "}
-                                          · {histCount} Eintr.)
-                                        </span>
-                                      </span>
-                                    ) : (
-                                      <span className="text-[var(--text-muted)]">
-                                        Personenzahl hinterlegen
-                                      </span>
-                                    )}
-                                  </button>
-                                </td>
-                                <td className="py-3 text-right space-x-1.5 whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditEinheit(einh)}
-                                    className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
-                                  >
-                                    Bearbeiten
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void deleteEinheit(einh)}
-                                    className="rounded-md border border-[var(--border-hairline)] px-2 py-1 text-xs text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
-                                    title="Einheit löschen"
-                                    aria-label={`Einheit ${einh.bezeichnung} löschen`}
-                                  >
-                                    <Trash2 className="h-3.5 w-3.5 inline" />
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                </button>
+                              </div>
+                              <div className="text-right space-x-1.5 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditEinheit(einh)}
+                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
+                                >
+                                  Bearbeiten
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void deleteEinheit(einh)}
+                                  className="rounded-md border border-[var(--border-hairline)] px-2 py-1 text-xs text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+                                  title="Einheit löschen"
+                                  aria-label={`Einheit ${einh.bezeichnung} löschen`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 inline" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
               </section>
             );
           })}
@@ -1495,21 +1627,38 @@ export function ObjekteView({
           state={tooltip}
           heuteIso={heuteIso}
           hatKlickAktion={Boolean(onOpenVertrag)}
+          alleVertraege={vertraege}
         />
       )}
 
       {/* Modal: Objekt anlegen/bearbeiten */}
       {objektModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="objekt-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingObjekt) {
+              setObjektModalOpen(false);
+            }
+          }}
+        >
           <div className="card w-full max-w-lg">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              <h3
+                id="objekt-modal-title"
+                className="text-base font-semibold text-[var(--text-primary)]"
+              >
                 {editingObjekt ? "Objekt bearbeiten" : "Neues Objekt anlegen"}
               </h3>
               <button
                 type="button"
-                onClick={() => setObjektModalOpen(false)}
+                onClick={() => {
+                  if (!savingObjekt) setObjektModalOpen(false);
+                }}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1589,13 +1738,18 @@ export function ObjekteView({
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={savingObjekt}
                   onClick={() => setObjektModalOpen(false)}
                   className="btn-secondary"
                 >
                   Abbrechen
                 </button>
-                <button type="submit" className="btn-primary">
-                  Speichern
+                <button
+                  type="submit"
+                  disabled={savingObjekt}
+                  className="btn-primary"
+                >
+                  {savingObjekt ? "Speichert …" : "Speichern"}
                 </button>
               </div>
             </form>
@@ -1605,16 +1759,32 @@ export function ObjekteView({
 
       {/* Modal: Einheit anlegen/bearbeiten */}
       {einheitModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="einheit-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingEinheit) {
+              setEinheitModalOpen(false);
+            }
+          }}
+        >
           <div className="card w-full max-w-md">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              <h3
+                id="einheit-modal-title"
+                className="text-base font-semibold text-[var(--text-primary)]"
+              >
                 {editingEinheit ? "Einheit bearbeiten" : "Neue Einheit anlegen"}
               </h3>
               <button
                 type="button"
-                onClick={() => setEinheitModalOpen(false)}
+                onClick={() => {
+                  if (!savingEinheit) setEinheitModalOpen(false);
+                }}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1683,13 +1853,18 @@ export function ObjekteView({
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={savingEinheit}
                   onClick={() => setEinheitModalOpen(false)}
                   className="btn-secondary"
                 >
                   Abbrechen
                 </button>
-                <button type="submit" className="btn-primary">
-                  Speichern
+                <button
+                  type="submit"
+                  disabled={savingEinheit}
+                  className="btn-primary"
+                >
+                  {savingEinheit ? "Speichert …" : "Speichern"}
                 </button>
               </div>
             </form>
@@ -1699,11 +1874,24 @@ export function ObjekteView({
 
       {/* Modal: Historische Personenzahl */}
       {personenEinheit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="personen-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingPerson) {
+              setPersonenEinheit(null);
+            }
+          }}
+        >
           <div className="card w-full max-w-lg">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
               <div>
-                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                <h3
+                  id="personen-modal-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
                   Personenzahl-Verlauf: {personenEinheit.bezeichnung}
                 </h3>
                 <p className="text-xs text-[var(--text-muted)]">
@@ -1713,8 +1901,11 @@ export function ObjekteView({
               </div>
               <button
                 type="button"
-                onClick={() => setPersonenEinheit(null)}
+                onClick={() => {
+                  if (!savingPerson) setPersonenEinheit(null);
+                }}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1751,9 +1942,13 @@ export function ObjekteView({
                     className="input-field tabular-nums"
                   />
                 </div>
-                <button type="submit" className="btn-primary">
+                <button
+                  type="submit"
+                  disabled={savingPerson}
+                  className="btn-primary"
+                >
                   <Plus className="h-4 w-4" />
-                  Hinzufügen
+                  {savingPerson ? "Speichert …" : "Hinzufügen"}
                 </button>
               </form>
 
@@ -1781,10 +1976,11 @@ export function ObjekteView({
                         </div>
                         <button
                           type="button"
+                          disabled={savingPerson}
                           onClick={() =>
                             void removePersonenEintrag(personenEinheit.id, p.id)
                           }
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer"
+                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer disabled:opacity-50"
                           title="Eintrag löschen"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -1797,6 +1993,7 @@ export function ObjekteView({
               <div className="flex justify-end">
                 <button
                   type="button"
+                  disabled={savingPerson}
                   onClick={() => setPersonenEinheit(null)}
                   className="btn-secondary"
                 >

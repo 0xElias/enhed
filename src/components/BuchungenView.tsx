@@ -57,6 +57,7 @@ import {
 import { GiroCodeModal } from "./GiroCodeModal";
 import { PdfPreview } from "./PdfPreview";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 const BUCHUNGSART_META: Record<
   Buchungsart,
@@ -92,7 +93,13 @@ const BUCHUNGSART_ORDER: readonly Buchungsart[] = [
   "nk_abrechnung_vorjahr",
 ];
 
-type FilterPopoverKey = "datum_status" | "art_kostenart" | "objekt_einheit";
+type FilterPopoverKey =
+  | "datum_status"
+  | "art_kostenart"
+  | "suche"
+  | "objekt_einheit"
+  | "betrag"
+  | "aktion";
 
 interface PopoverCoords {
   top: number;
@@ -104,8 +111,19 @@ interface PopoverCoords {
 const POPOVER_WIDTH: Record<FilterPopoverKey, number> = {
   datum_status: 264,
   art_kostenart: 320,
+  suche: 288,
   objekt_einheit: 296,
+  betrag: 280,
+  aktion: 264,
 };
+
+function istAktionErforderlich(b: Buchung): boolean {
+  return (
+    b.zahlungsstatus === "offen" ||
+    (b.buchungsart === "ausgabe" && b.kostenart === null) ||
+    (b.buchungsart === "miete_ist" && b.vertrag_id === null)
+  );
+}
 
 function toggleArrayItem<T>(list: T[], item: T): T[] {
   return list.includes(item)
@@ -124,17 +142,24 @@ export function BuchungenView() {
   const aktuellesJahr = useMemo(() => new Date().getFullYear(), []);
   const initialYearCheckedRef = useRef(false);
 
-  // Filter (Standard: aktuelles Jahr + Beträge > 100 €)
+  // Filter (alle über Spaltenköpfe steuerbar; Standard: aktuelles Jahr, alle Beträge)
   const [filterObjektId, setFilterObjektId] = useState<number | "">("");
   const [filterEinheitId, setFilterEinheitId] = useState<number | "">("");
   const [filterJahr, setFilterJahr] = useState<number | "">(aktuellesJahr);
-  const [filterUeber100, setFilterUeber100] = useState<boolean>(true);
+  const [filterBetragRichtung, setFilterBetragRichtung] = useState<
+    "alle" | "einnahmen" | "ausgaben"
+  >("alle");
+  const [filterBetragMinText, setFilterBetragMinText] = useState("");
+  const [filterBetragMaxText, setFilterBetragMaxText] = useState("");
   const [filterArten, setFilterArten] = useState<Buchungsart[]>([]);
   const [filterStatus, setFilterStatus] = useState<Zahlungsstatus | "">("");
   const [filterKostenarten, setFilterKostenarten] = useState<
     KostenartSchluessel[]
   >([]);
   const [filterText, setFilterText] = useState("");
+  const [filterAktion, setFilterAktion] = useState<
+    "alle" | "erforderlich" | "erledigt"
+  >("alle");
 
   // Popover state & refs (fixed positioning against overflow-x-auto clipping)
   const [openPopover, setOpenPopover] = useState<FilterPopoverKey | null>(null);
@@ -143,7 +168,10 @@ export function BuchungenView() {
   );
   const datumBtnRef = useRef<HTMLButtonElement | null>(null);
   const artBtnRef = useRef<HTMLButtonElement | null>(null);
+  const sucheBtnRef = useRef<HTMLButtonElement | null>(null);
   const objektBtnRef = useRef<HTMLButtonElement | null>(null);
+  const betragBtnRef = useRef<HTMLButtonElement | null>(null);
+  const aktionBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   // Modals
@@ -183,8 +211,22 @@ export function BuchungenView() {
   const [formBetragText, setFormBetragText] = useState("");
   const [formLohn35aText, setFormLohn35aText] = useState("0,00");
   const [saving, setSaving] = useState(false);
+  const [savingBezahlt, setSavingBezahlt] = useState(false);
+  const loadSeqRef = useRef(0);
+  const belegSeqRef = useRef(0);
+
+  useEscapeKey(bezahltModalBuchung !== null && !savingBezahlt, () =>
+    setBezahltModalBuchung(null),
+  );
+  useEscapeKey(belegPreviewLoading || belegPreview !== null, () => {
+    belegSeqRef.current += 1;
+    setBelegPreviewLoading(false);
+    setBelegPreview(null);
+  });
+  useEscapeKey(editModalOpen && !saving, () => setEditModalOpen(false));
 
   const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -194,6 +236,7 @@ export function BuchungenView() {
         vertraege_liste(),
         buchungen_liste(),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setObjekte(objs);
       setEinheiten(einhs);
       setVertraege(verts);
@@ -210,22 +253,28 @@ export function BuchungenView() {
         }
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Buchungen konnten nicht geladen werden.",
       );
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [aktuellesJahr]);
 
   const reloadBuchungen = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setError(null);
     try {
       const list = await buchungen_liste();
+      if (seq !== loadSeqRef.current) return;
       setAllBuchungen(list);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
@@ -245,14 +294,22 @@ export function BuchungenView() {
           ? datumBtnRef.current
           : key === "art_kostenart"
             ? artBtnRef.current
-            : objektBtnRef.current;
+            : key === "suche"
+              ? sucheBtnRef.current
+              : key === "betrag"
+                ? betragBtnRef.current
+                : key === "aktion"
+                  ? aktionBtnRef.current
+                  : objektBtnRef.current;
       if (!btn) return null;
       const rect = btn.getBoundingClientRect();
       const width = POPOVER_WIDTH[key];
       const top = rect.bottom + 6;
+      const rawLeft =
+        key === "betrag" || key === "aktion" ? rect.right - width : rect.left;
       const left = Math.max(
         12,
-        Math.min(rect.left, window.innerWidth - width - 12),
+        Math.min(rawLeft, window.innerWidth - width - 12),
       );
       const maxHeight = Math.max(220, window.innerHeight - top - 16);
       return { top, left, maxHeight, width };
@@ -284,7 +341,10 @@ export function BuchungenView() {
       if (
         datumBtnRef.current?.contains(target) ||
         artBtnRef.current?.contains(target) ||
-        objektBtnRef.current?.contains(target)
+        sucheBtnRef.current?.contains(target) ||
+        objektBtnRef.current?.contains(target) ||
+        betragBtnRef.current?.contains(target) ||
+        aktionBtnRef.current?.contains(target)
       ) {
         return;
       }
@@ -338,6 +398,16 @@ export function BuchungenView() {
     return Array.from(yearSet).sort((a, b) => b - a);
   }, [allBuchungen, filterJahr]);
 
+  const betragMinCent = useMemo(() => {
+    const parsed = parseEuroToCent(filterBetragMinText);
+    return parsed !== null && parsed > 0 ? Math.abs(parsed) : null;
+  }, [filterBetragMinText]);
+
+  const betragMaxCent = useMemo(() => {
+    const parsed = parseEuroToCent(filterBetragMaxText);
+    return parsed !== null && parsed > 0 ? Math.abs(parsed) : null;
+  }, [filterBetragMaxText]);
+
   const filteredBuchungen = useMemo(() => {
     const query = filterText.trim().toLowerCase();
     return allBuchungen.filter((b) => {
@@ -347,7 +417,22 @@ export function BuchungenView() {
       if (filterEinheitId !== "" && b.einheit_id !== filterEinheitId) {
         return false;
       }
-      if (filterUeber100 && Math.abs(b.betrag_brutto_cent) <= 10_000) {
+      if (filterBetragRichtung === "einnahmen" && b.betrag_brutto_cent <= 0) {
+        return false;
+      }
+      if (filterBetragRichtung === "ausgaben" && b.betrag_brutto_cent >= 0) {
+        return false;
+      }
+      if (
+        betragMinCent !== null &&
+        Math.abs(b.betrag_brutto_cent) < betragMinCent
+      ) {
+        return false;
+      }
+      if (
+        betragMaxCent !== null &&
+        Math.abs(b.betrag_brutto_cent) > betragMaxCent
+      ) {
         return false;
       }
       if (filterJahr !== "") {
@@ -366,6 +451,12 @@ export function BuchungenView() {
         filterKostenarten.length > 0 &&
         (!b.kostenart || !filterKostenarten.includes(b.kostenart))
       ) {
+        return false;
+      }
+      if (filterAktion === "erforderlich" && !istAktionErforderlich(b)) {
+        return false;
+      }
+      if (filterAktion === "erledigt" && istAktionErforderlich(b)) {
         return false;
       }
       if (query) {
@@ -389,10 +480,13 @@ export function BuchungenView() {
     filterObjektId,
     filterEinheitId,
     filterJahr,
-    filterUeber100,
+    filterBetragRichtung,
+    betragMinCent,
+    betragMaxCent,
     filterStatus,
     filterArten,
     filterKostenarten,
+    filterAktion,
     filterText,
   ]);
 
@@ -400,26 +494,36 @@ export function BuchungenView() {
     (filterJahr !== "" ? 1 : 0) + (filterStatus !== "" ? 1 : 0);
   const artKostenartFilterCount =
     filterArten.length + filterKostenarten.length;
+  const sucheFilterCount = filterText.trim() !== "" ? 1 : 0;
   const objektEinheitFilterCount =
     (filterObjektId !== "" ? 1 : 0) + (filterEinheitId !== "" ? 1 : 0);
+  const betragFilterCount =
+    (filterBetragRichtung !== "alle" ? 1 : 0) +
+    (betragMinCent !== null ? 1 : 0) +
+    (betragMaxCent !== null ? 1 : 0);
+  const aktionFilterCount = filterAktion !== "alle" ? 1 : 0;
 
-  const hasExtraFilters =
+  const hasAnyFilterOrSearch =
     filterStatus !== "" ||
     artKostenartFilterCount > 0 ||
+    sucheFilterCount > 0 ||
     objektEinheitFilterCount > 0 ||
-    filterText.trim() !== "";
-  const hasAnyFilterOrSearch =
-    hasExtraFilters || filterJahr !== aktuellesJahr || !filterUeber100;
+    betragFilterCount > 0 ||
+    aktionFilterCount > 0 ||
+    filterJahr !== aktuellesJahr;
 
   function resetAllFilters() {
     setFilterObjektId("");
     setFilterEinheitId("");
     setFilterJahr(aktuellesJahr);
-    setFilterUeber100(true);
+    setFilterBetragRichtung("alle");
+    setFilterBetragMinText("");
+    setFilterBetragMaxText("");
     setFilterArten([]);
     setFilterStatus("");
     setFilterKostenarten([]);
     setFilterText("");
+    setFilterAktion("alle");
     setOpenPopover(null);
     setPopoverCoords(null);
   }
@@ -427,6 +531,13 @@ export function BuchungenView() {
   const activeChips = useMemo(() => {
     const chips: Array<{ key: string; label: string; onRemove: () => void }> =
       [];
+    if (filterJahr !== aktuellesJahr) {
+      chips.push({
+        key: "jahr",
+        label: filterJahr === "" ? "Zeitraum: Alle Jahre" : `Jahr: ${filterJahr}`,
+        onRemove: () => setFilterJahr(aktuellesJahr),
+      });
+    }
     if (filterStatus !== "") {
       chips.push({
         key: "status",
@@ -450,6 +561,13 @@ export function BuchungenView() {
           setFilterKostenarten((prev) => prev.filter((item) => item !== ka)),
       });
     }
+    if (filterText.trim() !== "") {
+      chips.push({
+        key: "suche",
+        label: `Suche: „${filterText.trim()}“`,
+        onRemove: () => setFilterText(""),
+      });
+    }
     if (filterObjektId !== "") {
       const objName =
         objekte.find((o) => o.id === filterObjektId)?.bezeichnung ??
@@ -470,14 +588,54 @@ export function BuchungenView() {
         onRemove: () => setFilterEinheitId(""),
       });
     }
+    if (filterBetragRichtung !== "alle") {
+      chips.push({
+        key: "betrag-richtung",
+        label:
+          filterBetragRichtung === "einnahmen"
+            ? "Nur Einnahmen (+)"
+            : "Nur Ausgaben (−)",
+        onRemove: () => setFilterBetragRichtung("alle"),
+      });
+    }
+    if (betragMinCent !== null) {
+      chips.push({
+        key: "betrag-min",
+        label: `Betrag ≥ ${formatCent(betragMinCent)}`,
+        onRemove: () => setFilterBetragMinText(""),
+      });
+    }
+    if (betragMaxCent !== null) {
+      chips.push({
+        key: "betrag-max",
+        label: `Betrag ≤ ${formatCent(betragMaxCent)}`,
+        onRemove: () => setFilterBetragMaxText(""),
+      });
+    }
+    if (filterAktion !== "alle") {
+      chips.push({
+        key: "aktion",
+        label:
+          filterAktion === "erforderlich"
+            ? "Aktion erforderlich"
+            : "Keine Aktion / Erledigt",
+        onRemove: () => setFilterAktion("alle"),
+      });
+    }
     return chips;
   }, [
+    aktuellesJahr,
     filterJahr,
     filterStatus,
     filterArten,
     filterKostenarten,
+    filterText,
     filterObjektId,
     filterEinheitId,
+    filterBetragRichtung,
+    betragMinCent,
+    betragMaxCent,
+    filterAktion,
     objekte,
     einheiten,
   ]);
@@ -539,6 +697,7 @@ export function BuchungenView() {
 
   async function saveBuchung(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
 
     if (!formObjektId) {
@@ -629,7 +788,8 @@ export function BuchungenView() {
 
   async function confirmBezahlt(e: React.FormEvent) {
     e.preventDefault();
-    if (!bezahltModalBuchung || !bezahltDatum) return;
+    if (!bezahltModalBuchung || !bezahltDatum || savingBezahlt) return;
+    setSavingBezahlt(true);
     setError(null);
     try {
       await buchung_als_bezahlt_markieren(bezahltModalBuchung.id, bezahltDatum);
@@ -641,23 +801,30 @@ export function BuchungenView() {
           ? err.message
           : "Status konnte nicht aktualisiert werden.",
       );
+    } finally {
+      setSavingBezahlt(false);
     }
   }
 
   async function openOriginalBeleg(belegId: number) {
+    const seq = ++belegSeqRef.current;
     setBelegPreviewLoading(true);
     setError(null);
     try {
       const inhalt = await beleg_datei_lesen(belegId);
+      if (seq !== belegSeqRef.current) return;
       setBelegPreview(inhalt);
     } catch (err) {
+      if (seq !== belegSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Originalbeleg konnte nicht geöffnet werden.",
       );
     } finally {
-      setBelegPreviewLoading(false);
+      if (seq === belegSeqRef.current) {
+        setBelegPreviewLoading(false);
+      }
     }
   }
 
@@ -694,45 +861,9 @@ export function BuchungenView() {
         </div>
       )}
 
-      {/* Schlanke Aktionszeile über der Tabelle */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5">
+      {/* Ruhige Summen- & Aktionsleiste (Filter sitzen komplett in der Tabellen-Kopfzeile) */}
+      <div className="flex flex-wrap items-center justify-between gap-3 py-1">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm tabular-nums">
-          <div className="flex items-center gap-1.5">
-            <select
-              aria-label="Jahr wählen"
-              value={filterJahr === "" ? "alle" : String(filterJahr)}
-              onChange={(e) =>
-                setFilterJahr(
-                  e.target.value === "alle" ? "" : Number(e.target.value),
-                )
-              }
-              className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-semibold text-[var(--text-primary)] cursor-pointer focus:outline-none focus:border-[var(--accent)]"
-            >
-              {availableYears.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-              <option value="alle">Alle Jahre</option>
-            </select>
-
-            <button
-              type="button"
-              aria-pressed={filterUeber100}
-              onClick={() => setFilterUeber100((prev) => !prev)}
-              title="Standardmäßig nur Beträge über 100 € anzeigen – klicken für alle Beträge"
-              className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
-                filterUeber100
-                  ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {filterUeber100 ? "> 100 €" : "Alle Beträge"}
-            </button>
-          </div>
-
-          <span className="hidden sm:inline h-4 w-px bg-[var(--bg-hover)]" />
-
           <div className="flex items-baseline gap-1.5">
             <span className="text-xs text-[var(--text-muted)]">
               Einnahmen {zeitraumLabel}
@@ -741,14 +872,14 @@ export function BuchungenView() {
               {formatCent(summeEinnahmen)}
             </span>
           </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--bg-hover)]" />
+          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
           <div className="flex items-baseline gap-1.5">
             <span className="text-xs text-[var(--text-muted)]">Ausgaben</span>
             <span className="font-semibold text-[var(--text-primary)]">
               {formatCent(Math.abs(summeAusgabenBezahlt))}
             </span>
           </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--bg-hover)]" />
+          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
           <div className="flex items-baseline gap-1.5">
             <span className="text-xs text-[var(--text-muted)]">Saldo</span>
             <span
@@ -761,7 +892,7 @@ export function BuchungenView() {
               {formatCent(summeSaldo)}
             </span>
           </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--bg-hover)]" />
+          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
           <div className="flex items-baseline gap-1.5">
             <span className="text-xs text-[var(--text-muted)]">Offen</span>
             <span className="font-semibold text-amber-700 dark:text-amber-300">
@@ -775,17 +906,6 @@ export function BuchungenView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="pointer-events-none h-4 w-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              placeholder="Suchen (Aussteller, Zweck …)"
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              className="input-field pl-9 w-60 sm:w-64"
-            />
-          </div>
-
           {hasAnyFilterOrSearch && (
             <button
               type="button"
@@ -898,7 +1018,32 @@ export function BuchungenView() {
                     </button>
                   </th>
 
-                  <th className="py-2.5 px-3">Aussteller &amp; Beschreibung</th>
+                  <th className="py-2.5 px-3">
+                    <button
+                      ref={sucheBtnRef}
+                      type="button"
+                      onClick={() => togglePopover("suche")}
+                      aria-expanded={openPopover === "suche"}
+                      aria-haspopup="dialog"
+                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+                        sucheFilterCount > 0 || openPopover === "suche"
+                          ? "text-[var(--accent-text)]"
+                          : ""
+                      }`}
+                    >
+                      <span>Aussteller &amp; Beschreibung</span>
+                      {sucheFilterCount > 0 && (
+                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          {sucheFilterCount}
+                        </span>
+                      )}
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform ${
+                          openPopover === "suche" ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+                  </th>
 
                   <th className="py-2.5 px-3">
                     <button
@@ -907,7 +1052,7 @@ export function BuchungenView() {
                       onClick={() => togglePopover("objekt_einheit")}
                       aria-expanded={openPopover === "objekt_einheit"}
                       aria-haspopup="dialog"
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] ${
+                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
                         objektEinheitFilterCount > 0 ||
                         openPopover === "objekt_einheit"
                           ? "text-[var(--accent-text)]"
@@ -928,8 +1073,58 @@ export function BuchungenView() {
                     </button>
                   </th>
 
-                  <th className="py-2.5 px-3 text-right">Betrag</th>
-                  <th className="py-2.5 px-4 text-right">Aktionen</th>
+                  <th className="py-2.5 px-3 text-right">
+                    <button
+                      ref={betragBtnRef}
+                      type="button"
+                      onClick={() => togglePopover("betrag")}
+                      aria-expanded={openPopover === "betrag"}
+                      aria-haspopup="dialog"
+                      className={`inline-flex items-center justify-end gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+                        betragFilterCount > 0 || openPopover === "betrag"
+                          ? "text-[var(--accent-text)]"
+                          : ""
+                      }`}
+                    >
+                      <span>Betrag</span>
+                      {betragFilterCount > 0 && (
+                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          {betragFilterCount}
+                        </span>
+                      )}
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform ${
+                          openPopover === "betrag" ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+                  </th>
+                  <th className="py-2.5 px-4 text-right">
+                    <button
+                      ref={aktionBtnRef}
+                      type="button"
+                      onClick={() => togglePopover("aktion")}
+                      aria-expanded={openPopover === "aktion"}
+                      aria-haspopup="dialog"
+                      className={`inline-flex items-center justify-end gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] ${
+                        aktionFilterCount > 0 || openPopover === "aktion"
+                          ? "text-[var(--accent-text)]"
+                          : ""
+                      }`}
+                    >
+                      <span>Aktionen</span>
+                      {aktionFilterCount > 0 && (
+                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          {aktionFilterCount}
+                        </span>
+                      )}
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform ${
+                          openPopover === "aktion" ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
@@ -1343,6 +1538,222 @@ export function BuchungenView() {
               </div>
             )}
 
+            {openPopover === "suche" && (
+              <div className="p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Textsuche
+                  </span>
+                  {filterText !== "" && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterText("")}
+                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                    >
+                      Leeren
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <Search className="pointer-events-none h-3.5 w-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="Aussteller, Beschreibung, Zweck, IBAN …"
+                    value={filterText}
+                    onChange={(e) => setFilterText(e.target.value)}
+                    className="input-field pl-8 text-xs"
+                  />
+                </div>
+              </div>
+            )}
+
+            {openPopover === "betrag" && (
+              <div className="p-3.5 space-y-3.5 overflow-y-auto">
+                <div>
+                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)] mb-1.5">
+                    Richtung
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { value: "alle", label: "Alle" },
+                        { value: "einnahmen", label: "Einnahmen" },
+                        { value: "ausgaben", label: "Ausgaben" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setFilterBetragRichtung(opt.value)}
+                        className={`rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${
+                          filterBetragRichtung === opt.value
+                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="border-t border-[var(--border-hairline)] pt-3">
+                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)] mb-1.5">
+                    Schnellfilter Mindestbetrag
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { label: "Alle", min: "" },
+                      { label: "≥ 100 €", min: "100" },
+                      { label: "≥ 500 €", min: "500" },
+                      { label: "≥ 1.000 €", min: "1000" },
+                    ].map((preset) => {
+                      const active =
+                        (preset.min === "" && betragMinCent === null) ||
+                        (preset.min !== "" &&
+                          betragMinCent === Number(preset.min) * 100);
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setFilterBetragMinText(preset.min)}
+                          className={`rounded-md border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
+                            active
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                              : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="border-t border-[var(--border-hairline)] pt-3 grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                      Mindestbetrag (€)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="z. B. 100"
+                      value={filterBetragMinText}
+                      onChange={(e) => setFilterBetragMinText(e.target.value)}
+                      className="input-field py-1.5 text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                      Höchstbetrag (€)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      placeholder="z. B. 2500"
+                      value={filterBetragMaxText}
+                      onChange={(e) => setFilterBetragMaxText(e.target.value)}
+                      className="input-field py-1.5 text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                {betragFilterCount > 0 && (
+                  <div className="border-t border-[var(--border-hairline)] pt-2.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterBetragRichtung("alle");
+                        setFilterBetragMinText("");
+                        setFilterBetragMaxText("");
+                      }}
+                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                    >
+                      Spaltenfilter zurücksetzen
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {openPopover === "aktion" && (
+              <div className="p-3.5 space-y-2.5 overflow-y-auto">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Handlungsbedarf
+                  </span>
+                  {filterAktion !== "alle" && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterAktion("alle")}
+                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                    >
+                      Zurücksetzen
+                    </button>
+                  )}
+                </div>
+                <div className="space-y-1">
+                  {(
+                    [
+                      {
+                        value: "alle",
+                        label: "Alle Buchungen",
+                        hint: "Ohne Aktionsfilter",
+                      },
+                      {
+                        value: "erforderlich",
+                        label: "Aktion erforderlich",
+                        hint: "Offene Zahlung oder fehlende Zuordnung",
+                      },
+                      {
+                        value: "erledigt",
+                        label: "Keine Aktion / Erledigt",
+                        hint: "Vollständig bezahlt und zugeordnet",
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = filterAktion === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setFilterAktion(opt.value);
+                          setOpenPopover(null);
+                          setPopoverCoords(null);
+                        }}
+                        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          active
+                            ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <div>
+                          <div
+                            className={`text-xs ${
+                              active
+                                ? "font-semibold text-[var(--accent-text)]"
+                                : "font-medium text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            {opt.hint}
+                          </div>
+                        </div>
+                        {active && (
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {openPopover === "objekt_einheit" && (
               <div className="p-3.5 space-y-3 overflow-y-auto">
                 <div>
@@ -1532,16 +1943,32 @@ export function BuchungenView() {
 
       {/* Modal: Schnell als bezahlt markieren */}
       {bezahltModalBuchung && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bezahlt-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingBezahlt) {
+              setBezahltModalBuchung(null);
+            }
+          }}
+        >
           <div className="card w-full max-w-sm">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              <h3
+                id="bezahlt-modal-title"
+                className="text-base font-semibold text-[var(--text-primary)]"
+              >
                 Als bezahlt markieren
               </h3>
               <button
                 type="button"
-                onClick={() => setBezahltModalBuchung(null)}
+                onClick={() => {
+                  if (!savingBezahlt) setBezahltModalBuchung(null);
+                }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1571,13 +1998,18 @@ export function BuchungenView() {
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={savingBezahlt}
                   onClick={() => setBezahltModalBuchung(null)}
                   className="btn-secondary"
                 >
                   Abbrechen
                 </button>
-                <button type="submit" className="btn-primary">
-                  Bestätigen
+                <button
+                  type="submit"
+                  disabled={savingBezahlt}
+                  className="btn-primary"
+                >
+                  {savingBezahlt ? "Speichert …" : "Bestätigen"}
                 </button>
               </div>
             </form>
@@ -1587,16 +2019,36 @@ export function BuchungenView() {
 
       {/* Modal: Originalbeleg ansehen */}
       {(belegPreviewLoading || belegPreview) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="buchung-beleg-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              belegSeqRef.current += 1;
+              setBelegPreviewLoading(false);
+              setBelegPreview(null);
+            }
+          }}
+        >
           <div className="card w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
-              <h3 className="text-base font-semibold text-[var(--text-primary)] truncate">
+              <h3
+                id="buchung-beleg-title"
+                className="text-base font-semibold text-[var(--text-primary)] truncate"
+              >
                 {belegPreview?.dateiname ?? "Originalbeleg"}
               </h3>
               <button
                 type="button"
-                onClick={() => setBelegPreview(null)}
+                onClick={() => {
+                  belegSeqRef.current += 1;
+                  setBelegPreviewLoading(false);
+                  setBelegPreview(null);
+                }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1621,18 +2073,34 @@ export function BuchungenView() {
 
       {/* Modal: Buchung anlegen / bearbeiten */}
       {editModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="buchung-edit-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !saving) {
+              setEditModalOpen(false);
+            }
+          }}
+        >
           <div className="card w-full max-w-2xl my-auto">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+              <h3
+                id="buchung-edit-title"
+                className="text-base font-semibold text-[var(--text-primary)]"
+              >
                 {editingBuchung
                   ? "Buchung bearbeiten"
                   : "Neue manuelle Buchung"}
               </h3>
               <button
                 type="button"
-                onClick={() => setEditModalOpen(false)}
+                onClick={() => {
+                  if (!saving) setEditModalOpen(false);
+                }}
                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>

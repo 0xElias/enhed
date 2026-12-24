@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, QrCode, X } from "lucide-react";
+import { Check, Copy, X } from "lucide-react";
 import type { Buchung, GiroCodeErgebnis } from "../types/domain";
 import { formatCent, formatIban, getHeuteIso } from "../lib/format";
+import { useEscapeKey } from "../lib/useEscapeKey";
 import {
   buchung_als_bezahlt_markieren,
   girocode_erzeugen,
@@ -24,6 +25,8 @@ export function GiroCodeModal({
   const [zahlungsdatum, setZahlungsdatum] = useState(getHeuteIso());
   const [savingPaid, setSavingPaid] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+
+  useEscapeKey(!savingPaid, onClose);
 
   useEffect(() => {
     let active = true;
@@ -89,21 +92,27 @@ export function GiroCodeModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
-      <div className="card w-full max-w-xl overflow-hidden shadow-2xl">
-        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
-              <QrCode className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                GiroCode (EPC-QR) zum Überweisen
-              </h3>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Lokal erzeugt (EPC069-12) – direkt mit der Banking-App scannen
-              </p>
-            </div>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="girocode-modal-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !savingPaid) onClose();
+      }}
+    >
+      <div className="card w-fit min-w-[460px] max-w-[92vw] max-h-[90vh] overflow-y-auto shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-4">
+          <div>
+            <h3
+              id="girocode-modal-title"
+              className="text-base font-semibold text-[var(--text-primary)]"
+            >
+              GiroCode (EPC-QR) zum Überweisen
+            </h3>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Lokal erzeugt (EPC069-12) – direkt mit der Banking-App scannen
+            </p>
           </div>
           <button
             type="button"
@@ -115,7 +124,7 @@ export function GiroCodeModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-5">
+        <div className="p-6 space-y-5">
           {loading && (
             <div className="py-10 text-center text-sm text-[var(--text-secondary)]">
               GiroCode wird lokal erzeugt …
@@ -129,7 +138,7 @@ export function GiroCodeModal({
           )}
 
           {!loading && giroCode && (
-            <div className="grid grid-cols-1 gap-5 sm:grid-cols-[200px_1fr] items-start">
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-[204px_minmax(340px,auto)] items-start">
               {/* QR-Code Box (heller Hintergrund für sichere Kamera-Erkennung auch im Dark Mode) */}
               <div className="flex flex-col items-center rounded-xl border border-[var(--border-hairline)] bg-white p-3">
                 <img
@@ -232,21 +241,21 @@ function CopyRow({
   copied: boolean;
   onCopy: () => void;
 }) {
+  const valueClass = highlight
+    ? "text-base font-bold text-[var(--text-primary)] tabular-nums whitespace-nowrap"
+    : mono
+      ? "font-mono text-[13px] whitespace-nowrap tabular-nums font-medium text-[var(--text-primary)]"
+      : value.length <= 54
+        ? "text-sm font-medium text-[var(--text-primary)] sm:whitespace-nowrap break-words"
+        : "text-sm font-medium text-[var(--text-primary)] break-words";
+
   return (
-    <div className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
-      <div className="min-w-0">
+    <div className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5">
+      <div className="min-w-0 flex-1">
         <div className="text-[11px] font-medium text-[var(--text-secondary)]">
           {label}
         </div>
-        <div
-          className={`break-all ${mono ? "font-mono text-xs" : ""} ${
-            highlight
-              ? "text-base font-bold text-[var(--text-primary)] tabular-nums"
-              : "font-medium text-[var(--text-primary)]"
-          }`}
-        >
-          {value}
-        </div>
+        <div className={valueClass}>{value}</div>
       </div>
       <button
         type="button"

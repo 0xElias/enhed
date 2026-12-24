@@ -312,10 +312,15 @@ export interface CsvProfil {
 
 export interface VermieterAbsender {
   name: string;
+  vorname?: string;
+  nachname?: string;
   strasse: string;
   plz_ort: string;
   iban: string;
   kontakt: string;
+  email?: string;
+  telefon_festnetz?: string;
+  telefon_mobil?: string;
 }
 
 export interface BestandProfil {

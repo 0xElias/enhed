@@ -1,11 +1,63 @@
 import type { Einstellungen, MietkontoUebersicht, VermieterAbsender } from "../types/domain";
-import { formatCent, formatDatum, formatIban, getHeuteIso } from "./format";
+import { readScopedStorage, writeScopedStorage } from "./bestandScope";
+import {
+  formatCent,
+  formatDatum,
+  formatIban,
+  formatIbanInput,
+  formatTelefonDeutsch,
+  getHeuteIso,
+} from "./format";
 
 export type { VermieterAbsender };
 
 export const ABSENDER_STORAGE_KEY = "enhed.absender";
+export const EMAIL_CLIENT_STORAGE_KEY = "enhed.email_client";
 
 export type ErinnerungsStufe = "erinnerung" | "mahnung";
+export type EmailClientModus = "system" | "gmail" | "outlook_web";
+
+export function loadEmailClientModus(): EmailClientModus {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return "system";
+    }
+    const raw = window.localStorage.getItem(EMAIL_CLIENT_STORAGE_KEY);
+    if (raw === "gmail" || raw === "outlook_web" || raw === "system") {
+      return raw;
+    }
+    return "system";
+  } catch {
+    return "system";
+  }
+}
+
+export function saveEmailClientModus(modus: EmailClientModus): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(EMAIL_CLIENT_STORAGE_KEY, modus);
+    }
+  } catch {
+    // Speicher nicht verfügbar
+  }
+}
+
+export function buildEmailComposeUrl(
+  modus: EmailClientModus,
+  params: { to: string; subject: string; body: string },
+): string {
+  const to = encodeURIComponent(params.to.trim());
+  const subject = encodeURIComponent(params.subject);
+  const body = encodeURIComponent(params.body);
+
+  if (modus === "gmail") {
+    return `https://mail.google.com/mail/?view=cm&fs=1&to=${to}&su=${subject}&body=${body}`;
+  }
+  if (modus === "outlook_web") {
+    return `https://outlook.live.com/mail/0/deeplink/compose?to=${to}&subject=${subject}&body=${body}`;
+  }
+  return `mailto:${to}?subject=${subject}&body=${body}`;
+}
 
 export function formatEmpfaengerName(
   mietername: string,
@@ -21,16 +73,165 @@ export function formatEmpfaengerName(
   return mietername;
 }
 
+export function splitAbsenderName(name: string): {
+  vorname: string;
+  nachname: string;
+} {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { vorname: "", nachname: "" };
+  if (parts.length === 1) return { vorname: parts[0], nachname: "" };
+  return {
+    vorname: parts.slice(0, -1).join(" "),
+    nachname: parts[parts.length - 1],
+  };
+}
+
+export function getAbsenderVollerName(
+  data: Partial<VermieterAbsender>,
+): string {
+  const combined = [
+    data.vorname?.trim() ?? "",
+    data.nachname?.trim() ?? "",
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  return combined || (data.name?.trim() ?? "");
+}
+
+export function getAbsenderKontaktZeile(
+  data: Partial<VermieterAbsender>,
+): string {
+  const teile: string[] = [];
+  const email = data.email?.trim() ?? "";
+  const fest = data.telefon_festnetz?.trim()
+    ? formatTelefonDeutsch(data.telefon_festnetz, "festnetz")
+    : "";
+  const mobil = data.telefon_mobil?.trim()
+    ? formatTelefonDeutsch(data.telefon_mobil, "mobil")
+    : "";
+
+  if (email) teile.push(email);
+  if (fest) teile.push(`Tel. ${fest}`);
+  if (mobil) teile.push(`Mobil ${mobil}`);
+
+  return teile.length > 0 ? teile.join(" · ") : (data.kontakt?.trim() ?? "");
+}
+
+function parseKontaktTeile(kontakt: string): {
+  email: string;
+  telefon_festnetz: string;
+  telefon_mobil: string;
+} {
+  const email = extractEmailFromKontakt(kontakt);
+  const rest = email ? kontakt.replace(email, "") : kontakt;
+  let fest = "";
+  let mobil = "";
+
+  for (const rawSeg of rest.split(/[·|,\n;]+/)) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    const isMobilLabel = /\b(mobil|handy)\b/i.test(seg);
+    const cleaned = seg
+      .replace(/^(tel\.?|telefon|festnetz|mobil|handy)\s*:?\s*/i, "")
+      .trim();
+    const digits = cleaned.replace(/\D/g, "");
+    if (digits.length < 5) continue;
+    const looksMobile =
+      isMobilLabel || /^(?:\+49|0049|0)\s*(?:\(0\)\s*)?1[567]/.test(cleaned);
+    if (looksMobile && !mobil) {
+      mobil = formatTelefonDeutsch(cleaned, "mobil");
+    } else if (!looksMobile && !fest) {
+      fest = formatTelefonDeutsch(cleaned, "festnetz");
+    }
+  }
+
+  return { email, telefon_festnetz: fest, telefon_mobil: mobil };
+}
+
+export function migrateAbsender(
+  raw: Partial<VermieterAbsender>,
+): VermieterAbsender {
+  const rawName = typeof raw.name === "string" ? raw.name.trim() : "";
+  const hasStructuredName =
+    typeof raw.vorname === "string" || typeof raw.nachname === "string";
+  const split =
+    !hasStructuredName && rawName
+      ? splitAbsenderName(rawName)
+      : {
+          vorname: typeof raw.vorname === "string" ? raw.vorname.trim() : "",
+          nachname: typeof raw.nachname === "string" ? raw.nachname.trim() : "",
+        };
+
+  const rawKontakt = typeof raw.kontakt === "string" ? raw.kontakt.trim() : "";
+  const hasStructuredKontakt =
+    typeof raw.email === "string" ||
+    typeof raw.telefon_festnetz === "string" ||
+    typeof raw.telefon_mobil === "string";
+  const kontaktParsed =
+    !hasStructuredKontakt && rawKontakt
+      ? parseKontaktTeile(rawKontakt)
+      : {
+          email: typeof raw.email === "string" ? raw.email.trim() : "",
+          telefon_festnetz:
+            typeof raw.telefon_festnetz === "string"
+              ? formatTelefonDeutsch(raw.telefon_festnetz, "festnetz")
+              : "",
+          telefon_mobil:
+            typeof raw.telefon_mobil === "string"
+              ? formatTelefonDeutsch(raw.telefon_mobil, "mobil")
+              : "",
+        };
+
+  const strasse = typeof raw.strasse === "string" ? raw.strasse.trim() : "";
+  const plz_ort = typeof raw.plz_ort === "string" ? raw.plz_ort.trim() : "";
+  const iban =
+    typeof raw.iban === "string" ? formatIbanInput(raw.iban) : "";
+
+  const draft: VermieterAbsender = {
+    name: rawName,
+    vorname: split.vorname,
+    nachname: split.nachname,
+    strasse,
+    plz_ort,
+    iban,
+    kontakt: rawKontakt,
+    email: kontaktParsed.email,
+    telefon_festnetz: kontaktParsed.telefon_festnetz,
+    telefon_mobil: kontaktParsed.telefon_mobil,
+  };
+
+  draft.name = getAbsenderVollerName(draft);
+  draft.kontakt = getAbsenderKontaktZeile(draft);
+  return draft;
+}
+
 export function syncAbsenderFromEinstellungen(einstellungen: Einstellungen): {
   absender: VermieterAbsender;
   needsUpload: boolean;
 } {
   const ausDatei = einstellungen.vermieter_absender;
+  const ausCache = loadVermieterAbsender();
   if (ausDatei && hasAbsenderDetails(ausDatei)) {
-    const clean = saveVermieterAbsender(ausDatei);
+    const migriertDatei = migrateAbsender(ausDatei);
+    const cachePasst =
+      hasAbsenderDetails(ausCache) &&
+      getAbsenderVollerName(ausCache) === getAbsenderVollerName(migriertDatei) &&
+      formatIbanInput(ausCache.iban) === migriertDatei.iban;
+    const basis = cachePasst
+      ? migrateAbsender({
+          ...migriertDatei,
+          vorname: ausCache.vorname || migriertDatei.vorname,
+          nachname: ausCache.nachname || migriertDatei.nachname,
+          email: ausCache.email || migriertDatei.email,
+          telefon_festnetz:
+            ausCache.telefon_festnetz || migriertDatei.telefon_festnetz,
+          telefon_mobil: ausCache.telefon_mobil || migriertDatei.telefon_mobil,
+        })
+      : migriertDatei;
+    const clean = saveVermieterAbsender(basis);
     return { absender: clean, needsUpload: false };
   }
-  const ausCache = loadVermieterAbsender();
   if (hasAbsenderDetails(ausCache)) {
     return { absender: ausCache, needsUpload: true };
   }
@@ -40,53 +241,39 @@ export function syncAbsenderFromEinstellungen(einstellungen: Einstellungen): {
 export function emptyAbsender(): VermieterAbsender {
   return {
     name: "",
+    vorname: "",
+    nachname: "",
     strasse: "",
     plz_ort: "",
     iban: "",
     kontakt: "",
+    email: "",
+    telefon_festnetz: "",
+    telefon_mobil: "",
   };
 }
 
 export function loadVermieterAbsender(): VermieterAbsender {
   try {
-    if (typeof window === "undefined" || !window.localStorage) {
-      return emptyAbsender();
-    }
-    const raw = window.localStorage.getItem(ABSENDER_STORAGE_KEY);
+    const raw = readScopedStorage(ABSENDER_STORAGE_KEY);
     if (!raw) return emptyAbsender();
     const parsed = JSON.parse(raw) as Partial<VermieterAbsender>;
-    return {
-      name: typeof parsed.name === "string" ? parsed.name : "",
-      strasse: typeof parsed.strasse === "string" ? parsed.strasse : "",
-      plz_ort: typeof parsed.plz_ort === "string" ? parsed.plz_ort : "",
-      iban: typeof parsed.iban === "string" ? parsed.iban : "",
-      kontakt: typeof parsed.kontakt === "string" ? parsed.kontakt : "",
-    };
+    return migrateAbsender(parsed);
   } catch {
     return emptyAbsender();
   }
 }
 
 export function saveVermieterAbsender(data: VermieterAbsender): VermieterAbsender {
-  const clean: VermieterAbsender = {
-    name: data.name.trim(),
-    strasse: data.strasse.trim(),
-    plz_ort: data.plz_ort.trim(),
-    iban: data.iban.trim(),
-    kontakt: data.kontakt.trim(),
-  };
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem(ABSENDER_STORAGE_KEY, JSON.stringify(clean));
-    }
-  } catch {
-    // Speicher nicht verfügbar
-  }
+  const clean = migrateAbsender(data);
+  writeScopedStorage(ABSENDER_STORAGE_KEY, JSON.stringify(clean));
   return clean;
 }
 
 export function hasAbsenderDetails(data: VermieterAbsender): boolean {
-  return Boolean(data.name.trim() || data.iban.trim() || data.strasse.trim());
+  return Boolean(
+    getAbsenderVollerName(data) || data.iban.trim() || data.strasse.trim(),
+  );
 }
 
 export function extractEmailFromKontakt(kontakt: string | null): string {
@@ -138,7 +325,11 @@ export function buildZahlungserinnerungText(
   const ibanZeile = absender.iban.trim()
     ? `Empfänger-IBAN: ${formatIban(absender.iban)}`
     : "Empfänger-IBAN: [Bitte in Einstellungen ergänzen]";
-  const absenderName = absender.name.trim() || "[Ihr Name / Vermieter]";
+  const absenderName =
+    getAbsenderVollerName(absender) || "[Ihr Name / Vermieter]";
+  const freundlicheSignatur =
+    absender.vorname?.trim() ? absender.vorname.trim() : absenderName;
+  const kontaktZeile = getAbsenderKontaktZeile(absender);
   const verwendungszweck = `Miete ${mietkonto.einheit_bezeichnung}`;
 
   if (stufe === "erinnerung") {
@@ -157,8 +348,8 @@ export function buildZahlungserinnerungText(
       "Sollte sich Ihre Zahlung mit dieser Erinnerung überschnitten haben, betrachten Sie dieses Schreiben bitte als gegenstandslos. Bei Rückfragen melden Sie sich gerne direkt bei mir.",
       "",
       "Vielen Dank und freundliche Grüße",
-      absenderName,
-      absender.kontakt ? absender.kontakt : "",
+      freundlicheSignatur,
+      kontaktZeile,
     ]
       .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
       .join("\n")
@@ -181,7 +372,7 @@ export function buildZahlungserinnerungText(
     "",
     "Mit freundlichen Grüßen",
     absenderName,
-    absender.kontakt ? absender.kontakt : "",
+    kontaktZeile,
   ]
     .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
     .join("\n")

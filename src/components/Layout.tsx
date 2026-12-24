@@ -16,6 +16,10 @@ interface LayoutProps {
   aktiveSeite: AppSeite;
   onNavigate: (seite: AppSeite) => void;
   status: DatenordnerStatus;
+  fullHeight?: boolean;
+  istBeispielBestand?: boolean;
+  onZuEigenemBestandWechseln?: () => void;
+  wechselLaedt?: boolean;
   updateInfo?: AppUpdateVerfuegbar | null;
   updateBusy?: boolean;
   updateError?: string | null;
@@ -42,6 +46,10 @@ export function Layout({
   aktiveSeite,
   onNavigate,
   status,
+  fullHeight = false,
+  istBeispielBestand = false,
+  onZuEigenemBestandWechseln,
+  wechselLaedt = false,
   updateInfo,
   updateBusy = false,
   updateError,
@@ -143,7 +151,13 @@ export function Layout({
         </div>
       </aside>
 
-      <main className="flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
+      <main
+        className={
+          fullHeight
+            ? "flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
+            : "flex-1 overflow-y-auto bg-[var(--bg-canvas)]"
+        }
+      >
         {status.schreibgeschuetzt && (
           <div className="border-b border-amber-300 bg-amber-50 px-7 py-3 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
             <strong>Schreibgeschützter Modus:</strong>{" "}
@@ -151,7 +165,37 @@ export function Layout({
               "Die Datenbank stammt aus einer neueren Enhed-Version. Bitte installieren Sie das aktuelle Update, bevor Sie Änderungen vornehmen."}
           </div>
         )}
-        <div className="w-full px-7 py-6">{children}</div>
+        {istBeispielBestand && !status.schreibgeschuetzt && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-7 py-2.5 text-xs">
+            <span className="text-[var(--text-secondary)]">
+              <strong className="font-semibold text-[var(--text-primary)]">
+                Beispielbestand aktiv
+              </strong>{" "}
+              — Erkunden Sie Enhed mit realistischen Musterdaten.
+            </span>
+            {onZuEigenemBestandWechseln && (
+              <button
+                type="button"
+                onClick={onZuEigenemBestandWechseln}
+                disabled={wechselLaedt}
+                className="btn-secondary px-3 py-1 text-xs shrink-0"
+              >
+                {wechselLaedt
+                  ? "Wechselt …"
+                  : "In eigenen Bestand wechseln"}
+              </button>
+            )}
+          </div>
+        )}
+        <div
+          className={
+            fullHeight
+              ? "w-full flex-1 min-h-0 flex flex-col px-7 py-6"
+              : "w-full px-7 py-6"
+          }
+        >
+          {children}
+        </div>
       </main>
     </div>
   );

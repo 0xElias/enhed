@@ -48,6 +48,8 @@ import {
   renderPdfToPngBase64,
 } from "./PdfPreview";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { findeNachfolgeVertrag } from "../lib/vertragsStatus";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 type WizardStep = 1 | 2 | 3;
 
@@ -57,6 +59,57 @@ interface VertraegeViewProps {
   prefillEinheitId?: number | null;
   onPrefillEinheitHandled?: () => void;
   onOpenMietkonto?: (vertragId: number) => void;
+}
+
+function gruppiereVertragsKetten(
+  objVertraege: Vertrag[],
+  einheiten: Einheit[],
+): Vertrag[][] {
+  const einheitName = new Map(einheiten.map((e) => [e.id, e.bezeichnung]));
+  const sortiert = [...objVertraege].sort((a, b) => {
+    const ea = einheitName.get(a.einheit_id) ?? "";
+    const eb = einheitName.get(b.einheit_id) ?? "";
+    const eCmp = ea.localeCompare(eb, "de");
+    if (eCmp !== 0) return eCmp;
+    const dCmp = a.vertragsbeginn.localeCompare(b.vertragsbeginn);
+    return dCmp !== 0 ? dCmp : a.id - b.id;
+  });
+
+  const idsImObjekt = new Set(sortiert.map((v) => v.id));
+  const nextById = new Map<number, Vertrag>();
+  const hatVorgaenger = new Set<number>();
+
+  for (const v of sortiert) {
+    const nach = findeNachfolgeVertrag(v, sortiert);
+    if (nach && idsImObjekt.has(nach.id) && !hatVorgaenger.has(nach.id)) {
+      nextById.set(v.id, nach);
+      hatVorgaenger.add(nach.id);
+    }
+  }
+
+  const ketten: Vertrag[][] = [];
+  const visited = new Set<number>();
+
+  for (const v of sortiert) {
+    if (hatVorgaenger.has(v.id) || visited.has(v.id)) continue;
+    const kette: Vertrag[] = [];
+    let cur: Vertrag | undefined = v;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      kette.push(cur);
+      cur = nextById.get(cur.id);
+    }
+    if (kette.length > 0) ketten.push(kette);
+  }
+
+  for (const v of sortiert) {
+    if (!visited.has(v.id)) {
+      visited.add(v.id);
+      ketten.push([v]);
+    }
+  }
+
+  return ketten;
 }
 
 export function VertraegeView({
@@ -111,12 +164,20 @@ export function VertraegeView({
   const [pendingDeleteVertrag, setPendingDeleteVertrag] =
     useState<Vertrag | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [savingKondition, setSavingKondition] = useState(false);
   const [highlightedId, setHighlightedId] = useState<number | null>(null);
   const [archivOffen, setArchivOffen] = useState(false);
   const cardRefs = useRef<Record<number, HTMLElement | null>>({});
+  const loadSeqRef = useRef(0);
   const heuteIso = useMemo(() => getHeuteIso(), []);
 
+  useEscapeKey(modalOpen && !saving, () => setModalOpen(false));
+  useEscapeKey(kondVertrag !== null && !savingKondition, () =>
+    setKondVertrag(null),
+  );
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -125,9 +186,7 @@ export function VertraegeView({
         einheiten_liste(),
         vertraege_liste(),
       ]);
-      setObjekte(objs);
-      setEinheiten(einhs);
-      setVertraege(verts);
+      if (seq !== loadSeqRef.current) return;
 
       const kondEntries = await Promise.all(
         verts.map(async (v) => {
@@ -135,19 +194,28 @@ export function VertraegeView({
           return [v.id, list] as const;
         }),
       );
+      if (seq !== loadSeqRef.current) return;
+
       const map: Record<number, Mietkondition[]> = {};
       for (const [vid, list] of kondEntries) {
         map[vid] = list;
       }
+
+      setObjekte(objs);
+      setEinheiten(einhs);
+      setVertraege(verts);
       setKonditionenMap(map);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Verträge konnten nicht geladen werden.",
       );
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -355,6 +423,7 @@ export function VertraegeView({
 
   async function saveVertrag(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
     setError(null);
 
     if (!einheitId) {
@@ -461,13 +530,14 @@ export function VertraegeView({
 
   async function addKondition(e: React.FormEvent) {
     e.preventDefault();
-    if (!kondVertrag) return;
+    if (!kondVertrag || savingKondition) return;
     const kalt = parseEuroToCent(neueKondKaltText);
     const nk = parseEuroToCent(neueKondNkText) ?? 0;
     if (!neueKondAb || kalt === null || kalt < 0 || nk < 0) {
       setError("Bitte gültiges Datum sowie gültige Beträge für Kaltmiete und NK angeben.");
       return;
     }
+    setSavingKondition(true);
     setError(null);
     try {
       await mietkondition_speichern({
@@ -484,10 +554,14 @@ export function VertraegeView({
           ? err.message
           : "Mietkondition konnte nicht gespeichert werden.",
       );
+    } finally {
+      setSavingKondition(false);
     }
   }
 
   async function deleteKondition(vertragId: number, kondId: number) {
+    if (savingKondition) return;
+    setSavingKondition(true);
     setError(null);
     try {
       await mietkondition_loeschen(kondId);
@@ -499,6 +573,8 @@ export function VertraegeView({
           ? err.message
           : "Mietkondition konnte nicht gelöscht werden.",
       );
+    } finally {
+      setSavingKondition(false);
     }
   }
 
@@ -576,10 +652,18 @@ export function VertraegeView({
               (v) => v.vertragsende !== null && v.vertragsende < heuteIso,
             );
 
-            const renderVertragCard = (v: Vertrag, istBeendet = false) => {
+            const renderVertragCard = (
+              v: Vertrag,
+              istBeendet = false,
+              istNachfolgerInKette = false,
+            ) => {
               const aktKond = getAktuelleKondition(v.id);
               const kondCount = (konditionenMap[v.id] ?? []).length;
               const einh = einheiten.find((e) => e.id === v.einheit_id);
+              const nachfolger =
+                !istBeendet && v.vertragsende
+                  ? findeNachfolgeVertrag(v, vertraege)
+                  : null;
               return (
                 <article
                   key={v.id}
@@ -601,10 +685,15 @@ export function VertraegeView({
                         <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
                           {einh ? einh.bezeichnung : getEinheitLabel(v.einheit_id)}
                         </span>
+                        {istNachfolgerInKette && (
+                          <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
+                            Folgevertrag ab {formatDatum(v.vertragsbeginn)}
+                          </span>
+                        )}
                         {v.vertragsende && (
                           <span
                             className={`rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                              istBeendet
+                              istBeendet || nachfolger
                                 ? "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
                                 : "border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200"
                             }`}
@@ -613,6 +702,27 @@ export function VertraegeView({
                             {formatDatum(v.vertragsende)}
                           </span>
                         )}
+                        {!istBeendet &&
+                          v.vertragsende &&
+                          (nachfolger ? (
+                            <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)] tabular-nums">
+                              Nachfolgevertrag: {nachfolger.mietername} ab{" "}
+                              {formatDatum(nachfolger.vertragsbeginn)}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-2">
+                              <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200">
+                                Nachmieter gesucht
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openNewVertrag(v.einheit_id)}
+                                className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                              >
+                                + Nachfolgevertrag
+                              </button>
+                            </span>
+                          ))}
                       </div>
                       <div className="text-[13px] text-[var(--text-secondary)] flex flex-wrap gap-x-4 gap-y-1">
                         <span>
@@ -742,7 +852,61 @@ export function VertraegeView({
                           </span>
                         </div>
                         <div className="grid grid-cols-1 gap-4">
-                          {objVertraege.map((v) => renderVertragCard(v, false))}
+                          {gruppiereVertragsKetten(objVertraege, einheiten).map(
+                            (kette) => {
+                              if (kette.length === 1) {
+                                return renderVertragCard(kette[0], false);
+                              }
+                              const einh = einheiten.find(
+                                (e) => e.id === kette[0].einheit_id,
+                              );
+                              return (
+                                <div
+                                  key={`kette-${kette.map((item) => item.id).join("-")}`}
+                                  className="space-y-2.5"
+                                >
+                                  <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-[var(--text-secondary)]">
+                                    <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 font-semibold text-[var(--accent-text)]">
+                                      Nahtlose Nachfolge
+                                    </span>
+                                    <span className="font-semibold text-[var(--text-primary)]">
+                                      {einh
+                                        ? einh.bezeichnung
+                                        : getEinheitLabel(kette[0].einheit_id)}
+                                    </span>
+                                    <span className="truncate">
+                                      {kette
+                                        .map((item) => item.mietername)
+                                        .join(" → ")}
+                                    </span>
+                                  </div>
+                                  <div className="relative pl-7 space-y-3">
+                                    <span
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute left-2.5 top-7 bottom-7 w-px bg-[var(--accent)]/45"
+                                    />
+                                    {kette.map((v, idx) => (
+                                      <div key={v.id} className="relative">
+                                        <span
+                                          aria-hidden="true"
+                                          className="pointer-events-none absolute -left-[18px] top-7 h-px w-[18px] bg-[var(--accent)]/45"
+                                        />
+                                        <span
+                                          aria-hidden="true"
+                                          className={`pointer-events-none absolute -left-[22px] top-[23px] h-2.5 w-2.5 rounded-full border-2 ${
+                                            idx === 0
+                                              ? "border-[var(--accent)] bg-[var(--accent)]"
+                                              : "border-[var(--accent)] bg-[var(--bg-surface)]"
+                                          }`}
+                                        />
+                                        {renderVertragCard(v, false, idx > 0)}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            },
+                          )}
                         </div>
                       </section>
                     );
@@ -784,11 +948,24 @@ export function VertraegeView({
 
       {/* Modal: Vertrag schrittweise anlegen / bearbeiten */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="vertrag-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !saving) {
+              setModalOpen(false);
+            }
+          }}
+        >
           <div className="card w-full max-w-2xl my-auto">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
               <div>
-                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                <h3
+                  id="vertrag-modal-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
                   {editingVertrag
                     ? `Vertrag bearbeiten: ${editingVertrag.mietername}`
                     : "Neuen Mietvertrag anlegen"}
@@ -799,8 +976,11 @@ export function VertraegeView({
               </div>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  if (!saving) setModalOpen(false);
+                }}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1153,11 +1333,24 @@ export function VertraegeView({
 
       {/* Modal: Zeitlich versionierte Mietkonditionen */}
       {kondVertrag && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="konditionen-modal-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !savingKondition) {
+              setKondVertrag(null);
+            }
+          }}
+        >
           <div className="card w-full max-w-xl">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
               <div>
-                <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                <h3
+                  id="konditionen-modal-title"
+                  className="text-base font-semibold text-[var(--text-primary)]"
+                >
                   Mietkonditionen: {kondVertrag.mietername}
                 </h3>
                 <p className="text-xs text-[var(--text-muted)]">
@@ -1166,8 +1359,11 @@ export function VertraegeView({
               </div>
               <button
                 type="button"
-                onClick={() => setKondVertrag(null)}
+                onClick={() => {
+                  if (!savingKondition) setKondVertrag(null);
+                }}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1221,9 +1417,13 @@ export function VertraegeView({
                   </div>
                 </div>
                 <div className="flex justify-end">
-                  <button type="submit" className="btn-primary text-xs px-3 py-1.5">
+                  <button
+                    type="submit"
+                    disabled={savingKondition}
+                    className="btn-primary text-xs px-3 py-1.5"
+                  >
                     <Plus className="h-3.5 w-3.5" />
-                    Kondition hinzufügen
+                    {savingKondition ? "Speichert …" : "Kondition hinzufügen"}
                   </button>
                 </div>
               </form>
@@ -1257,8 +1457,9 @@ export function VertraegeView({
                         </div>
                         <button
                           type="button"
+                          disabled={savingKondition}
                           onClick={() => void deleteKondition(kondVertrag.id, k.id)}
-                          className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
+                          className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 disabled:opacity-50"
                           title="Kondition löschen"
                         >
                           <Trash2 className="h-4 w-4" />

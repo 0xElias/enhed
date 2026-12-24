@@ -5,8 +5,6 @@ import { BelegeView } from "./BelegeView";
 interface BelegeImportViewProps {
   activeTab: BelegeImportTab;
   onTabChange: (tab: BelegeImportTab) => void;
-  initialFile?: File | null;
-  onInitialFileHandled?: () => void;
 }
 
 const TABS: { id: BelegeImportTab; label: string }[] = [
@@ -17,8 +15,6 @@ const TABS: { id: BelegeImportTab; label: string }[] = [
 export function BelegeImportView({
   activeTab,
   onTabChange,
-  initialFile,
-  onInitialFileHandled,
 }: BelegeImportViewProps) {
   return (
     <div className="w-full space-y-5">
@@ -61,11 +57,7 @@ export function BelegeImportView({
       </div>
 
       {activeTab === "belege" ? (
-        <BelegeView
-          embedded
-          initialFile={initialFile}
-          onInitialFileHandled={onInitialFileHandled}
-        />
+        <BelegeView embedded />
       ) : (
         <BankImportView embedded />
       )}

@@ -7,12 +7,15 @@ import { initTheme } from "./lib/theme";
 import { initFontSize } from "./lib/fontSize";
 import "./index.css";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 initTheme();
 initFontSize();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary quelle="app-root">
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );

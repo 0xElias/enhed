@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MietkontoUebersicht } from "../types/domain";
+import * as tauriApi from "../lib/tauri";
 import {
   ZahlungserinnerungModal,
   buildBriefPrintHtml,
@@ -39,8 +40,13 @@ const mockKonto: MietkontoUebersicht = {
 };
 
 describe("ZahlungserinnerungModal", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it("befüllt E-Mail, Betrag und wechselt sauber zwischen Erinnerung und Mahnung", () => {
@@ -67,7 +73,7 @@ describe("ZahlungserinnerungModal", () => {
     expect(textarea.value).toContain("rechtliche Schritte");
   });
 
-  it("erzeugt DIN-5008-Briefdruck ohne Browser-Kopfzeilen und ohne doppelten Mitmieter", () => {
+  it("erzeugt sachlichen DIN-5008-Briefdruck ohne KI-Klammer-Artefakte", () => {
     const html = buildBriefPrintHtml({
       absender: {
         name: "Elias Zeiler",
@@ -95,5 +101,41 @@ describe("ZahlungserinnerungModal", () => {
     expect(html).toContain("DE67 4334 3434 3434 00");
     expect(html).toContain("350,00 €");
     expect(html).not.toContain("Lukas Weber & Lukas Weber");
+    expect(html).not.toContain("payment-box");
+    expect(html).not.toContain("border-left");
+  });
+
+  it("wechselt in die In-App-Briefvorschau und öffnet Google Mail per Auswahl", () => {
+    const externSpy = vi
+      .spyOn(tauriApi, "extern_oeffnen")
+      .mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    render(
+      <ZahlungserinnerungModal
+        open
+        mietkonto={mockKonto}
+        onClose={onClose}
+      />,
+    );
+
+    const clientSelect = screen.getByLabelText(
+      "E-Mail-Programm wählen",
+    ) as HTMLSelectElement;
+    fireEvent.change(clientSelect, { target: { value: "gmail" } });
+    fireEvent.click(screen.getByRole("button", { name: "In Google Mail öffnen" }));
+
+    expect(externSpy).toHaveBeenCalledTimes(1);
+    expect(externSpy.mock.calls[0][0]).toContain(
+      "https://mail.google.com/mail/?view=cm&fs=1",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Briefvorschau / Drucken" }),
+    );
+    expect(screen.getByTitle("DIN-5008-Briefvorschau")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Jetzt drucken / als PDF speichern" }),
+    ).toBeTruthy();
   });
 });

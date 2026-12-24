@@ -67,24 +67,33 @@ export async function renderPdfToPngBase64(
   ensurePdfWorker();
   const copy = new Uint8Array(bytes);
   const doc = await pdfjsLib.getDocument({ data: copy }).promise;
-  const count = Math.min(doc.numPages, maxPages);
-  const images: string[] = [];
+  try {
+    const count = Math.min(doc.numPages, maxPages);
+    const images: string[] = [];
 
-  for (let pageNum = 1; pageNum <= count; pageNum++) {
-    const page = await doc.getPage(pageNum);
-    const viewport = page.getViewport({ scale });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.ceil(viewport.width);
-    canvas.height = Math.ceil(viewport.height);
-    const ctx = canvas.getContext("2d");
-    if (!ctx) continue;
+    for (let pageNum = 1; pageNum <= count; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      const canvas = document.createElement("canvas");
+      try {
+        const viewport = page.getViewport({ scale });
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
 
-    await page.render({ canvasContext: ctx, viewport }).promise;
-    images.push(canvas.toDataURL("image/png"));
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        images.push(canvas.toDataURL("image/png"));
+      } finally {
+        page.cleanup();
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+
+    return images;
+  } finally {
+    await doc.destroy();
   }
-
-  await doc.destroy();
-  return images;
 }
 
 /**
@@ -97,23 +106,32 @@ export async function extractPdfText(
   ensurePdfWorker();
   const copy = new Uint8Array(bytes);
   const doc = await pdfjsLib.getDocument({ data: copy }).promise;
-  const count = Math.min(doc.numPages, maxPages);
-  const parts: string[] = [];
+  try {
+    const count = Math.min(doc.numPages, maxPages);
+    const parts: string[] = [];
 
-  for (let pageNum = 1; pageNum <= count; pageNum++) {
-    const page = await doc.getPage(pageNum);
-    const textContent = await page.getTextContent();
-    const pageText = textContent.items
-      .map((item) => ("str" in item && typeof item.str === "string" ? item.str : ""))
-      .filter(Boolean)
-      .join(" ");
-    if (pageText.trim()) {
-      parts.push(`--- Seite ${pageNum} ---\n${pageText.trim()}`);
+    for (let pageNum = 1; pageNum <= count; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      try {
+        const textContent = await page.getTextContent();
+        const pageText = textContent.items
+          .map((item) =>
+            "str" in item && typeof item.str === "string" ? item.str : "",
+          )
+          .filter(Boolean)
+          .join(" ");
+        if (pageText.trim()) {
+          parts.push(`--- Seite ${pageNum} ---\n${pageText.trim()}`);
+        }
+      } finally {
+        page.cleanup();
+      }
     }
-  }
 
-  await doc.destroy();
-  return parts.join("\n\n");
+    return parts.join("\n\n");
+  } finally {
+    await doc.destroy();
+  }
 }
 
 interface PdfPreviewProps {
@@ -154,6 +172,7 @@ export function PdfPreview({
     }
 
     let cancelled = false;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
 
     async function loadPdf() {
@@ -171,8 +190,8 @@ export function PdfPreview({
           throw new Error("Keine PDF-Daten vorhanden.");
         }
 
-        const task = pdfjsLib.getDocument({ data: rawBytes });
-        loadedDoc = await task.promise;
+        loadingTask = pdfjsLib.getDocument({ data: rawBytes });
+        loadedDoc = await loadingTask.promise;
         if (cancelled) {
           await loadedDoc.destroy();
           return;
@@ -201,6 +220,8 @@ export function PdfPreview({
       cancelled = true;
       if (loadedDoc) {
         void loadedDoc.destroy();
+      } else if (loadingTask) {
+        void loadingTask.destroy();
       }
     };
   }, [isPdf, base64Daten, bytes]);
@@ -213,8 +234,9 @@ export function PdfPreview({
 
     async function renderPage() {
       if (!pdfDoc || !canvasRef.current) return;
+      let page: pdfjsLib.PDFPageProxy | null = null;
       try {
-        const page = await pdfDoc.getPage(pageNum);
+        page = await pdfDoc.getPage(pageNum);
         if (cancelled || !canvasRef.current) return;
 
         const dpr = window.devicePixelRatio || 1;
@@ -242,6 +264,8 @@ export function PdfPreview({
         ) {
           setError(err.message);
         }
+      } finally {
+        page?.cleanup();
       }
     }
 

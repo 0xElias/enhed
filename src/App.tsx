@@ -7,6 +7,7 @@ import type {
   Einstellungen,
 } from "./types/domain";
 import {
+  bestand_neu_anlegen,
   datenordner_status,
   datenordner_waehlen_und_oeffnen,
   dialog_ordner_waehlen,
@@ -18,6 +19,11 @@ import {
   sucheNachUpdateLeise,
 } from "./lib/updater";
 import { syncAbsenderFromEinstellungen } from "./lib/absender";
+import {
+  istBeispielBestandPfad,
+  setAktiverBestandPfad,
+} from "./lib/bestandScope";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { DashboardView } from "./components/DashboardView";
@@ -45,6 +51,7 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<AppUpdateVerfuegbar | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [wechselLaedt, setWechselLaedt] = useState(false);
 
   useEffect(() => {
     void initialisieren();
@@ -56,6 +63,7 @@ export function App() {
         datenordner_status(),
         einstellungen_laden(),
       ]);
+      setAktiverBestandPfad(s.datenordner);
       setStatus(s);
       const synced = syncAbsenderFromEinstellungen(e);
       if (synced.needsUpload) {
@@ -142,6 +150,7 @@ export function App() {
     try {
       const neu = await datenordner_waehlen_und_oeffnen(pfad);
       const neueEinst = await einstellungen_laden();
+      setAktiverBestandPfad(neu.datenordner);
       setStatus(neu);
       setEinstellungen(neueEinst);
       setAktiveSeite("dashboard");
@@ -216,6 +225,7 @@ export function App() {
       <OnboardingWizard
         initialEinstellungen={einstellungen}
         onComplete={(neuerStatus, neueEinstellungen) => {
+          setAktiverBestandPfad(neuerStatus.datenordner);
           setStatus(neuerStatus);
           setEinstellungen(neueEinstellungen);
           setAktiveSeite("dashboard");
@@ -224,69 +234,119 @@ export function App() {
     );
   }
 
+  async function handleZuEigenemBestandWechseln() {
+    if (!einstellungen || wechselLaedt) return;
+    setWechselLaedt(true);
+    try {
+      const bek = einstellungen.bekannte_bestaende ?? [];
+      const vorhandenerEigener = bek.find(
+        (b) => !istBeispielBestandPfad(b.pfad, bek),
+      );
+      const neu = vorhandenerEigener
+        ? await datenordner_waehlen_und_oeffnen(vorhandenerEigener.pfad)
+        : await bestand_neu_anlegen("Mein Bestand");
+      const neueEinst = await einstellungen_laden();
+      setAktiverBestandPfad(neu.datenordner);
+      setStatus(neu);
+      setEinstellungen(neueEinst);
+      setAktiveSeite("dashboard");
+    } catch (err) {
+      setLadefehler(
+        err instanceof Error
+          ? err.message
+          : "Wechsel in den eigenen Bestand fehlgeschlagen.",
+      );
+    } finally {
+      setWechselLaedt(false);
+    }
+  }
+
   return (
     <Layout
       aktiveSeite={aktiveSeite}
       onNavigate={(seite) => navigate(seite)}
       status={status}
+      fullHeight={aktiveSeite === "mietkonto"}
+      istBeispielBestand={istBeispielBestandPfad(
+        status.datenordner,
+        einstellungen.bekannte_bestaende,
+      )}
+      onZuEigenemBestandWechseln={() => void handleZuEigenemBestandWechseln()}
+      wechselLaedt={wechselLaedt}
       updateInfo={updateInfo}
       updateBusy={updateBusy}
       updateError={updateError}
       onInstallUpdate={() => void handleInstallUpdate()}
     >
-      {aktiveSeite === "dashboard" && (
-        <DashboardView
-          onNavigate={navigate}
-          onOpenMietkonto={(vertragId) => {
-            setFocusMietkontoVertragId(vertragId);
-            setAktiveSeite("mietkonto");
-          }}
-        />
-      )}
-      {aktiveSeite === "objekte" && (
-        <ObjekteView
-          onOpenVertrag={(vertragId) => {
-            setFocusVertragId(vertragId);
-            setAktiveSeite("vertraege");
-          }}
-          onCreateVertragForEinheit={(einheitId) => {
-            setPrefillVertragEinheitId(einheitId);
-            setAktiveSeite("vertraege");
-          }}
-        />
-      )}
-      {aktiveSeite === "vertraege" && (
-        <VertraegeView
-          focusVertragId={focusVertragId}
-          onFocusVertragHandled={() => setFocusVertragId(null)}
-          prefillEinheitId={prefillVertragEinheitId}
-          onPrefillEinheitHandled={() => setPrefillVertragEinheitId(null)}
-          onOpenMietkonto={(vertragId) => {
-            setFocusMietkontoVertragId(vertragId);
-            setAktiveSeite("mietkonto");
-          }}
-        />
-      )}
-      {aktiveSeite === "mietkonto" && (
-        <MietkontoView
-          initialVertragId={focusMietkontoVertragId}
-          onInitialVertragHandled={() => setFocusMietkontoVertragId(null)}
-          onOpenSettings={() => setAktiveSeite("einstellungen")}
-        />
-      )}
-      {aktiveSeite === "belege_import" && (
-        <BelegeImportView
-          activeTab={belegeImportTab}
-          onTabChange={setBelegeImportTab}
-        />
-      )}
-      {aktiveSeite === "buchungen" && <BuchungenView />}
-      {aktiveSeite === "einstellungen" && (
-        <SettingsView
-          status={status}
-          onStatusChanged={(neuerStatus) => setStatus(neuerStatus)}
-        />
-      )}
+      <ErrorBoundary
+        resetKey={`${aktiveSeite}:${status.datenordner ?? ""}`}
+        quelle={aktiveSeite}
+      >
+        {aktiveSeite === "dashboard" && (
+          <DashboardView
+            onNavigate={navigate}
+            onOpenMietkonto={(vertragId) => {
+              setFocusMietkontoVertragId(vertragId);
+              setAktiveSeite("mietkonto");
+            }}
+            onOpenVertrag={(vertragId) => {
+              setFocusVertragId(vertragId);
+              setAktiveSeite("vertraege");
+            }}
+          />
+        )}
+        {aktiveSeite === "objekte" && (
+          <ObjekteView
+            onOpenVertrag={(vertragId) => {
+              setFocusVertragId(vertragId);
+              setAktiveSeite("vertraege");
+            }}
+            onCreateVertragForEinheit={(einheitId) => {
+              setPrefillVertragEinheitId(einheitId);
+              setAktiveSeite("vertraege");
+            }}
+          />
+        )}
+        {aktiveSeite === "vertraege" && (
+          <VertraegeView
+            focusVertragId={focusVertragId}
+            onFocusVertragHandled={() => setFocusVertragId(null)}
+            prefillEinheitId={prefillVertragEinheitId}
+            onPrefillEinheitHandled={() => setPrefillVertragEinheitId(null)}
+            onOpenMietkonto={(vertragId) => {
+              setFocusMietkontoVertragId(vertragId);
+              setAktiveSeite("mietkonto");
+            }}
+          />
+        )}
+        {aktiveSeite === "mietkonto" && (
+          <MietkontoView
+            initialVertragId={focusMietkontoVertragId}
+            onInitialVertragHandled={() => setFocusMietkontoVertragId(null)}
+            onOpenSettings={() => setAktiveSeite("einstellungen")}
+            onNavigateBankImport={() => navigate("belege_import", "bankimport")}
+          />
+        )}
+        {aktiveSeite === "belege_import" && (
+          <BelegeImportView
+            activeTab={belegeImportTab}
+            onTabChange={setBelegeImportTab}
+          />
+        )}
+        {aktiveSeite === "buchungen" && <BuchungenView />}
+        {aktiveSeite === "einstellungen" && (
+          <SettingsView
+            status={status}
+            onStatusChanged={(neuerStatus) => {
+              setAktiverBestandPfad(neuerStatus.datenordner);
+              setStatus(neuerStatus);
+              void einstellungen_laden()
+                .then((e) => setEinstellungen(e))
+                .catch(() => {});
+            }}
+          />
+        )}
+      </ErrorBoundary>
     </Layout>
   );
 }

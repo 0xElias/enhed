@@ -562,6 +562,47 @@ pub fn baue_user_content(input: &KiDateiInput, anweisung: &str) -> AppResult<Vec
 // HTTP-Client (ein Aufruf an {base_url}/chat/completions)
 // ============================================================================
 
+pub fn validiere_ki_base_url(base_url: &str) -> AppResult<String> {
+    let sauber = base_url.trim().trim_end_matches('/');
+    if sauber.is_empty() {
+        return Err(AppError::Validierung(
+            "In den Einstellungen muss eine KI-Basis-URL hinterlegt sein.".into(),
+        ));
+    }
+
+    let lower = sauber.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(AppError::Validierung(
+                "Ungültige HTTPS-URL für den KI-Endpunkt.".into(),
+            ));
+        }
+        return Ok(sauber.to_string());
+    }
+
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let ist_lokal = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+            after_bracket.is_empty() || after_bracket.starts_with(':')
+        } else {
+            let host = authority.split(':').next().unwrap_or("");
+            host == "localhost" || host == "127.0.0.1"
+        };
+        if ist_lokal {
+            return Ok(sauber.to_string());
+        }
+        return Err(AppError::Validierung(
+            "Unverschlüsseltes http:// ist für den KI-Endpunkt nur lokal (localhost / 127.0.0.1) erlaubt. Bitte https:// verwenden."
+                .into(),
+        ));
+    }
+
+    Err(AppError::Validierung(
+        "Die KI-Basis-URL muss mit https:// (oder lokal http://localhost) beginnen.".into(),
+    ))
+}
+
 async fn sende_chat_completion(
     base_url: &str,
     modell: &str,
@@ -569,12 +610,7 @@ async fn sende_chat_completion(
     system_prompt: &str,
     user_content: Vec<Value>,
 ) -> AppResult<String> {
-    let sauber_base = base_url.trim().trim_end_matches('/');
-    if !sauber_base.starts_with("http://") && !sauber_base.starts_with("https://") {
-        return Err(AppError::Validierung(
-            "Die KI-Basis-URL muss mit http:// oder https:// beginnen.".into(),
-        ));
-    }
+    let sauber_base = validiere_ki_base_url(base_url)?;
     let sauber_modell = modell.trim();
     if sauber_modell.is_empty() {
         return Err(AppError::Validierung(
@@ -868,5 +904,28 @@ mod tests {
             .unwrap()
             .contains("Mietvertrag Kaltmiete"));
         assert_eq!(pdf_content[1]["type"], "file");
+    }
+
+    #[test]
+    fn ki_base_url_erlaubt_https_und_localhost_verbietet_unsicheres_http() {
+        assert_eq!(
+            validiere_ki_base_url("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validiere_ki_base_url("http://localhost:11434/v1").unwrap(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            validiere_ki_base_url("http://127.0.0.1:8080/v1").unwrap(),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            validiere_ki_base_url("http://[::1]:11434/v1").unwrap(),
+            "http://[::1]:11434/v1"
+        );
+        assert!(validiere_ki_base_url("http://api.openai.com/v1").is_err());
+        assert!(validiere_ki_base_url("http://localhost.evil.com/v1").is_err());
+        assert!(validiere_ki_base_url("ftp://example.com").is_err());
     }
 }

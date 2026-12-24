@@ -3,11 +3,18 @@ import type { MietkontoUebersicht } from "../types/domain";
 import {
   ABSENDER_STORAGE_KEY,
   addDaysIso,
+  buildEmailComposeUrl,
   buildZahlungserinnerungBetreff,
   buildZahlungserinnerungText,
   extractEmailFromKontakt,
+  getAbsenderKontaktZeile,
+  getAbsenderVollerName,
+  loadEmailClientModus,
   loadVermieterAbsender,
+  migrateAbsender,
+  saveEmailClientModus,
   saveVermieterAbsender,
+  splitAbsenderName,
 } from "./absender";
 
 const sampleMietkonto: MietkontoUebersicht = {
@@ -118,5 +125,61 @@ describe("Absender & Zahlungserinnerung", () => {
     );
     expect(doppelterName).toContain("Sehr geehrte(r) Hannah & Lukas Weber,");
     expect(doppelterName).not.toContain("Lukas Weber & Lukas Weber");
+  });
+
+  it("migriert bestehende Absenderdaten sauber in Vorname/Nachname, Festnetz, Mobil & E-Mail", () => {
+    expect(splitAbsenderName("Elias Zeiler")).toEqual({
+      vorname: "Elias",
+      nachname: "Zeiler",
+    });
+    expect(splitAbsenderName("Dr. Anna Maria Weber")).toEqual({
+      vorname: "Dr. Anna Maria",
+      nachname: "Weber",
+    });
+
+    const migriert = migrateAbsender({
+      name: "Elias Zeiler",
+      strasse: "Alpenweg 9",
+      plz_ort: "87656 Germaringen",
+      iban: "de89370400440532013000",
+      kontakt: "elias@beispiel.de · 08341/948210 · 01701234567",
+    });
+
+    expect(migriert.vorname).toBe("Elias");
+    expect(migriert.nachname).toBe("Zeiler");
+    expect(migriert.email).toBe("elias@beispiel.de");
+    expect(migriert.telefon_festnetz).toBe("08341 948210");
+    expect(migriert.telefon_mobil).toBe("0170 1234567");
+    expect(migriert.iban).toBe("DE89 3704 0044 0532 0130 00");
+    expect(getAbsenderVollerName(migriert)).toBe("Elias Zeiler");
+    expect(getAbsenderKontaktZeile(migriert)).toBe(
+      "elias@beispiel.de · Tel. 08341 948210 · Mobil 0170 1234567",
+    );
+
+    const erinnerung = buildZahlungserinnerungText(
+      "erinnerung",
+      sampleMietkonto,
+      "2027-01-02",
+      migriert,
+      "2026-12-23",
+    );
+    expect(erinnerung).toContain("Empfänger: Elias Zeiler");
+    expect(erinnerung).toContain("Vielen Dank und freundliche Grüße\nElias\n");
+  });
+
+  it("speichert E-Mail-Versandmodus und erzeugt korrekte Compose-URLs", () => {
+    expect(loadEmailClientModus()).toBe("system");
+    saveEmailClientModus("gmail");
+    expect(loadEmailClientModus()).toBe("gmail");
+
+    const params = {
+      to: "mieter@beispiel.de",
+      subject: "Zahlungserinnerung Miete",
+      body: "Hallo,\nbitte überweisen.",
+    };
+
+    expect(buildEmailComposeUrl("system", params)).toMatch(/^mailto:mieter%40beispiel\.de\?subject=/);
+    expect(buildEmailComposeUrl("gmail", params)).toMatch(/^https:\/\/mail\.google\.com\/mail\/\?view=cm&fs=1&to=/);
+    expect(buildEmailComposeUrl("outlook_web", params)).toMatch(/^https:\/\/outlook\.live\.com\/mail\/0\/deeplink\/compose\?to=/);
   });
 });
