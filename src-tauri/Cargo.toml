@@ -1,6 +1,6 @@
 [package]
 name = "enhed"
-version = "0.1.0"
+version = "0.1.1"
 description = "Enhed — Lokale Vermietungsverwaltung für private Kleinvermieter (Stufe 1)"
 authors = ["Enhed"]
 license = "MIT"
