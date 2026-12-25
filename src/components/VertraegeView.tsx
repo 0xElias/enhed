@@ -384,6 +384,11 @@ export function VertraegeView({
             bezeichnung: einh.bezeichnung,
             nutzungsart: sollNutzung,
             wohnflaeche_hundertstel: einh.wohnflaeche_hundertstel,
+            zimmerzahl_zehntel: einh.zimmerzahl_zehntel ?? null,
+            etage: einh.etage ?? null,
+            balkon_terrasse: einh.balkon_terrasse ?? null,
+            stellplatz: einh.stellplatz ?? null,
+            ausstattung_kurz: einh.ausstattung_kurz ?? null,
           });
         }
       }

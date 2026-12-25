@@ -526,6 +526,11 @@ mod tests {
                 bezeichnung: "EG".into(),
                 nutzungsart: "eigengenutzt".into(),
                 wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
             },
             Einheit {
                 id: 2,
@@ -533,6 +538,11 @@ mod tests {
                 bezeichnung: "OG".into(),
                 nutzungsart: "vermietet".into(),
                 wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
             },
             Einheit {
                 id: 3,
@@ -540,6 +550,11 @@ mod tests {
                 bezeichnung: "DG".into(),
                 nutzungsart: "leerstand".into(),
                 wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
             },
         ];
 

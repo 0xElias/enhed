@@ -1,0 +1,785 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Eye,
+  Info,
+  Printer,
+  X,
+} from "lucide-react";
+import type {
+  AnlageVAuswertung,
+  AnlageVPosition,
+  BelegDateiInhalt,
+  Objekt,
+} from "../types/domain";
+import { formatCent, formatDatum, getHeuteIso } from "../lib/format";
+import { buildAnlageVCsv } from "../lib/anlageVExport";
+import {
+  anlage_v_berechnen,
+  beleg_datei_lesen,
+  csv_datei_exportieren,
+  objekte_liste,
+} from "../lib/tauri";
+import { PdfPreview } from "./PdfPreview";
+import { useEscapeKey } from "../lib/useEscapeKey";
+
+export function AnlageVView() {
+  const aktuellesJahr = useMemo(() => new Date().getFullYear(), []);
+  const [jahr, setJahr] = useState<number>(aktuellesJahr);
+  const [objektId, setObjektId] = useState<number | null>(null);
+  const [objekte, setObjekte] = useState<Objekt[]>([]);
+  const [auswertung, setAuswertung] = useState<AnlageVAuswertung | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [exportInfo, setExportInfo] = useState<string | null>(null);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+
+  // Beleg-Vorschau
+  const [belegPreview, setBelegPreview] = useState<BelegDateiInhalt | null>(
+    null,
+  );
+  const [belegPreviewLoading, setBelegPreviewLoading] = useState(false);
+  const loadSeqRef = useRef(0);
+  const belegSeqRef = useRef(0);
+
+  useEscapeKey(belegPreviewLoading || belegPreview !== null, () => {
+    belegSeqRef.current += 1;
+    setBelegPreviewLoading(false);
+    setBelegPreview(null);
+  });
+
+  const ladeDaten = useCallback(async (zielJahr: number, zielObjektId: number | null) => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const [objs, erg] = await Promise.all([
+        objekte_liste(),
+        anlage_v_berechnen(zielJahr, zielObjektId),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      setObjekte(objs);
+      setAuswertung(erg);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Steuer-Auswertung konnte nicht berechnet werden.",
+      );
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void ladeDaten(jahr, objektId);
+  }, [jahr, objektId, ladeDaten]);
+
+  const objektLabel = useMemo(() => {
+    if (objektId === null) return "Alle Objekte";
+    return (
+      objekte.find((o) => o.id === objektId)?.bezeichnung ??
+      `Objekt #${objektId}`
+    );
+  }, [objektId, objekte]);
+
+  function togglePosition(key: string) {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  async function openOriginalBeleg(belegId: number) {
+    const seq = ++belegSeqRef.current;
+    setBelegPreviewLoading(true);
+    setError(null);
+    try {
+      const inhalt = await beleg_datei_lesen(belegId);
+      if (seq !== belegSeqRef.current) return;
+      setBelegPreview(inhalt);
+    } catch (err) {
+      if (seq !== belegSeqRef.current) return;
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Originalbeleg konnte nicht geöffnet werden.",
+      );
+    } finally {
+      if (seq === belegSeqRef.current) {
+        setBelegPreviewLoading(false);
+      }
+    }
+  }
+
+  async function handleCsvExport() {
+    if (!auswertung || exportBusy) return;
+    setExportBusy(true);
+    setError(null);
+    setExportInfo(null);
+    try {
+      const csvInhalt = buildAnlageVCsv(auswertung, objektLabel);
+      const objektSlug =
+        objektId === null
+          ? "alle-objekte"
+          : objektLabel
+              .toLowerCase()
+              .replace(/[^a-z0-9äöüß]+/gi, "-")
+              .replace(/^-+|-+$/g, "") || `objekt-${objektId}`;
+      const standardName = `enhed-anlage-v-${auswertung.jahr}-${objektSlug}.csv`;
+      const gespeichertPfad = await csv_datei_exportieren(
+        standardName,
+        csvInhalt,
+      );
+      if (gespeichertPfad) {
+        setExportInfo(`CSV-Export gespeichert: ${gespeichertPfad}`);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "CSV-Export konnte nicht gespeichert werden.",
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  function handlePrint() {
+    window.print();
+  }
+
+  const verfuegbareJahre = auswertung?.verfuegbare_jahre ?? [aktuellesJahr];
+
+  function renderPositionRows(
+    bereich: "einnahmen" | "werbungskosten",
+    position: AnlageVPosition,
+  ) {
+    const key = `${bereich}:${position.schluessel}`;
+    const hasBuchungen = position.buchungen.length > 0;
+    const isExpanded = Boolean(expandedKeys[key]) && hasBuchungen;
+
+    return (
+      <div key={key}>
+        <button
+          type="button"
+          onClick={() => hasBuchungen && togglePosition(key)}
+          disabled={!hasBuchungen}
+          aria-expanded={hasBuchungen ? isExpanded : undefined}
+          className={`flex w-full items-center justify-between gap-4 px-5 py-3 text-left transition-colors ${
+            hasBuchungen
+              ? "hover:bg-[var(--bg-subtle)] cursor-pointer"
+              : "cursor-default opacity-75"
+          }`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-muted)]">
+              {hasBuchungen ? (
+                isExpanded ? (
+                  <ChevronDown className="h-4 w-4" />
+                ) : (
+                  <ChevronRight className="h-4 w-4" />
+                )
+              ) : (
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)]" />
+              )}
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-[var(--text-primary)]">
+                  {position.bezeichnung}
+                </span>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                  {position.anzahl_buchungen === 1
+                    ? "1 Buchung"
+                    : `${position.anzahl_buchungen} Buchungen`}
+                </span>
+              </div>
+              <p className="text-xs text-[var(--text-muted)] truncate">
+                {position.untertitel}
+              </p>
+            </div>
+          </div>
+
+          <div
+            className={`shrink-0 text-sm font-semibold tabular-nums ${
+              bereich === "einnahmen" && position.betrag_cent > 0
+                ? "text-[var(--accent-text)]"
+                : position.betrag_cent < 0
+                  ? "text-rose-700 dark:text-rose-400"
+                  : "text-[var(--text-primary)]"
+            }`}
+          >
+            {formatCent(position.betrag_cent)}
+          </div>
+        </button>
+
+        {isExpanded && (
+          <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 px-5 py-2.5">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    <th className="py-1.5 pr-3">Zahlung</th>
+                    <th className="py-1.5 pr-3">Objekt / Einheit</th>
+                    <th className="py-1.5 pr-3">Aussteller / Beschreibung</th>
+                    <th className="py-1.5 pr-3">Kostenart</th>
+                    <th className="py-1.5 text-right pr-3">Betrag</th>
+                    <th className="py-1.5 text-right print:hidden">Beleg</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {position.buchungen.map((b, idx) => (
+                    <tr
+                      key={`${key}:${b.buchung_id}:${idx}`}
+                      className="text-[var(--text-secondary)]"
+                    >
+                      <td className="py-2 pr-3 whitespace-nowrap tabular-nums">
+                        {formatDatum(b.zahlungsdatum)}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {b.objekt_bezeichnung}
+                        </span>
+                        {b.einheit_bezeichnung && (
+                          <span className="text-[var(--text-muted)]">
+                            {" "}
+                            · {b.einheit_bezeichnung}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {b.aussteller ?? "—"}
+                        </span>
+                        {b.beschreibung && (
+                          <span className="text-[var(--text-muted)]">
+                            {" "}
+                            — {b.beschreibung}
+                          </span>
+                        )}
+                        {b.betrag_cent !== b.original_betrag_cent && (
+                          <span className="ml-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
+                            (Anteil aus {formatCent(b.original_betrag_cent)})
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {b.kostenart_bezeichnung ?? "—"}
+                      </td>
+                      <td className="py-2 pr-3 text-right whitespace-nowrap font-medium text-[var(--text-primary)] tabular-nums">
+                        {formatCent(b.betrag_cent)}
+                      </td>
+                      <td className="py-2 text-right whitespace-nowrap print:hidden">
+                        {b.beleg_id ? (
+                          <button
+                            type="button"
+                            onClick={() => void openOriginalBeleg(b.beleg_id!)}
+                            className="btn-ghost py-1 px-2 text-xs"
+                            title="Originalbeleg ansehen"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Beleg
+                          </button>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="w-full space-y-5">
+      {/* Einheitlicher Seitenkopf */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            Steuer (Anlage V)
+          </h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            Einnahmen- und Werbungskosten-Auswertung nach dem strengen Zufluss-/Abflussprinzip (§ 11 EStG).
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 print:hidden">
+          <label className="sr-only" htmlFor="anlage-v-jahr">
+            Steuerjahr
+          </label>
+          <select
+            id="anlage-v-jahr"
+            value={jahr}
+            onChange={(e) => setJahr(Number(e.target.value))}
+            className="input-field w-auto min-w-[104px] tabular-nums"
+          >
+            {verfuegbareJahre.map((j) => (
+              <option key={j} value={j}>
+                Jahr {j}
+              </option>
+            ))}
+          </select>
+
+          <label className="sr-only" htmlFor="anlage-v-objekt">
+            Objektfilter
+          </label>
+          <select
+            id="anlage-v-objekt"
+            value={objektId === null ? "" : String(objektId)}
+            onChange={(e) =>
+              setObjektId(e.target.value === "" ? null : Number(e.target.value))
+            }
+            className="input-field w-auto min-w-[190px]"
+          >
+            <option value="">Alle Objekte</option>
+            {objekte.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.bezeichnung}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => void handleCsvExport()}
+            disabled={loading || !auswertung || exportBusy}
+            className="btn-secondary"
+          >
+            <Download className="h-4 w-4" />
+            CSV für Steuerberater
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            disabled={loading || !auswertung}
+            className="btn-primary"
+          >
+            <Printer className="h-4 w-4" />
+            Drucken / PDF
+          </button>
+        </div>
+      </div>
+
+      {/* Druck-Kopfzeile für DIN A4 */}
+      <div className="hidden print:block border-b border-[var(--border-hairline)] pb-3 text-xs text-[var(--text-secondary)]">
+        Steuerjahr <strong>{jahr}</strong> · Auswahl: <strong>{objektLabel}</strong> · Stand:{" "}
+        <span className="tabular-nums">{formatDatum(getHeuteIso())}</span>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200 print:hidden">
+          {error}
+        </div>
+      )}
+
+      {exportInfo && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-4 py-2.5 text-xs text-[var(--text-secondary)] print:hidden">
+          <span>{exportInfo}</span>
+          <button
+            type="button"
+            onClick={() => setExportInfo(null)}
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            aria-label="Hinweis schließen"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {loading && !auswertung ? (
+        <div className="py-12 text-sm text-[var(--text-muted)]">
+          Steuer-Auswertung wird berechnet …
+        </div>
+      ) : auswertung ? (
+        <>
+          {/* Schlanke Kennzahlenzeile frei auf dem Canvas */}
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-[var(--border-hairline)] pb-4 text-sm tabular-nums">
+            <div className="flex items-baseline gap-2">
+              <span className="text-xs text-[var(--text-muted)]">
+                Einnahmen {auswertung.jahr}
+              </span>
+              <span className="font-semibold text-[var(--accent-text)]">
+                {formatCent(auswertung.summe_einnahmen_cent)}
+              </span>
+            </div>
+            <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
+            <div className="flex items-baseline gap-2">
+              <span className="text-xs text-[var(--text-muted)]">
+                Werbungskosten
+              </span>
+              <span className="font-semibold text-[var(--text-primary)]">
+                {formatCent(auswertung.summe_werbungskosten_cent)}
+              </span>
+            </div>
+            <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
+            <div className="flex items-baseline gap-2">
+              <span className="text-xs text-[var(--text-muted)]">
+                Überschuss / Verlust (vor AfA)
+              </span>
+              <span
+                className={`font-semibold ${
+                  auswertung.ergebnis_cent < 0
+                    ? "text-rose-700 dark:text-rose-400"
+                    : "text-[var(--accent-text)]"
+                }`}
+              >
+                {formatCent(auswertung.ergebnis_cent)}
+              </span>
+            </div>
+            <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
+            <div className="flex items-baseline gap-2">
+              <span className="text-xs text-[var(--text-muted)]">
+                § 35a Lohnanteile
+              </span>
+              <span className="font-semibold text-[var(--text-primary)]">
+                {formatCent(auswertung.summe_lohnanteil_35a_cent)}
+              </span>
+            </div>
+          </div>
+
+          {/* Kompakter Plausibilitäts-Block (nur sichtbar bei Hinweisen) */}
+          {auswertung.pruef_hinweise.length > 0 && (
+            <section className="space-y-2.5">
+              <h2 className="section-heading">
+                Prüf-Hinweise zur Plausibilität ({auswertung.pruef_hinweise.length})
+              </h2>
+              <div className="surface-panel divide-y divide-[var(--border-hairline)]">
+                {auswertung.pruef_hinweise.map((h, idx) => {
+                  const istWarnung = h.schweregrad === "warnung";
+                  return (
+                    <div
+                      key={`${h.kategorie}:${h.buchung_id}:${idx}`}
+                      className="flex flex-wrap items-start justify-between gap-3 px-5 py-3"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        {istWarnung ? (
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        ) : (
+                          <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                        )}
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                            <span>{h.titel}</span>
+                            <span className="font-normal text-[var(--text-muted)]">
+                              · {h.objekt_bezeichnung}
+                            </span>
+                            {h.datum && (
+                              <span className="font-normal text-[var(--text-muted)] tabular-nums">
+                                · {formatDatum(h.datum)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[var(--text-secondary)]">
+                            {h.beschreibung}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                          {formatCent(h.betrag_cent)}
+                        </span>
+                        {h.beleg_id && (
+                          <button
+                            type="button"
+                            onClick={() => void openOriginalBeleg(h.beleg_id!)}
+                            className="btn-ghost py-1 px-2 text-xs print:hidden"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Beleg
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Aufstellungs-Tabelle: Einnahmen -> Werbungskosten -> Ergebnis */}
+          <section className="space-y-2.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="section-heading">
+                Aufstellung Anlage V — {objektLabel} ({auswertung.jahr})
+              </h2>
+              <span className="text-xs text-[var(--text-muted)] print:hidden">
+                Klick auf eine Position zeigt alle Einzelbuchungen
+              </span>
+            </div>
+
+            <div className="surface-panel overflow-hidden divide-y divide-[var(--border-hairline)]">
+              {/* Abschnitt: Einnahmen */}
+              <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                Einnahmen (§ 11 EStG — Zufluss {auswertung.jahr})
+              </div>
+              {auswertung.einnahmen.map((pos) =>
+                renderPositionRows("einnahmen", pos),
+              )}
+              <div className="flex items-center justify-between bg-[var(--bg-subtle)]/50 px-5 py-3 text-sm font-semibold">
+                <span className="text-[var(--text-primary)]">
+                  Summe Einnahmen
+                </span>
+                <span className="text-[var(--accent-text)] tabular-nums">
+                  {formatCent(auswertung.summe_einnahmen_cent)}
+                </span>
+              </div>
+
+              {/* Abschnitt: Werbungskosten */}
+              <div className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-5 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                Werbungskosten (§ 11 EStG — Abfluss {auswertung.jahr})
+              </div>
+              {auswertung.werbungskosten.map((pos) =>
+                renderPositionRows("werbungskosten", pos),
+              )}
+              <div className="flex items-center justify-between bg-[var(--bg-subtle)]/50 px-5 py-3 text-sm font-semibold">
+                <span className="text-[var(--text-primary)]">
+                  Summe Werbungskosten
+                </span>
+                <span className="text-[var(--text-primary)] tabular-nums">
+                  {formatCent(auswertung.summe_werbungskosten_cent)}
+                </span>
+              </div>
+
+              {/* Ergebniszeile */}
+              <div className="flex items-center justify-between bg-[var(--bg-subtle)] px-5 py-3.5">
+                <div>
+                  <div className="text-sm font-bold text-[var(--text-primary)]">
+                    Ergebnis (Überschuss / Verlust vor AfA)
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                    {auswertung.afa_hinweis}
+                  </p>
+                </div>
+                <span
+                  className={`shrink-0 text-base font-bold tabular-nums ${
+                    auswertung.ergebnis_cent < 0
+                      ? "text-rose-700 dark:text-rose-400"
+                      : "text-[var(--accent-text)]"
+                  }`}
+                >
+                  {formatCent(auswertung.ergebnis_cent)}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* Objekt-Aufschlüsselung bei "Alle Objekte" */}
+          {objektId === null && auswertung.objekte.length > 1 && (
+            <section className="space-y-2.5">
+              <h2 className="section-heading">Ergebnis nach Objekten</h2>
+              <div className="surface-panel overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                      <th className="px-5 py-2.5">Objekt</th>
+                      <th className="px-5 py-2.5 text-right">Einnahmen</th>
+                      <th className="px-5 py-2.5 text-right">Werbungskosten</th>
+                      <th className="px-5 py-2.5 text-right">Überschuss / Verlust</th>
+                      <th className="px-5 py-2.5 text-right">§ 35a Lohnanteile</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {auswertung.objekte.map((o) => (
+                      <tr
+                        key={o.objekt_id}
+                        onClick={() => setObjektId(o.objekt_id)}
+                        className="hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                      >
+                        <td className="px-5 py-2.5 font-medium text-[var(--text-primary)]">
+                          {o.objekt_bezeichnung}
+                        </td>
+                        <td className="px-5 py-2.5 text-right tabular-nums text-[var(--accent-text)]">
+                          {formatCent(o.summe_einnahmen_cent)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right tabular-nums text-[var(--text-primary)]">
+                          {formatCent(o.summe_werbungskosten_cent)}
+                        </td>
+                        <td
+                          className={`px-5 py-2.5 text-right font-semibold tabular-nums ${
+                            o.ergebnis_cent < 0
+                              ? "text-rose-700 dark:text-rose-400"
+                              : "text-[var(--accent-text)]"
+                          }`}
+                        >
+                          {formatCent(o.ergebnis_cent)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right tabular-nums text-[var(--text-secondary)]">
+                          {formatCent(o.summe_lohnanteil_35a_cent)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* Separater Block § 35a EStG */}
+          <section className="space-y-2.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="section-heading">
+                Haushaltsnahe Dienstleistungen & Handwerkerleistungen (§ 35a EStG)
+              </h2>
+              <span className="text-xs font-semibold text-[var(--text-primary)] tabular-nums">
+                Summe {auswertung.jahr}: {formatCent(auswertung.summe_lohnanteil_35a_cent)}
+              </span>
+            </div>
+
+            <div className="surface-panel overflow-x-auto">
+              {auswertung.paragraph_35a_eintraege.length === 0 ? (
+                <div className="px-5 py-4 text-xs text-[var(--text-muted)]">
+                  Für {auswertung.jahr} liegen keine bezahlten Buchungen mit ausgewiesenem § 35a-Lohnanteil vor.
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                      <th className="px-5 py-2.5">Zahlung</th>
+                      <th className="px-5 py-2.5">Objekt / Einheit</th>
+                      <th className="px-5 py-2.5">Aussteller / Leistung</th>
+                      <th className="px-5 py-2.5">Kostenart</th>
+                      <th className="px-5 py-2.5 text-right">Bruttobetrag</th>
+                      <th className="px-5 py-2.5 text-right">Lohnanteil § 35a</th>
+                      <th className="px-5 py-2.5 text-right print:hidden">Beleg</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {auswertung.paragraph_35a_eintraege.map((e) => (
+                      <tr key={e.buchung_id} className="text-[var(--text-secondary)]">
+                        <td className="px-5 py-2.5 whitespace-nowrap tabular-nums">
+                          {formatDatum(e.zahlungsdatum)}
+                        </td>
+                        <td className="px-5 py-2.5">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {e.objekt_bezeichnung}
+                          </span>
+                          {e.einheit_bezeichnung && (
+                            <span className="text-[var(--text-muted)]">
+                              {" "}
+                              · {e.einheit_bezeichnung}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-5 py-2.5">
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {e.aussteller ?? "—"}
+                          </span>
+                          {e.beschreibung && (
+                            <span className="text-[var(--text-muted)]">
+                              {" "}
+                              — {e.beschreibung}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-5 py-2.5 whitespace-nowrap">
+                          {e.kostenart_bezeichnung ?? "—"}
+                        </td>
+                        <td className="px-5 py-2.5 text-right whitespace-nowrap tabular-nums">
+                          {formatCent(e.betrag_brutto_cent)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right whitespace-nowrap font-semibold text-[var(--text-primary)] tabular-nums">
+                          {formatCent(e.lohnanteil_35a_cent)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right whitespace-nowrap print:hidden">
+                          {e.beleg_id ? (
+                            <button
+                              type="button"
+                              onClick={() => void openOriginalBeleg(e.beleg_id!)}
+                              className="btn-ghost py-1 px-2 text-xs"
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              Beleg
+                            </button>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 font-semibold text-[var(--text-primary)]">
+                      <td className="px-5 py-2.5" colSpan={5}>
+                        Summe Lohnanteile § 35a EStG ({auswertung.jahr})
+                      </td>
+                      <td className="px-5 py-2.5 text-right tabular-nums">
+                        {formatCent(auswertung.summe_lohnanteil_35a_cent)}
+                      </td>
+                      <td className="print:hidden" />
+                    </tr>
+                  </tfoot>
+                </table>
+              )}
+            </div>
+          </section>
+        </>
+      ) : null}
+
+      {/* Modal: Originalbeleg ansehen */}
+      {(belegPreviewLoading || belegPreview) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="anlage-v-beleg-title"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              belegSeqRef.current += 1;
+              setBelegPreviewLoading(false);
+              setBelegPreview(null);
+            }
+          }}
+        >
+          <div className="card w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+              <h3
+                id="anlage-v-beleg-title"
+                className="text-base font-semibold text-[var(--text-primary)] truncate"
+              >
+                {belegPreview?.dateiname ?? "Originalbeleg"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  belegSeqRef.current += 1;
+                  setBelegPreviewLoading(false);
+                  setBelegPreview(null);
+                }}
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+                aria-label="Schließen"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="p-4 flex-1 overflow-auto">
+              {belegPreviewLoading ? (
+                <div className="py-16 text-center text-sm text-[var(--text-muted)]">
+                  Beleg wird geladen …
+                </div>
+              ) : belegPreview ? (
+                <PdfPreview
+                  base64Daten={belegPreview.base64_daten}
+                  mimeType={belegPreview.mime_type}
+                  dateiname={belegPreview.dateiname}
+                  className="h-[620px]"
+                />
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

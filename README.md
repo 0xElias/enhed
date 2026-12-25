@@ -1,4 +1,4 @@
-# Enhed (Stufe 1)
+# Enhed (Stufe 2)
 
 **Enhed** ist eine schlanke, lokal laufende Open-Source-Desktop-Anwendung für private Kleinvermieter in Deutschland (1 bis ca. 15 Einheiten). Sie startet nur bei Bedarf direkt auf dem eigenen Rechner und speichert sämtliche Daten und Belege geschützt lokal unter `%LOCALAPPDATA%\Enhed\bestaende\` (inkl. Komplett-Backup als ZIP).
 
@@ -36,15 +36,15 @@
 
 ---
 
-## Verbindliche Stufe-1-Sperre
+## Ausbaustufen & aktiver Stand (Stufe 2 aktiv)
 
-Enhed wird schrittweise in Ausbaustufen entwickelt. **Verbindliche Stufe-1-Sperre:** Keine Funktion aus Stufe 2 bis 4 wird umgesetzt, bevor Stufe 1 im realen Alltag mit echten Belegen stabil läuft. Dazu gehören unter anderem:
+Enhed wird schrittweise in Ausbaustufen entwickelt. Stufe 1 ist abgeschlossen; **Stufe 2 ist jetzt aktiv** (Beginn mit Scheibe 2A: Steuer-Auswertung / Anlage V):
 
-* **Stufe 2 (gesperrt):** Zählerstände, Nebenkostenabrechnung (BetrKV, HeizkostenV, CO2-Aufteilung, § 35a EStG), Vorauszahlungs-Vorschläge, Abrechnungssperre/Stornokette, Vorgangsheft, Rauchmelder-Austauschfristen und feste Mieter-/Briefvorlagen (z. B. DIN 5008).
-* **Stufe 3 (gesperrt):** Anlage-V-Auswertung, AfA-Plan, Prüfung der 15-%-Grenze, ELSTER-/Steuerberater-Exportpaket.
+* **Stufe 2 (aktiv):** Scheibe 2A — Steuer-Auswertung nach Anlage V (§ 11 EStG Zufluss-/Abflussprinzip, § 35a EStG Lohnanteile, Plausibilitätsprüfungen inkl. 10-Tage-Regel, CSV- und PDF-/Druck-Export).
+* **Stufe 3 (gesperrt):** Zählerstände, Nebenkostenabrechnung (BetrKV, HeizkostenV, CO2-Aufteilung), Vorauszahlungs-Vorschläge, Abrechnungssperre/Stornokette, Vorgangsheft, Rauchmelder-Austauschfristen, feste Mieter-/Briefvorlagen (DIN 5008), AfA-Plan und Prüfung der 15-%-Grenze.
 * **Stufe 4 (gesperrt):** Übergabeprotokolle, Mahnwesen, Mieterhöhungs-Assistent, macOS-Paket, ZUGFeRD-Parser.
 
-In Stufe 1 bleiben Buchungen zudem normal bearbeitbar (keine Stornokette, kein Änderungsprotokoll); eine Abrechnungssperre greift erst in Stufe 2 für abgeschlossene Abrechnungszeiträume.
+In Scheibe 2A bleiben Buchungen normal bearbeitbar (keine Stornokette, kein Änderungsprotokoll) und es findet keine DB-Migration statt.
 
 ---
 

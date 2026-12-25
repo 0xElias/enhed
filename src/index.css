@@ -313,3 +313,50 @@ html[data-font-size="large"] .btn-danger {
 .animate-save-pop {
   animation: saveCheckPop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm;
+  }
+
+  html,
+  body,
+  .dark body {
+    background: #ffffff !important;
+    color: #141413 !important;
+    --bg-canvas: #ffffff;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f6f5f1;
+    --bg-sidebar: #ffffff;
+    --border-hairline: #d4d0c5;
+    --border-strong: #b8b2a4;
+    --text-primary: #141413;
+    --text-secondary: #4a4842;
+    --text-muted: #6e6b63;
+    --accent: #1a4d2e;
+    --accent-text: #164428;
+    --accent-soft: #e5efe8;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .print-shell,
+  .print-main {
+    display: block !important;
+    height: auto !important;
+    width: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .print-main > div {
+    padding: 0 !important;
+  }
+
+  .surface-panel {
+    break-inside: avoid-page;
+    box-shadow: none !important;
+  }
+}

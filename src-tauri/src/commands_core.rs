@@ -8,6 +8,7 @@ use tauri::State;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::anlage_v::{anlage_v_berechnen_db, AnlageVAuswertung};
 use crate::beleg_archiv::{
     aussteller_gedaechtnis_abfragen, beleg_datei_lesen as archiv_datei_lesen,
     beleg_und_buchungen_speichern as archiv_und_buchen, buchung_aus_zeile, buchung_lesen,
@@ -17,6 +18,7 @@ use crate::db::{sicherung_erstellen as db_sicherung_erstellen, AppState};
 use crate::demo_data;
 use crate::error::{AppError, AppResult};
 use crate::girocode;
+use crate::medien::aufloesen_sicherer_medien_pfad;
 use crate::mietkonto::{flaechen_aufteilung_berechnen, mietkonto_berechnen as rechne_mietkonto, parse_datum};
 use crate::models::{
     AusstellerGedaechtnis, Beleg, BelegDateiInhalt, BelegUndBuchungenSpeichernErgebnis,
@@ -268,8 +270,34 @@ pub fn bestand_pruefen_intern(
     }
 
     let belege_gesamt = eintraege.len();
-    let alles_ok =
-        db_integritaet_ok && fehlende_belege.is_empty() && geaenderte_belege.is_empty();
+
+    let mut stmt_m = conn.prepare("SELECT datei_relativ, sha256 FROM medien ORDER BY id")?;
+    let medien_eintraege: Vec<(String, String)> = stmt_m
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut medien_ok = 0usize;
+    let mut fehlende_medien = Vec::new();
+    let mut geaenderte_medien = Vec::new();
+
+    for (rel_pfad, erwarteter_sha) in &medien_eintraege {
+        match aufloesen_sicherer_medien_pfad(datenordner, rel_pfad) {
+            Ok(voll_pfad) if voll_pfad.is_file() => match sha256_datei(&voll_pfad) {
+                Ok(ist_sha) if ist_sha.eq_ignore_ascii_case(erwarteter_sha.trim()) => {
+                    medien_ok += 1;
+                }
+                _ => geaenderte_medien.push(rel_pfad.clone()),
+            },
+            _ => fehlende_medien.push(rel_pfad.clone()),
+        }
+    }
+
+    let medien_gesamt = medien_eintraege.len();
+    let alles_ok = db_integritaet_ok
+        && fehlende_belege.is_empty()
+        && geaenderte_belege.is_empty()
+        && fehlende_medien.is_empty()
+        && geaenderte_medien.is_empty();
 
     Ok(BestandPruefErgebnis {
         datenordner: datenordner.to_string_lossy().to_string(),
@@ -279,6 +307,10 @@ pub fn bestand_pruefen_intern(
         belege_ok,
         fehlende_belege,
         geaenderte_belege,
+        medien_gesamt,
+        medien_ok,
+        fehlende_medien,
+        geaenderte_medien,
         alles_ok,
     })
 }
@@ -398,10 +430,14 @@ pub fn bestand_zip_exportieren_intern(
             zip.write_all(&hinweis_bytes)?;
         }
 
-        // 3. Rekursiv alle Belege unter belege/
+        // 3. Rekursiv alle Belege unter belege/ und Medien unter medien/
         let belege_dir = datenordner.join("belege");
         let anzahl_belege =
             verzeichnis_in_zip_packen(&mut zip, &belege_dir, &belege_dir, "belege", options)?;
+
+        let medien_dir = datenordner.join("medien");
+        let anzahl_medien =
+            verzeichnis_in_zip_packen(&mut zip, &medien_dir, &medien_dir, "medien", options)?;
 
         zip.finish()
             .map_err(|e| AppError::Intern(format!("ZIP-Abschluss fehlgeschlagen: {}", e)))?;
@@ -411,6 +447,7 @@ pub fn bestand_zip_exportieren_intern(
             dateipfad: ziel_pfad.to_string_lossy().to_string(),
             groesse_bytes,
             anzahl_belege,
+            anzahl_medien,
         })
     })();
 
@@ -441,7 +478,9 @@ pub fn bestand_zip_exportieren(
 pub fn objekte_liste(state: State<'_, AppState>) -> AppResult<Vec<Objekt>> {
     state.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, bezeichnung, strasse, plz, ort, notizen FROM objekte ORDER BY bezeichnung, id",
+            "SELECT id, bezeichnung, strasse, plz, ort, notizen,
+                    baujahr, heizungsart, energieausweis_typ, energiekennwert, energie_gueltig_bis
+             FROM objekte ORDER BY bezeichnung, id",
         )?;
         let liste = stmt
             .query_map([], |r| {
@@ -452,6 +491,11 @@ pub fn objekte_liste(state: State<'_, AppState>) -> AppResult<Vec<Objekt>> {
                     plz: r.get(3)?,
                     ort: r.get(4)?,
                     notizen: r.get(5)?,
+                    baujahr: r.get(6)?,
+                    heizungsart: r.get(7)?,
+                    energieausweis_typ: r.get(8)?,
+                    energiekennwert: r.get(9)?,
+                    energie_gueltig_bis: r.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -472,12 +516,56 @@ pub fn objekt_speichern(
         ));
     }
     let notizen = opt_text_trim(&input.notizen);
+    let heizungsart = opt_text_trim(&input.heizungsart);
+    let energieausweis_typ = opt_text_trim(&input.energieausweis_typ);
+    if let Some(ref typ) = energieausweis_typ {
+        if !matches!(typ.as_str(), "bedarf" | "verbrauch" | "befreit") {
+            return Err(AppError::Validierung(format!(
+                "Ungültiger Energieausweis-Typ '{}'",
+                typ
+            )));
+        }
+    }
+    if let Some(bj) = input.baujahr {
+        if !(1500..=2100).contains(&bj) {
+            return Err(AppError::Validierung(
+                "Das Baujahr muss zwischen 1500 und 2100 liegen.".into(),
+            ));
+        }
+    }
+    if let Some(kw) = input.energiekennwert {
+        if kw < 0 {
+            return Err(AppError::Validierung(
+                "Der Energiekennwert darf nicht negativ sein.".into(),
+            ));
+        }
+    }
+    let energie_gueltig_bis = opt_text_trim(&input.energie_gueltig_bis);
+    if let Some(ref d) = energie_gueltig_bis {
+        parse_datum(d)?;
+    }
 
     state.with_conn(|conn| {
         let objekt_id = if let Some(existing_id) = id {
             let geaendert = conn.execute(
-                "UPDATE objekte SET bezeichnung = ?1, strasse = ?2, plz = ?3, ort = ?4, notizen = ?5 WHERE id = ?6",
-                params![bez, input.strasse.trim(), input.plz.trim(), input.ort.trim(), notizen, existing_id],
+                "UPDATE objekte SET
+                    bezeichnung = ?1, strasse = ?2, plz = ?3, ort = ?4, notizen = ?5,
+                    baujahr = ?6, heizungsart = ?7, energieausweis_typ = ?8,
+                    energiekennwert = ?9, energie_gueltig_bis = ?10
+                 WHERE id = ?11",
+                params![
+                    bez,
+                    input.strasse.trim(),
+                    input.plz.trim(),
+                    input.ort.trim(),
+                    notizen,
+                    input.baujahr,
+                    heizungsart,
+                    energieausweis_typ,
+                    input.energiekennwert,
+                    energie_gueltig_bis,
+                    existing_id
+                ],
             )?;
             if geaendert == 0 {
                 return Err(AppError::NichtGefunden(format!("Objekt ID {}", existing_id)));
@@ -485,8 +573,22 @@ pub fn objekt_speichern(
             existing_id
         } else {
             conn.execute(
-                "INSERT INTO objekte (bezeichnung, strasse, plz, ort, notizen) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![bez, input.strasse.trim(), input.plz.trim(), input.ort.trim(), notizen],
+                "INSERT INTO objekte (
+                    bezeichnung, strasse, plz, ort, notizen,
+                    baujahr, heizungsart, energieausweis_typ, energiekennwert, energie_gueltig_bis
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    bez,
+                    input.strasse.trim(),
+                    input.plz.trim(),
+                    input.ort.trim(),
+                    notizen,
+                    input.baujahr,
+                    heizungsart,
+                    energieausweis_typ,
+                    input.energiekennwert,
+                    energie_gueltig_bis
+                ],
             )?;
             conn.last_insert_rowid()
         };
@@ -498,6 +600,11 @@ pub fn objekt_speichern(
             plz: input.plz.trim().to_string(),
             ort: input.ort.trim().to_string(),
             notizen,
+            baujahr: input.baujahr,
+            heizungsart,
+            energieausweis_typ,
+            energiekennwert: input.energiekennwert,
+            energie_gueltig_bis,
         })
     })
 }
@@ -523,12 +630,18 @@ pub fn einheiten_liste(
                 bezeichnung: r.get(2)?,
                 nutzungsart: r.get(3)?,
                 wohnflaeche_hundertstel: r.get(4)?,
+                zimmerzahl_zehntel: r.get(5)?,
+                etage: r.get(6)?,
+                balkon_terrasse: r.get(7)?,
+                stellplatz: r.get(8)?,
+                ausstattung_kurz: r.get(9)?,
             })
         };
 
         if let Some(oid) = objekt_id {
             let mut stmt = conn.prepare(
-                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel,
+                        zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
                  FROM einheiten WHERE objekt_id = ?1 ORDER BY bezeichnung, id",
             )?;
             let liste = stmt
@@ -537,7 +650,8 @@ pub fn einheiten_liste(
             Ok(liste)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+                "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel,
+                        zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
                  FROM einheiten ORDER BY objekt_id, bezeichnung, id",
             )?;
             let liste = stmt
@@ -574,12 +688,38 @@ pub fn einheit_speichern(
             "Die Wohnfläche darf nicht negativ sein.".into(),
         ));
     }
+    if let Some(z) = input.zimmerzahl_zehntel {
+        if z < 0 {
+            return Err(AppError::Validierung(
+                "Die Zimmerzahl darf nicht negativ sein.".into(),
+            ));
+        }
+    }
+    let etage = opt_text_trim(&input.etage);
+    let balkon_terrasse = opt_text_trim(&input.balkon_terrasse);
+    let stellplatz = opt_text_trim(&input.stellplatz);
+    let ausstattung_kurz = opt_text_trim(&input.ausstattung_kurz);
 
     state.with_conn(|conn| {
         let einheit_id = if let Some(existing_id) = id {
             let geaendert = conn.execute(
-                "UPDATE einheiten SET objekt_id = ?1, bezeichnung = ?2, nutzungsart = ?3, wohnflaeche_hundertstel = ?4 WHERE id = ?5",
-                params![input.objekt_id, bez, input.nutzungsart, input.wohnflaeche_hundertstel, existing_id],
+                "UPDATE einheiten SET
+                    objekt_id = ?1, bezeichnung = ?2, nutzungsart = ?3, wohnflaeche_hundertstel = ?4,
+                    zimmerzahl_zehntel = ?5, etage = ?6, balkon_terrasse = ?7,
+                    stellplatz = ?8, ausstattung_kurz = ?9
+                 WHERE id = ?10",
+                params![
+                    input.objekt_id,
+                    bez,
+                    input.nutzungsart,
+                    input.wohnflaeche_hundertstel,
+                    input.zimmerzahl_zehntel,
+                    etage,
+                    balkon_terrasse,
+                    stellplatz,
+                    ausstattung_kurz,
+                    existing_id
+                ],
             )?;
             if geaendert == 0 {
                 return Err(AppError::NichtGefunden(format!("Einheit ID {}", existing_id)));
@@ -587,8 +727,21 @@ pub fn einheit_speichern(
             existing_id
         } else {
             conn.execute(
-                "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel) VALUES (?1, ?2, ?3, ?4)",
-                params![input.objekt_id, bez, input.nutzungsart, input.wohnflaeche_hundertstel],
+                "INSERT INTO einheiten (
+                    objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel,
+                    zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    input.objekt_id,
+                    bez,
+                    input.nutzungsart,
+                    input.wohnflaeche_hundertstel,
+                    input.zimmerzahl_zehntel,
+                    etage,
+                    balkon_terrasse,
+                    stellplatz,
+                    ausstattung_kurz
+                ],
             )?;
             conn.last_insert_rowid()
         };
@@ -599,6 +752,11 @@ pub fn einheit_speichern(
             bezeichnung: bez.to_string(),
             nutzungsart: input.nutzungsart,
             wohnflaeche_hundertstel: input.wohnflaeche_hundertstel,
+            zimmerzahl_zehntel: input.zimmerzahl_zehntel,
+            etage,
+            balkon_terrasse,
+            stellplatz,
+            ausstattung_kurz,
         })
     })
 }
@@ -619,7 +777,8 @@ pub fn flaechen_aufteilung(
 ) -> AppResult<FlaechenAufteilung> {
     state.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel
+            "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel,
+                    zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
              FROM einheiten WHERE objekt_id = ?1 ORDER BY bezeichnung, id",
         )?;
         let einheiten = stmt
@@ -630,6 +789,11 @@ pub fn flaechen_aufteilung(
                     bezeichnung: r.get(2)?,
                     nutzungsart: r.get(3)?,
                     wohnflaeche_hundertstel: r.get(4)?,
+                    zimmerzahl_zehntel: r.get(5)?,
+                    etage: r.get(6)?,
+                    balkon_terrasse: r.get(7)?,
+                    stellplatz: r.get(8)?,
+                    ausstattung_kurz: r.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1314,6 +1478,33 @@ pub fn aussteller_gedaechtnis(
     aussteller: String,
 ) -> AppResult<Option<AusstellerGedaechtnis>> {
     state.with_conn(|conn| aussteller_gedaechtnis_abfragen(conn, &aussteller))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn anlage_v_berechnen(
+    state: State<'_, AppState>,
+    jahr: i32,
+    objekt_id: Option<i64>,
+) -> AppResult<AnlageVAuswertung> {
+    state.with_conn(|conn| anlage_v_berechnen_db(conn, jahr, objekt_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn text_datei_speichern(ziel_pfad: String, inhalt: String) -> AppResult<()> {
+    let bereinigt = ziel_pfad.trim();
+    if bereinigt.is_empty() {
+        return Err(AppError::Validierung(
+            "Bitte einen gültigen Zieldateipfad angeben.".into(),
+        ));
+    }
+    let pfad = PathBuf::from(bereinigt);
+    if let Some(parent) = pfad.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&pfad, inhalt.as_bytes())?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]

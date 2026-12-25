@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
-// Domänenmodelle (entsprechen exakt den 8 SQLite-Tabellen & src/types/domain.ts)
+// Domänenmodelle (entsprechen exakt den SQLite-Tabellen & src/types/domain.ts)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -12,6 +12,16 @@ pub struct Objekt {
     pub plz: String,
     pub ort: String,
     pub notizen: Option<String>,
+    #[serde(default)]
+    pub baujahr: Option<i32>,
+    #[serde(default)]
+    pub heizungsart: Option<String>,
+    #[serde(default)]
+    pub energieausweis_typ: Option<String>,
+    #[serde(default)]
+    pub energiekennwert: Option<i32>,
+    #[serde(default)]
+    pub energie_gueltig_bis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +35,16 @@ pub struct ObjektInput {
     pub ort: String,
     #[serde(default)]
     pub notizen: Option<String>,
+    #[serde(default)]
+    pub baujahr: Option<i32>,
+    #[serde(default)]
+    pub heizungsart: Option<String>,
+    #[serde(default)]
+    pub energieausweis_typ: Option<String>,
+    #[serde(default)]
+    pub energiekennwert: Option<i32>,
+    #[serde(default)]
+    pub energie_gueltig_bis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,6 +56,16 @@ pub struct Einheit {
     pub nutzungsart: String,
     /// Wohnfläche in Hundertstel m² (z. B. 6550 = 65,50 m²)
     pub wohnflaeche_hundertstel: i64,
+    #[serde(default)]
+    pub zimmerzahl_zehntel: Option<i32>,
+    #[serde(default)]
+    pub etage: Option<String>,
+    #[serde(default)]
+    pub balkon_terrasse: Option<String>,
+    #[serde(default)]
+    pub stellplatz: Option<String>,
+    #[serde(default)]
+    pub ausstattung_kurz: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +74,16 @@ pub struct EinheitInput {
     pub bezeichnung: String,
     pub nutzungsart: String,
     pub wohnflaeche_hundertstel: i64,
+    #[serde(default)]
+    pub zimmerzahl_zehntel: Option<i32>,
+    #[serde(default)]
+    pub etage: Option<String>,
+    #[serde(default)]
+    pub balkon_terrasse: Option<String>,
+    #[serde(default)]
+    pub stellplatz: Option<String>,
+    #[serde(default)]
+    pub ausstattung_kurz: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -426,6 +466,14 @@ pub struct BestandPruefErgebnis {
     pub belege_ok: usize,
     pub fehlende_belege: Vec<String>,
     pub geaenderte_belege: Vec<String>,
+    #[serde(default)]
+    pub medien_gesamt: usize,
+    #[serde(default)]
+    pub medien_ok: usize,
+    #[serde(default)]
+    pub fehlende_medien: Vec<String>,
+    #[serde(default)]
+    pub geaenderte_medien: Vec<String>,
     pub alles_ok: bool,
 }
 
@@ -434,4 +482,75 @@ pub struct ZipExportErgebnis {
     pub dateipfad: String,
     pub groesse_bytes: u64,
     pub anzahl_belege: usize,
+    #[serde(default)]
+    pub anzahl_medien: usize,
+}
+
+// ============================================================================
+// Objekt- & Einheits-Akte (Medien, Grundrisse, Pflichtdokumente)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Medium {
+    pub id: i64,
+    pub objekt_id: Option<i64>,
+    pub einheit_id: Option<i64>,
+    pub vertrag_id: Option<i64>,
+    pub kategorie: String,
+    pub titel: String,
+    pub fuer_inserat: bool,
+    pub ist_titelbild: bool,
+    pub sortierung: i32,
+    pub gueltig_bis: Option<String>,
+    pub datei_relativ: String,
+    pub original_dateiname: String,
+    pub mime_type: String,
+    pub groesse_bytes: i64,
+    pub sha256: String,
+    pub erstellt_am: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediumHinzufuegenInput {
+    #[serde(default)]
+    pub objekt_id: Option<i64>,
+    #[serde(default)]
+    pub einheit_id: Option<i64>,
+    #[serde(default)]
+    pub vertrag_id: Option<i64>,
+    pub kategorie: String,
+    #[serde(default)]
+    pub titel: Option<String>,
+    #[serde(default)]
+    pub fuer_inserat: Option<bool>,
+    #[serde(default)]
+    pub ist_titelbild: Option<bool>,
+    #[serde(default)]
+    pub gueltig_bis: Option<String>,
+    #[serde(default)]
+    pub quell_pfad: Option<String>,
+    #[serde(default)]
+    pub datei_base64: Option<String>,
+    pub original_dateiname: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediumAktualisierenInput {
+    pub titel: String,
+    pub kategorie: String,
+    pub fuer_inserat: bool,
+    pub ist_titelbild: bool,
+    pub sortierung: i32,
+    #[serde(default)]
+    pub gueltig_bis: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediumDateiInhalt {
+    pub medium_id: i64,
+    pub dateiname: String,
+    pub mime_type: String,
+    pub base64_daten: String,
 }

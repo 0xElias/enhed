@@ -2,14 +2,17 @@ import { describe, expect, it } from "vitest";
 import {
   formatCent,
   formatCentInput,
+  formatDateigroesse,
   formatDatum,
   formatIban,
   formatIbanInput,
   formatTelefonDeutsch,
   formatWohnflaeche,
+  formatZimmerzahl,
   isValidIban,
   parseEuroToCent,
   parseWohnflaecheToHundertstel,
+  parseZimmerzahlToZehntel,
   pruefeIban,
 } from "./format";
 
@@ -50,6 +53,19 @@ describe("Wohnfläche, Datum & IBAN", () => {
     expect(parseWohnflaecheToHundertstel("65,5 m²")).toBe(6550);
     expect(parseWohnflaecheToHundertstel("82")).toBe(8200);
     expect(parseWohnflaecheToHundertstel("-10")).toBeNull();
+  });
+
+  it("formatiert und parst Zimmerzahlen in Zehnteln ohne Floats sowie Dateigrößen", () => {
+    expect(formatZimmerzahl(25)).toBe("2,5");
+    expect(formatZimmerzahl(30)).toBe("3");
+    expect(formatZimmerzahl(null)).toBe("");
+    expect(parseZimmerzahlToZehntel("2,5")).toBe(25);
+    expect(parseZimmerzahlToZehntel("3")).toBe(30);
+    expect(parseZimmerzahlToZehntel("2.5")).toBe(25);
+    expect(parseZimmerzahlToZehntel("2,55")).toBeNull();
+    expect(parseZimmerzahlToZehntel("-1")).toBeNull();
+    expect(formatDateigroesse(512)).toBe("512 B");
+    expect(formatDateigroesse(2048)).toBe("2 KB");
   });
 
   it("formatiert ISO-Daten deutsch", () => {

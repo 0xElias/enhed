@@ -34,6 +34,7 @@ import { VertraegeView } from "./components/VertraegeView";
 import { MietkontoView } from "./components/MietkontoView";
 import { BelegeImportView } from "./components/BelegeImportView";
 import { BuchungenView } from "./components/BuchungenView";
+import { AnlageVView } from "./components/AnlageVView";
 
 const SEITEN_TITEL: Record<AppSeite, string> = {
   dashboard: "Übersicht",
@@ -42,6 +43,7 @@ const SEITEN_TITEL: Record<AppSeite, string> = {
   mietkonto: "Mietkonto",
   belege_import: "Belege & Import",
   buchungen: "Buchungen",
+  anlage_v: "Steuer (Anlage V)",
   einstellungen: "Einstellungen",
 };
 
@@ -380,6 +382,7 @@ export function App() {
           />
         )}
         {aktiveSeite === "buchungen" && <BuchungenView />}
+        {aktiveSeite === "anlage_v" && <AnlageVView />}
         {aktiveSeite === "einstellungen" && (
           <SettingsView
             status={status}

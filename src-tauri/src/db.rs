@@ -9,13 +9,20 @@ use crate::error::{AppError, AppResult};
 use crate::models::{DatenordnerStatus, SicherungErgebnis};
 use crate::settings::{einstellungen_speichern, Einstellungen};
 
-pub const AKTUELLE_DB_VERSION: i32 = 1;
+pub const AKTUELLE_DB_VERSION: i32 = 2;
 
-const MIGRATIONEN: &[(i32, &str, &str)] = &[(
-    1,
-    "0001_basis.sql",
-    include_str!("../migrations/0001_basis.sql"),
-)];
+const MIGRATIONEN: &[(i32, &str, &str)] = &[
+    (
+        1,
+        "0001_basis.sql",
+        include_str!("../migrations/0001_basis.sql"),
+    ),
+    (
+        2,
+        "0002_medien_und_vermarktung.sql",
+        include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+    ),
+];
 
 /// Zentraler Anwendungszustand (wird von `commands_core`, `csv_import` und `ki_client` genutzt).
 pub struct AppState {
@@ -236,6 +243,7 @@ pub fn datenbank_migrieren_mit_liste(
 ) -> AppResult<(Connection, i32)> {
     fs::create_dir_all(datenordner)?;
     fs::create_dir_all(datenordner.join("belege"))?;
+    fs::create_dir_all(datenordner.join("medien"))?;
     fs::create_dir_all(datenordner.join("sicherungen"))?;
 
     let hinweis_pfad = datenordner.join("NICHT_MANUELL_AENDERN.txt");
@@ -393,10 +401,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn erstelle_neue_db_mit_exakt_8_tabellen_und_pragmas() {
+    fn erstelle_neue_db_mit_exakt_9_tabellen_und_pragmas() {
         let dir = tempdir().unwrap();
         let (conn, version) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
 
         let fk: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
@@ -427,11 +435,99 @@ mod tests {
                 "buchungen",
                 "einheit_personen",
                 "einheiten",
+                "medien",
                 "mietkonditionen",
                 "objekte",
                 "vertraege",
             ]
         );
+        assert!(dir.path().join("medien").is_dir());
+    }
+
+    #[test]
+    fn upgrade_von_v1_auf_v2_mit_backup_und_datenintegritaet() {
+        let dir = tempdir().unwrap();
+        let migs_v1: &[(i32, &str, &str)] = &[(
+            1,
+            "0001_basis.sql",
+            include_str!("../migrations/0001_basis.sql"),
+        )];
+
+        // 1. Frische Schema-v1-Datenbank anlegen und mit realistischem Beispielbestand füllen
+        {
+            let (mut conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
+            assert_eq!(v, 1);
+            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+        }
+
+        // 2. Mit aktueller App auf v2 migrieren
+        let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        assert_eq!(v, 2);
+
+        // Vorab-Backup muss existieren und Integritätsprüfung bestehen
+        let sicherungen: Vec<_> = fs::read_dir(dir.path().join("sicherungen"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(sicherungen.len(), 1);
+        let backup_name = sicherungen[0].file_name().to_string_lossy().to_string();
+        assert!(backup_name.contains("vor_migration_v1_zu_v2"));
+        pruefe_sicherung_integritaet(&sicherungen[0].path()).unwrap();
+
+        // Bestehende Daten müssen unverändert vorhanden sein
+        let obj_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get(0))
+            .unwrap();
+        let einh_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM einheiten", [], |r| r.get(0))
+            .unwrap();
+        let vert_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vertraege", [], |r| r.get(0))
+            .unwrap();
+        let buch_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM buchungen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(obj_cnt, 1);
+        assert_eq!(einh_cnt, 3);
+        assert_eq!(vert_cnt, 2);
+        assert!(buch_cnt >= 6);
+
+        // Neue GEG- & Vermarktungsspalten müssen beschreib- und lesbar sein
+        conn.execute(
+            "UPDATE objekte SET baujahr = 1998, heizungsart = 'Gas', energieausweis_typ = 'bedarf', energiekennwert = 112, energie_gueltig_bis = '2032-05-01' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let (bj, kw): (Option<i32>, Option<i32>) = conn
+            .query_row(
+                "SELECT baujahr, energiekennwert FROM objekte WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bj, Some(1998));
+        assert_eq!(kw, Some(112));
+
+        conn.execute(
+            "UPDATE einheiten SET zimmerzahl_zehntel = 35, etage = 'OG links', balkon_terrasse = 'Balkon', stellplatz = 'Außenstellplatz', ausstattung_kurz = 'EBK, Parkett' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        let (zim, et): (Option<i32>, Option<String>) = conn
+            .query_row(
+                "SELECT zimmerzahl_zehntel, etage FROM einheiten WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(zim, Some(35));
+        assert_eq!(et.as_deref(), Some("OG links"));
+
+        // Tabelle medien muss nutzbar sein
+        let med_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM medien", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(med_cnt, 0);
     }
 
     #[test]
@@ -439,12 +535,12 @@ mod tests {
         let dir = tempdir().unwrap();
         {
             let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-            assert_eq!(v, 1);
+            assert_eq!(v, 2);
             conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Testobjekt')", [])
                 .unwrap();
         }
 
-        let migs_v2: &[(i32, &str, &str)] = &[
+        let migs_v3: &[(i32, &str, &str)] = &[
             (
                 1,
                 "0001_basis.sql",
@@ -452,13 +548,18 @@ mod tests {
             ),
             (
                 2,
-                "0002_test.sql",
+                "0002_medien_und_vermarktung.sql",
+                include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+            ),
+            (
+                3,
+                "0003_test.sql",
                 "ALTER TABLE objekte ADD COLUMN test_spalte TEXT NOT NULL DEFAULT 'ok';",
             ),
         ];
 
-        let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v2, 2).unwrap();
-        assert_eq!(v, 2);
+        let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v3, 3).unwrap();
+        assert_eq!(v, 3);
 
         let wert: String = conn
             .query_row("SELECT test_spalte FROM objekte LIMIT 1", [], |r| r.get(0))
@@ -487,7 +588,7 @@ mod tests {
             err,
             AppError::DbZuNeu {
                 db_version: 99,
-                app_version: 1
+                app_version: 2
             }
         ));
     }
@@ -509,16 +610,21 @@ mod tests {
             ),
             (
                 2,
-                "0002_kaputt.sql",
+                "0002_medien_und_vermarktung.sql",
+                include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+            ),
+            (
+                3,
+                "0003_kaputt.sql",
                 "DELETE FROM objekte; INVALID SQL STATEMENT;",
             ),
         ];
 
-        assert!(datenbank_migrieren_mit_liste(dir.path(), fehler_migs, 2).is_err());
+        assert!(datenbank_migrieren_mit_liste(dir.path(), fehler_migs, 3).is_err());
 
-        // Daten müssen unversehrt geblieben und user_version noch 1 sein
+        // Daten müssen unversehrt geblieben und user_version noch 2 sein
         let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-        assert_eq!(v, 1);
+        assert_eq!(v, 2);
         let anzahl: i64 = conn
             .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get(0))
             .unwrap();
@@ -549,7 +655,7 @@ mod tests {
             state.oeffne_datenordner(dir_neu.path()),
             Err(AppError::DbZuNeu {
                 db_version: 42,
-                app_version: 1
+                app_version: 2
             })
         ));
         let status = state.datenordner_status().unwrap();
@@ -559,11 +665,11 @@ mod tests {
         assert!(status.fehler.is_some());
 
         // Nach Wechsel auf kompatiblen Ordner wird der Fehlerstatus zurückgesetzt
-        assert_eq!(state.oeffne_datenordner(dir_ok.path()).unwrap(), 1);
+        assert_eq!(state.oeffne_datenordner(dir_ok.path()).unwrap(), 2);
         let status_ok = state.datenordner_status().unwrap();
         assert!(status_ok.verbunden);
         assert!(!status_ok.schreibgeschuetzt);
-        assert_eq!(status_ok.schema_version, 1);
+        assert_eq!(status_ok.schema_version, 2);
         assert!(status_ok.fehler.is_none());
     }
 }

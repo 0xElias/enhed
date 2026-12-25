@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Building2,
   FileCheck2,
+  Landmark,
   LayoutDashboard,
   ListOrdered,
   Loader2,
@@ -47,6 +48,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: "mietkonto", label: "Mietkonto", icon: Wallet },
   { id: "belege_import", label: "Belege & Import", icon: ReceiptText },
   { id: "buchungen", label: "Buchungen", icon: ListOrdered },
+  { id: "anlage_v", label: "Steuer (Anlage V)", icon: Landmark },
 ];
 
 export function Layout({
@@ -72,24 +74,26 @@ export function Layout({
   const settingsAktiv = aktiveSeite === "einstellungen";
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      <WindowTitlebar
-        title={seitenTitel}
-        showNavControls
-        sidebarCollapsed={sidebarCollapsed}
-        onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
-        canGoBack={canGoBack}
-        canGoForward={canGoForward}
-        onBack={onBack}
-        onForward={onForward}
-        istBeispielBestand={istBeispielBestand && !status.schreibgeschuetzt}
-        onZuEigenemBestandWechseln={onZuEigenemBestandWechseln}
-        wechselLaedt={wechselLaedt}
-      />
+    <div className="print-shell flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      <div className="print:hidden">
+        <WindowTitlebar
+          title={seitenTitel}
+          showNavControls
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={() => setSidebarCollapsed((prev) => !prev)}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onBack={onBack}
+          onForward={onForward}
+          istBeispielBestand={istBeispielBestand && !status.schreibgeschuetzt}
+          onZuEigenemBestandWechseln={onZuEigenemBestandWechseln}
+          wechselLaedt={wechselLaedt}
+        />
+      </div>
 
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="print-shell flex flex-1 min-h-0 overflow-hidden">
         {!sidebarCollapsed && (
-          <aside className="flex w-[224px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]">
+          <aside className="print:hidden flex w-[224px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]">
             <div className="px-5 pt-4 pb-3">
               <div className="text-[20px] font-bold tracking-[-0.035em] text-[var(--text-primary)] leading-none">
                 Enhed
@@ -184,8 +188,8 @@ export function Layout({
         <main
           className={
             fullHeight
-              ? "flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
-              : "flex-1 overflow-y-auto bg-[var(--bg-canvas)]"
+              ? "print-main flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
+              : "print-main flex-1 overflow-y-auto bg-[var(--bg-canvas)]"
           }
         >
           {status.schreibgeschuetzt && (

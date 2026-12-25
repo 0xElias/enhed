@@ -1,12 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import {
+  formatDatum,
   getHeuteIso,
   getStandardStichtag,
   normalizeIban,
   parseEuroToCent,
 } from "./format";
+import { getKostenartInfo } from "./kostenarten";
 import type {
+  AnlageVAuswertung,
+  AnlageVBuchungPosten,
+  AnlageVObjektAuswertung,
+  AnlageVParagraph35aEintrag,
+  AnlageVPosition,
+  AnlageVPruefHinweis,
   AusstellerGedaechtnis,
   Bankumsatz,
   BankumsatzMitVorschlag,
@@ -33,6 +41,10 @@ import type {
   KiBelegVorschlag,
   KiDateiInput,
   KiVertragVorschlag,
+  Medium,
+  MediumAktualisierenInput,
+  MediumDateiInhalt,
+  MediumHinzufuegenInput,
   Mietkondition,
   MietkonditionInput,
   MietkontoMonat,
@@ -69,6 +81,8 @@ interface DemoStore {
   mietkonditionen: Mietkondition[];
   belege: Beleg[];
   belegDateien: Record<number, BelegDateiInhalt>;
+  medien: Medium[];
+  medienDateien: Record<number, MediumDateiInhalt>;
   bankumsaetze: Bankumsatz[];
   buchungen: Buchung[];
 }
@@ -103,6 +117,8 @@ function createEmptyStore(): DemoStore {
     mietkonditionen: [],
     belege: [],
     belegDateien: {},
+    medien: [],
+    medienDateien: {},
     bankumsaetze: [],
     buchungen: [],
   };
@@ -182,6 +198,11 @@ function seedDemoBestand(ordner?: string): void {
         plz: "48143",
         ort: "Münster",
         notizen: "Zweifamilienhaus Baujahr 1998, Gas-Zentralheizung",
+        baujahr: 1998,
+        heizungsart: "Gas",
+        energieausweis_typ: "bedarf",
+        energiekennwert: 112,
+        energie_gueltig_bis: `${jahr + 4}-05-31`,
       },
     ],
     einheiten: [
@@ -191,6 +212,11 @@ function seedDemoBestand(ordner?: string): void {
         bezeichnung: "EG links (3-Zimmer)",
         nutzungsart: "vermietet",
         wohnflaeche_hundertstel: 7450, // 74,50 m²
+        zimmerzahl_zehntel: 30,
+        etage: "EG",
+        balkon_terrasse: "Terrasse",
+        stellplatz: "Außenstellplatz",
+        ausstattung_kurz: "EBK, Parkett, Kellerabteil",
       },
       {
         id: 11,
@@ -198,6 +224,11 @@ function seedDemoBestand(ordner?: string): void {
         bezeichnung: "OG rechts (Eigentümerwohnung)",
         nutzungsart: "eigengenutzt",
         wohnflaeche_hundertstel: 8550, // 85,50 m²
+        zimmerzahl_zehntel: 35,
+        etage: "OG",
+        balkon_terrasse: "Balkon",
+        stellplatz: "Tiefgarage",
+        ausstattung_kurz: "Fußbodenheizung",
       },
       {
         id: 12,
@@ -205,6 +236,11 @@ function seedDemoBestand(ordner?: string): void {
         bezeichnung: "DG Studio",
         nutzungsart: "vermietet",
         wohnflaeche_hundertstel: 4200, // 42,00 m²
+        zimmerzahl_zehntel: 15,
+        etage: "DG",
+        balkon_terrasse: "Kein",
+        stellplatz: "Kein",
+        ausstattung_kurz: "Dachfenster, Einbauküche",
       },
     ],
     personen: [
@@ -280,6 +316,60 @@ function seedDemoBestand(ordner?: string): void {
         dateiname: `RE-${jahr}-0412_Sanitaer_Becker.svg`,
         mime_type: "image/svg+xml",
         base64_daten: sampleSvg,
+      },
+    },
+    medien: [
+      {
+        id: 80,
+        objekt_id: 1,
+        einheit_id: 10,
+        vertrag_id: null,
+        kategorie: "grundriss_inserat",
+        titel: "Grundriss EG links (vermarktet)",
+        fuer_inserat: true,
+        ist_titelbild: true,
+        sortierung: 1,
+        gueltig_bis: null,
+        datei_relativ: "medien/lindenstrasse-14/grundriss-inserat_eg-links.png",
+        original_dateiname: "grundriss-eg-links.png",
+        mime_type: "image/png",
+        groesse_bytes: 68,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        erstellt_am: `${jahr}-01-10 10:00:00`,
+      },
+      {
+        id: 81,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        kategorie: "energieausweis",
+        titel: "Bedarfsausweis Lindenstraße 14",
+        fuer_inserat: true,
+        ist_titelbild: false,
+        sortierung: 1,
+        gueltig_bis: `${jahr + 4}-05-31`,
+        datei_relativ: "medien/lindenstrasse-14/energieausweis_lindenstrasse-14.pdf",
+        original_dateiname: "Energieausweis_Lindenstrasse_14.pdf",
+        mime_type: "application/pdf",
+        groesse_bytes: 120,
+        sha256: "a3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        erstellt_am: `${jahr}-01-10 10:05:00`,
+      },
+    ],
+    medienDateien: {
+      80: {
+        medium_id: 80,
+        dateiname: "grundriss-eg-links.png",
+        mime_type: "image/png",
+        // 1x1 transparentes PNG
+        base64_daten:
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      },
+      81: {
+        medium_id: 81,
+        dateiname: "Energieausweis_Lindenstrasse_14.pdf",
+        mime_type: "application/pdf",
+        base64_daten: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"),
       },
     },
     bankumsaetze: [
@@ -758,7 +848,7 @@ export async function datenordner_waehlen_und_oeffnen(
   return {
     datenordner: pfad,
     verbunden: true,
-    schema_version: 1,
+    schema_version: 2,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -798,7 +888,7 @@ export async function bestand_neu_anlegen(
   return {
     datenordner: ziel,
     verbunden: true,
-    schema_version: 1,
+    schema_version: 2,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -816,6 +906,10 @@ export async function bestand_pruefen(): Promise<BestandPruefErgebnis> {
     belege_ok: demoStore.belege.length,
     fehlende_belege: [],
     geaenderte_belege: [],
+    medien_gesamt: demoStore.medien.length,
+    medien_ok: demoStore.medien.length,
+    fehlende_medien: [],
+    geaenderte_medien: [],
     alles_ok: true,
   };
 }
@@ -832,6 +926,7 @@ export async function bestand_zip_exportieren(
     dateipfad: zielPfad,
     groesse_bytes: 245760,
     anzahl_belege: demoStore.belege.length,
+    anzahl_medien: demoStore.medien.length,
   };
 }
 
@@ -856,7 +951,7 @@ export async function datenordner_status(): Promise<DatenordnerStatus> {
   return {
     datenordner: demoStore.einstellungen.datenordner,
     verbunden: demoStore.verbunden && demoStore.einstellungen.datenordner !== null,
-    schema_version: 1,
+    schema_version: 2,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -937,6 +1032,26 @@ export async function dialog_datei_waehlen(
     return typeof selected === "string" ? selected : null;
   }
   return null;
+}
+
+export async function dialog_medien_waehlen(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    const selected = await dialogOpen({
+      directory: false,
+      multiple: true,
+      title: "Medien & Dokumente auswählen",
+      filters: [
+        {
+          name: "Bilder & PDFs",
+          extensions: ["jpg", "jpeg", "png", "webp", "pdf"],
+        },
+      ],
+    });
+    if (Array.isArray(selected)) return selected;
+    if (typeof selected === "string") return [selected];
+    return [];
+  }
+  return [];
 }
 
 // ---- Objekte, Einheiten, Personen ----
@@ -1711,4 +1826,628 @@ export async function bankumsatz_status_zuruecksetzen(
 
   u.status = "offen";
   return { ...u };
+}
+
+// ---- Steuer-Auswertung (Anlage V, Stufe 2A) ----
+
+function demoTeileMieteIstCent(
+  betragCent: number,
+  kondition: Mietkondition | undefined,
+): [number, number] {
+  if (!kondition) return [betragCent, 0];
+  const sollGesamt = kondition.kaltmiete_cent + kondition.nk_vorauszahlung_cent;
+  if (sollGesamt <= 0 || kondition.nk_vorauszahlung_cent <= 0) {
+    return [betragCent, 0];
+  }
+  if (betragCent === sollGesamt) {
+    return [kondition.kaltmiete_cent, kondition.nk_vorauszahlung_cent];
+  }
+  const nkAnteil =
+    betragCent >= 0
+      ? Math.trunc(
+          (betragCent * kondition.nk_vorauszahlung_cent +
+            Math.trunc(sollGesamt / 2)) /
+            sollGesamt,
+        )
+      : Math.trunc(
+          (betragCent * kondition.nk_vorauszahlung_cent -
+            Math.trunc(sollGesamt / 2)) /
+            sollGesamt,
+        );
+  return [betragCent - nkAnteil, nkAnteil];
+}
+
+function demoPruefeZehnTage(
+  zahlungsdatum: string,
+  steuerjahr: number,
+): string | null {
+  if (zahlungsdatum >= `${steuerjahr - 1}-12-22` && zahlungsdatum <= `${steuerjahr - 1}-12-31`) {
+    return "Zahlung zwischen 22.12. und 31.12. des Vorjahres: Bei regelmäßig wiederkehrenden Zahlungen (z. B. Miete/Grundsteuer) wirtschaftliche Zugehörigkeit zum Steuerjahr prüfen (§ 11 Abs. 1 S. 2 EStG). Aktuell im Steuerjahr nicht enthalten.";
+  }
+  if (zahlungsdatum >= `${steuerjahr}-01-01` && zahlungsdatum <= `${steuerjahr}-01-10`) {
+    return "Zahlung zwischen 01.01. und 10.01. des Steuerjahres: Bei regelmäßig wiederkehrenden Zahlungen prüfen, ob die Zahlung wirtschaftlich zum Vorjahr gehört (§ 11 Abs. 1 S. 2 EStG). Aktuell im Steuerjahr enthalten.";
+  }
+  if (zahlungsdatum >= `${steuerjahr}-12-22` && zahlungsdatum <= `${steuerjahr}-12-31`) {
+    return "Zahlung zwischen 22.12. und 31.12. des Steuerjahres: Bei regelmäßig wiederkehrenden Zahlungen prüfen, ob sie wirtschaftlich dem Folgejahr zuzurechnen ist (§ 11 Abs. 1 S. 2 EStG). Aktuell im Steuerjahr enthalten.";
+  }
+  if (zahlungsdatum >= `${steuerjahr + 1}-01-01` && zahlungsdatum <= `${steuerjahr + 1}-01-10`) {
+    return "Zahlung zwischen 01.01. und 10.01. des Folgejahres: Bei regelmäßig wiederkehrenden Zahlungen prüfen, ob sie wirtschaftlich zum Steuerjahr gehört (§ 11 Abs. 1 S. 2 EStG). Aktuell im Steuerjahr nicht enthalten.";
+  }
+  return null;
+}
+
+function demoBauePosition(
+  schluessel: string,
+  bezeichnung: string,
+  untertitel: string,
+  buchungen: AnlageVBuchungPosten[],
+): AnlageVPosition {
+  const sortiert = [...buchungen].sort(
+    (a, b) =>
+      a.zahlungsdatum.localeCompare(b.zahlungsdatum) ||
+      a.buchung_id - b.buchung_id,
+  );
+  return {
+    schluessel,
+    bezeichnung,
+    untertitel,
+    betrag_cent: sortiert.reduce((acc, p) => acc + p.betrag_cent, 0),
+    anzahl_buchungen: sortiert.length,
+    buchungen: sortiert,
+  };
+}
+
+export async function anlage_v_berechnen(
+  jahr: number,
+  objektId: number | null,
+): Promise<AnlageVAuswertung> {
+  if (isTauriRuntime()) {
+    return invoke<AnlageVAuswertung>("anlage_v_berechnen", {
+      jahr,
+      objekt_id: objektId,
+    });
+  }
+
+  const objMap = new Map(demoStore.objekte.map((o) => [o.id, o]));
+  const einhMap = new Map(demoStore.einheiten.map((e) => [e.id, e]));
+  const vertMap = new Map(demoStore.vertraege.map((v) => [v.id, v]));
+
+  const kondNachVertrag = new Map<number, Mietkondition[]>();
+  for (const k of demoStore.mietkonditionen) {
+    const arr = kondNachVertrag.get(k.vertrag_id) ?? [];
+    arr.push(k);
+    arr.sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+    kondNachVertrag.set(k.vertrag_id, arr);
+  }
+
+  const jahreSet = new Set<number>([jahr, new Date().getFullYear()]);
+  for (const b of demoStore.buchungen) {
+    const zj = b.zahlungsdatum?.slice(0, 4);
+    if (zj && /^\d{4}$/.test(zj)) jahreSet.add(Number(zj));
+    const lj = b.leistungszeitraum_von?.slice(0, 4);
+    if (lj && /^\d{4}$/.test(lj)) jahreSet.add(Number(lj));
+  }
+  const verfuegbare_jahre = [...jahreSet].sort((a, b) => b - a);
+
+  const jahrStart = `${String(jahr).padStart(4, "0")}-01-01`;
+  const jahrEnde = `${String(jahr).padStart(4, "0")}-12-31`;
+
+  interface Sammler {
+    kaltmieten: AnlageVBuchungPosten[];
+    nebenkosten_umlagen: AnlageVBuchungPosten[];
+    sonstige_einnahmen: AnlageVBuchungPosten[];
+    schuldzinsen: AnlageVBuchungPosten[];
+    erhaltungsaufwand: AnlageVBuchungPosten[];
+    betriebskosten: AnlageVBuchungPosten[];
+    verwaltung_sonstige: AnlageVBuchungPosten[];
+    ohne_kostenart: AnlageVBuchungPosten[];
+    summe35a: number;
+  }
+
+  const neuSammler = (): Sammler => ({
+    kaltmieten: [],
+    nebenkosten_umlagen: [],
+    sonstige_einnahmen: [],
+    schuldzinsen: [],
+    erhaltungsaufwand: [],
+    betriebskosten: [],
+    verwaltung_sonstige: [],
+    ohne_kostenart: [],
+    summe35a: 0,
+  });
+
+  const gesamt = neuSammler();
+  const proObj = new Map<number, Sammler>();
+  for (const o of demoStore.objekte) {
+    if (objektId === null || objektId === o.id) {
+      proObj.set(o.id, neuSammler());
+    }
+  }
+
+  const paragraph_35a_eintraege: AnlageVParagraph35aEintrag[] = [];
+  const pruef_hinweise: AnlageVPruefHinweis[] = [];
+
+  for (const b of demoStore.buchungen) {
+    if (objektId !== null && b.objekt_id !== objektId) continue;
+    if (b.buchungsart === "kaution") continue;
+
+    const obj = objMap.get(b.objekt_id);
+    const objekt_bezeichnung = obj?.bezeichnung ?? "Ohne Objekt";
+    const einheit_bezeichnung =
+      (b.einheit_id ? einhMap.get(b.einheit_id)?.bezeichnung : undefined) ??
+      (b.vertrag_id
+        ? einhMap.get(vertMap.get(b.vertrag_id)?.einheit_id ?? -1)?.bezeichnung
+        : undefined) ??
+      null;
+    const kaInfo = getKostenartInfo(b.kostenart);
+    const kaBez = kaInfo?.bezeichnung ?? null;
+
+    if (b.zahlungsstatus !== "bezahlt") {
+      const refDatum = b.leistungszeitraum_von ?? b.leistungszeitraum_bis ?? null;
+      if (refDatum && refDatum.slice(0, 4) === String(jahr).padStart(4, "0")) {
+        pruef_hinweise.push({
+          kategorie: "offene_buchung",
+          schweregrad: "warnung",
+          titel:
+            b.buchungsart === "ausgabe"
+              ? "Offene Ausgabe im Steuerjahr"
+              : "Offene Buchung im Steuerjahr",
+          beschreibung: `${b.aussteller?.trim() || "Unbekannter Aussteller"} (${b.beschreibung ?? "ohne Beschreibung"}) ist als „offen“ markiert und zählt nach § 11 EStG noch nicht für ${jahr}.`,
+          buchung_id: b.id,
+          objekt_id: b.objekt_id,
+          objekt_bezeichnung,
+          datum: refDatum,
+          betrag_cent: b.betrag_brutto_cent,
+          beleg_id: b.beleg_id,
+        });
+      }
+      continue;
+    }
+
+    const zDatum = b.zahlungsdatum;
+    if (!zDatum) continue;
+
+    const zehnTageText = demoPruefeZehnTage(zDatum, jahr);
+    if (zehnTageText) {
+      pruef_hinweise.push({
+        kategorie: "zehn_tage_regel",
+        schweregrad: "hinweis",
+        titel: `10-Tage-Regel prüfen (${formatDatum(zDatum)})`,
+        beschreibung: `${b.aussteller?.trim() || "Buchung"}: ${zehnTageText}`,
+        buchung_id: b.id,
+        objekt_id: b.objekt_id,
+        objekt_bezeichnung,
+        datum: zDatum,
+        betrag_cent: b.betrag_brutto_cent,
+        beleg_id: b.beleg_id,
+      });
+    }
+
+    if (zDatum < jahrStart || zDatum > jahrEnde) continue;
+
+    if (!proObj.has(b.objekt_id)) {
+      proObj.set(b.objekt_id, neuSammler());
+    }
+    const os = proObj.get(b.objekt_id)!;
+
+    if (b.lohnanteil_35a_cent > 0) {
+      gesamt.summe35a += b.lohnanteil_35a_cent;
+      os.summe35a += b.lohnanteil_35a_cent;
+      paragraph_35a_eintraege.push({
+        buchung_id: b.id,
+        objekt_id: b.objekt_id,
+        objekt_bezeichnung,
+        einheit_bezeichnung,
+        zahlungsdatum: zDatum,
+        aussteller: b.aussteller,
+        beschreibung: b.beschreibung,
+        kostenart_bezeichnung: kaBez,
+        betrag_brutto_cent: b.betrag_brutto_cent,
+        lohnanteil_35a_cent: b.lohnanteil_35a_cent,
+        beleg_id: b.beleg_id,
+      });
+    }
+
+    const mkPosten = (betragCent: number): AnlageVBuchungPosten => ({
+      buchung_id: b.id,
+      objekt_id: b.objekt_id,
+      objekt_bezeichnung,
+      einheit_bezeichnung,
+      zahlungsdatum: zDatum,
+      buchungsart: b.buchungsart,
+      kostenart: b.kostenart,
+      kostenart_bezeichnung: kaBez,
+      aussteller: b.aussteller,
+      beschreibung: b.beschreibung,
+      betrag_cent: betragCent,
+      original_betrag_cent: b.betrag_brutto_cent,
+      beleg_id: b.beleg_id,
+    });
+
+    if (b.buchungsart === "miete_ist") {
+      const stichtag = b.leistungszeitraum_von ?? zDatum;
+      const kListe = b.vertrag_id ? (kondNachVertrag.get(b.vertrag_id) ?? []) : [];
+      let kond: Mietkondition | undefined;
+      for (const k of kListe) {
+        if (k.gueltig_ab <= stichtag) kond = k;
+        else break;
+      }
+      if (!kond && kListe.length > 0) kond = kListe[0];
+      const [kalt, nk] = demoTeileMieteIstCent(b.betrag_brutto_cent, kond);
+      if (kalt !== 0 || nk === 0) {
+        const p = mkPosten(kalt);
+        gesamt.kaltmieten.push(p);
+        os.kaltmieten.push(p);
+      }
+      if (nk !== 0) {
+        const p = mkPosten(nk);
+        gesamt.nebenkosten_umlagen.push(p);
+        os.nebenkosten_umlagen.push(p);
+      }
+    } else if (b.buchungsart === "nk_abrechnung_vorjahr") {
+      const p = mkPosten(b.betrag_brutto_cent);
+      gesamt.nebenkosten_umlagen.push(p);
+      os.nebenkosten_umlagen.push(p);
+    } else if (b.buchungsart === "gutschrift") {
+      const p = mkPosten(b.betrag_brutto_cent);
+      gesamt.sonstige_einnahmen.push(p);
+      os.sonstige_einnahmen.push(p);
+    } else if (b.buchungsart === "ausgabe") {
+      const p = mkPosten(-b.betrag_brutto_cent);
+      switch (kaInfo?.anlage_v_gruppe) {
+        case "Schuldzinsen":
+          gesamt.schuldzinsen.push(p);
+          os.schuldzinsen.push(p);
+          break;
+        case "Erhaltungsaufwand":
+          gesamt.erhaltungsaufwand.push(p);
+          os.erhaltungsaufwand.push(p);
+          break;
+        case "Betriebskosten":
+          gesamt.betriebskosten.push(p);
+          os.betriebskosten.push(p);
+          break;
+        case "Verwaltungskosten":
+          gesamt.verwaltung_sonstige.push(p);
+          os.verwaltung_sonstige.push(p);
+          break;
+        default:
+          gesamt.ohne_kostenart.push(p);
+          os.ohne_kostenart.push(p);
+          pruef_hinweise.push({
+            kategorie: "fehlende_kostenart",
+            schweregrad: "warnung",
+            titel: "Bezahlte Ausgabe ohne Kostenart",
+            beschreibung: `${b.aussteller ?? "Ausgabe"} (${b.beschreibung ?? "ohne Beschreibung"}) hat keine zugeordnete Kostenart und kann keiner Anlage-V-Zeile fest zugeordnet werden.`,
+            buchung_id: b.id,
+            objekt_id: b.objekt_id,
+            objekt_bezeichnung,
+            datum: zDatum,
+            betrag_cent: b.betrag_brutto_cent,
+            beleg_id: b.beleg_id,
+          });
+      }
+    }
+  }
+
+  const baueEinnahmen = (s: Sammler): [AnlageVPosition[], number] => {
+    const pos = [
+      demoBauePosition(
+        "kaltmieten",
+        "Kaltmieten / Mieteinnahmen",
+        "Vereinnahmte Grundmieten gemäß aktiver Mietkondition",
+        s.kaltmieten,
+      ),
+      demoBauePosition(
+        "nebenkosten_umlagen",
+        "Vereinnahmte Nebenkostenvorauszahlungen / NK-Nachzahlungen",
+        "Anteilige NK-Vorauszahlungen und Vorjahres-Abrechnungen (§ 11 EStG)",
+        s.nebenkosten_umlagen,
+      ),
+      demoBauePosition(
+        "sonstige_einnahmen",
+        "Sonstige Einnahmen / Gutschriften",
+        "Erstattungen, Rückvergütungen und sonstige Einnahmen",
+        s.sonstige_einnahmen,
+      ),
+    ];
+    return [pos, pos.reduce((a, p) => a + p.betrag_cent, 0)];
+  };
+
+  const baueWk = (s: Sammler): [AnlageVPosition[], number] => {
+    const pos = [
+      demoBauePosition(
+        "schuldzinsen",
+        "Schuldzinsen / Darlehenszinsen",
+        "Finanzierungskosten und Darlehenszinsen",
+        s.schuldzinsen,
+      ),
+      demoBauePosition(
+        "erhaltungsaufwand",
+        "Erhaltungsaufwendungen (Reparatur & Instandhaltung)",
+        "Sofort abzugsfähige Instandhaltungs- und Reparaturkosten",
+        s.erhaltungsaufwand,
+      ),
+      demoBauePosition(
+        "betriebskosten",
+        "Betriebskosten (umlagefähige Nebenkosten)",
+        "Grundsteuer, Wasser, Heizung, Müll, Versicherung, Allgemeinstrom u. a.",
+        s.betriebskosten,
+      ),
+      demoBauePosition(
+        "verwaltung_sonstige",
+        "Verwaltung, Bank & Beratung / Sonstige Werbungskosten",
+        "Kontoführung, Hausverwaltung, Steuer-/Rechtsberatung",
+        s.verwaltung_sonstige,
+      ),
+    ];
+    if (s.ohne_kostenart.length > 0) {
+      pos.push(
+        demoBauePosition(
+          "ohne_kostenart",
+          "Ausgaben ohne Kostenart (bitte zuordnen)",
+          "Bezahlte Ausgaben ohne hinterlegte Kostenart",
+          s.ohne_kostenart,
+        ),
+      );
+    }
+    return [pos, pos.reduce((a, p) => a + p.betrag_cent, 0)];
+  };
+
+  const [einnahmen, summe_einnahmen_cent] = baueEinnahmen(gesamt);
+  const [werbungskosten, summe_werbungskosten_cent] = baueWk(gesamt);
+
+  const objekteAuswertung: AnlageVObjektAuswertung[] = [];
+  for (const o of demoStore.objekte) {
+    if (objektId !== null && o.id !== objektId) continue;
+    const os = proObj.get(o.id) ?? neuSammler();
+    const [oe, oSumE] = baueEinnahmen(os);
+    const [ow, oSumW] = baueWk(os);
+    objekteAuswertung.push({
+      objekt_id: o.id,
+      objekt_bezeichnung: o.bezeichnung,
+      einnahmen: oe,
+      summe_einnahmen_cent: oSumE,
+      werbungskosten: ow,
+      summe_werbungskosten_cent: oSumW,
+      ergebnis_cent: oSumE - oSumW,
+      summe_lohnanteil_35a_cent: os.summe35a,
+    });
+  }
+
+  return {
+    jahr,
+    objekt_id: objektId,
+    verfuegbare_jahre,
+    einnahmen,
+    summe_einnahmen_cent,
+    werbungskosten,
+    summe_werbungskosten_cent,
+    ergebnis_cent: summe_einnahmen_cent - summe_werbungskosten_cent,
+    objekte: objekteAuswertung,
+    summe_lohnanteil_35a_cent: gesamt.summe35a,
+    paragraph_35a_eintraege: [...paragraph_35a_eintraege].sort(
+      (a, b) =>
+        a.objekt_bezeichnung.localeCompare(b.objekt_bezeichnung) ||
+        a.zahlungsdatum.localeCompare(b.zahlungsdatum) ||
+        a.buchung_id - b.buchung_id,
+    ),
+    pruef_hinweise: [...pruef_hinweise].sort((a, b) => {
+      const pa = a.schweregrad === "warnung" ? 0 : 1;
+      const pb = b.schweregrad === "warnung" ? 0 : 1;
+      return pa - pb || (a.datum ?? "").localeCompare(b.datum ?? "") || a.buchung_id - b.buchung_id;
+    }),
+    afa_hinweis:
+      "Hinweis: Die Gebäude-AfA (Absetzung für Abnutzung) wird nicht automatisch berechnet und ist separat im Steuerprogramm / in ELSTER zu ergänzen. Erhaltene oder zurückgezahlte Kautionen sind erfolgsneutral und bleiben unberücksichtigt.",
+  };
+}
+
+export async function csv_datei_exportieren(
+  standardDateiname: string,
+  inhaltMitBom: string,
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const selected = await dialogSave({
+      title: "Anlage-V-Auswertung als CSV speichern",
+      defaultPath: standardDateiname,
+      filters: [{ name: "CSV-Datei", extensions: ["csv"] }],
+    });
+    if (typeof selected !== "string" || !selected.trim()) {
+      return null;
+    }
+    await invoke<void>("text_datei_speichern", {
+      ziel_pfad: selected,
+      inhalt: inhaltMitBom,
+    });
+    return selected;
+  }
+
+  if (typeof document !== "undefined" && typeof URL !== "undefined") {
+    const blob = new Blob([inhaltMitBom], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = standardDateiname;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+  return standardDateiname;
+}
+
+// ---- Objekt- & Einheits-Akte (Medien, Grundrisse, Pflichtdokumente) ----
+
+function demoSameScope(a: Medium, b: { objekt_id: number | null; einheit_id: number | null; vertrag_id: number | null }): boolean {
+  if (b.einheit_id !== null) return a.einheit_id === b.einheit_id;
+  if (b.vertrag_id !== null) return a.vertrag_id === b.vertrag_id;
+  if (b.objekt_id !== null) {
+    return a.objekt_id === b.objekt_id && a.einheit_id === null && a.vertrag_id === null;
+  }
+  return a.objekt_id === null && a.einheit_id === null && a.vertrag_id === null;
+}
+
+function demoNormalizeMime(name: string, hint?: string | null): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "png") return "image/png";
+  if (ext === "webp") return "image/webp";
+  if (ext === "pdf") return "application/pdf";
+  if (hint) return hint;
+  throw new Error("Nur JPG, PNG, WebP und PDF-Dateien sind in der Akte erlaubt.");
+}
+
+export async function medien_auflisten(
+  objektId?: number | null,
+  einheitId?: number | null,
+  vertragId?: number | null,
+): Promise<Medium[]> {
+  if (isTauriRuntime()) {
+    return invoke<Medium[]>("medien_auflisten", {
+      objekt_id: objektId ?? null,
+      einheit_id: einheitId ?? null,
+      vertrag_id: vertragId ?? null,
+    });
+  }
+  return demoStore.medien
+    .filter((m) => {
+      if (objektId !== undefined && objektId !== null && m.objekt_id !== objektId) return false;
+      if (einheitId !== undefined && einheitId !== null && m.einheit_id !== einheitId) return false;
+      if (vertragId !== undefined && vertragId !== null && m.vertrag_id !== vertragId) return false;
+      return true;
+    })
+    .sort((a, b) => a.sortierung - b.sortierung || a.id - b.id);
+}
+
+export async function medium_hinzufuegen(
+  input: MediumHinzufuegenInput,
+): Promise<Medium> {
+  if (isTauriRuntime()) {
+    return invoke<Medium>("medium_hinzufuegen", { input });
+  }
+  const mime = demoNormalizeMime(input.original_dateiname, input.mime_type);
+  const istBild = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp";
+  const resolvedObjId =
+    input.objekt_id ??
+    (input.einheit_id
+      ? demoStore.einheiten.find((e) => e.id === input.einheit_id)?.objekt_id ?? null
+      : null);
+  const fuerInserat =
+    input.kategorie === "grundriss_original"
+      ? false
+      : (input.fuer_inserat ??
+        (input.kategorie === "grundriss_inserat" || input.kategorie === "foto"));
+  const istTitelbild =
+    input.kategorie === "grundriss_original" || !istBild
+      ? false
+      : Boolean(input.ist_titelbild);
+
+  const scope = {
+    objekt_id: resolvedObjId,
+    einheit_id: input.einheit_id ?? null,
+    vertrag_id: input.vertrag_id ?? null,
+  };
+  if (istTitelbild) {
+    demoStore.medien = demoStore.medien.map((m) =>
+      demoSameScope(m, scope) ? { ...m, ist_titelbild: false } : m,
+    );
+  }
+
+  const id = nextDemoId();
+  const base64Clean = (input.datei_base64 ?? "").split(",").pop() ?? "";
+  const approxBytes = Math.max(1, Math.floor((base64Clean.length * 3) / 4));
+  const titel =
+    input.titel?.trim() ||
+    input.original_dateiname.replace(/\.[^.]+$/, "") ||
+    input.original_dateiname;
+  const sortierung =
+    demoStore.medien.reduce(
+      (max, m) => (demoSameScope(m, scope) ? Math.max(max, m.sortierung) : max),
+      0,
+    ) + 1;
+
+  const created: Medium = {
+    id,
+    objekt_id: resolvedObjId,
+    einheit_id: input.einheit_id ?? null,
+    vertrag_id: input.vertrag_id ?? null,
+    kategorie: input.kategorie,
+    titel,
+    fuer_inserat: fuerInserat,
+    ist_titelbild: istTitelbild,
+    sortierung,
+    gueltig_bis: input.gueltig_bis?.trim() || null,
+    datei_relativ: `medien/demo/${id}_${input.original_dateiname}`,
+    original_dateiname: input.original_dateiname,
+    mime_type: mime,
+    groesse_bytes: approxBytes,
+    sha256: "0".repeat(64),
+    erstellt_am: `${getHeuteIso()} 12:00:00`,
+  };
+  demoStore.medien.push(created);
+  demoStore.medienDateien[id] = {
+    medium_id: id,
+    dateiname: input.original_dateiname,
+    mime_type: mime,
+    base64_daten: base64Clean,
+  };
+  return created;
+}
+
+export async function medium_aktualisieren(
+  id: number,
+  input: MediumAktualisierenInput,
+): Promise<Medium> {
+  if (isTauriRuntime()) {
+    return invoke<Medium>("medium_aktualisieren", { id, input });
+  }
+  const idx = demoStore.medien.findIndex((m) => m.id === id);
+  if (idx < 0) throw new Error(`Medium ID ${id} nicht gefunden`);
+  const alt = demoStore.medien[idx];
+  const istBild =
+    alt.mime_type === "image/jpeg" ||
+    alt.mime_type === "image/png" ||
+    alt.mime_type === "image/webp";
+  const fuerInserat =
+    input.kategorie === "grundriss_original" ? false : input.fuer_inserat;
+  const istTitelbild =
+    input.kategorie === "grundriss_original" || !istBild
+      ? false
+      : input.ist_titelbild;
+
+  if (istTitelbild) {
+    demoStore.medien = demoStore.medien.map((m) =>
+      m.id !== id && demoSameScope(m, alt) ? { ...m, ist_titelbild: false } : m,
+    );
+  }
+  const updated: Medium = {
+    ...alt,
+    titel: input.titel.trim(),
+    kategorie: input.kategorie,
+    fuer_inserat: fuerInserat,
+    ist_titelbild: istTitelbild,
+    sortierung: input.sortierung,
+    gueltig_bis: input.gueltig_bis?.trim() || null,
+  };
+  demoStore.medien[idx] = updated;
+  return updated;
+}
+
+export async function medium_loeschen(id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("medium_loeschen", { id });
+  }
+  demoStore.medien = demoStore.medien.filter((m) => m.id !== id);
+  delete demoStore.medienDateien[id];
+}
+
+export async function medium_datei_lesen(id: number): Promise<MediumDateiInhalt> {
+  if (isTauriRuntime()) {
+    return invoke<MediumDateiInhalt>("medium_datei_lesen", { id });
+  }
+  const found = demoStore.medienDateien[id];
+  if (!found) throw new Error("Mediendatei im Demo-Bestand nicht gefunden.");
+  return found;
 }

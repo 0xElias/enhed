@@ -1,3 +1,4 @@
+pub mod anlage_v;
 pub mod beleg_archiv;
 pub mod commands_core;
 pub mod csv_import;
@@ -8,6 +9,7 @@ pub mod error_log;
 pub mod girocode;
 pub mod ki_client;
 pub mod kostenarten;
+pub mod medien;
 pub mod mietkonto;
 pub mod models;
 pub mod settings;
@@ -118,7 +120,14 @@ pub fn run() {
             commands_core::beleg_datei_lesen,
             commands_core::beleg_und_buchungen_speichern,
             commands_core::aussteller_gedaechtnis,
+            commands_core::anlage_v_berechnen,
+            commands_core::text_datei_speichern,
             commands_core::extern_oeffnen,
+            medien::medien_auflisten,
+            medien::medium_hinzufuegen,
+            medien::medium_aktualisieren,
+            medien::medium_loeschen,
+            medien::medium_datei_lesen,
             error_log::frontend_fehler_loggen,
             csv_import::csv_vorschau,
             csv_import::csv_importieren,

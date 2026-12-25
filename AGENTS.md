@@ -2,9 +2,9 @@
 
 ## Projektkontext
 
-- **Anwendung:** Enhed (Stufe 1) — schlanke Open-Source-Desktop-Anwendung für private Kleinvermieter.
+- **Anwendung:** Enhed (Stufe 2) — schlanke Open-Source-Desktop-Anwendung für private Kleinvermieter.
 - **Tech-Stack:** Tauri 2 (Rust-Backend in `src-tauri/` mit SQLite) + React 19 / TypeScript / Vite / Tailwind CSS v4 (`src/`).
-- **Stufe-1-Sperre:** Keine neuen Datenbank-Migrationen, keine Erweiterungen für Stufe 2/3/4, keine unnötigen Änderungen in `src-tauri/`.
+- **Stufe-2-Status:** Stufe 2 aktiv (Schema-Migrationen ab `0002_*.sql` sind freigegeben, rückwärtskompatibel für bestehende `v0.1.2`-Datenbanken, stets mit `VACUUM INTO`-Vorab-Backup und Upgrade-Test). Keine Stufe-3-Features (z. B. NK-Abrechnung, Zählerstände, CO2-Aufteilung, Abrechnungssperre) vorziehen.
 - **Windows-Umgebung (PowerShell):** Immer `npm.cmd` / `npx.cmd` verwenden und Befehle mit `;` statt `&&` verketten.
 
 ## UI- & Designregeln (Anti-KI-Schablonen & Markencharakter)

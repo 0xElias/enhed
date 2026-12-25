@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  FolderOpen,
   Plus,
   Trash2,
   Users,
@@ -13,6 +14,8 @@ import type {
   Einheit,
   EinheitInput,
   EinheitPerson,
+  EnergieausweisTyp,
+  Medium,
   Mietkondition,
   Nutzungsart,
   Objekt,
@@ -24,9 +27,11 @@ import {
   formatCentInput,
   formatDatum,
   formatWohnflaeche,
+  formatZimmerzahl,
   getHeuteIso,
   getStandardStichtag,
   parseWohnflaecheToHundertstel,
+  parseZimmerzahlToZehntel,
 } from "../lib/format";
 import {
   berechneBelegungsSegmente,
@@ -44,6 +49,7 @@ import {
   einheit_personen_liste,
   einheit_speichern,
   einheiten_liste,
+  medien_auflisten,
   mietkonditionen_liste,
   objekt_loeschen,
   objekt_speichern,
@@ -51,6 +57,7 @@ import {
   vertraege_liste,
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { MedienAkte } from "./MedienAkte";
 import { useEscapeKey } from "../lib/useEscapeKey";
 
 export interface ObjekteViewProps {
@@ -71,7 +78,7 @@ const LETZTER_MONAT_SCHRAFFUR_STYLE: React.CSSProperties = {
 };
 
 const VERWALTEN_GRID_COLS =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(240px,1.7fr)_96px_minmax(220px,1.25fr)_136px] items-center gap-x-4 min-w-[920px]";
+  "grid grid-cols-[minmax(190px,1.25fr)_minmax(220px,1.55fr)_96px_minmax(210px,1.2fr)_212px] items-center gap-x-4 min-w-[1000px]";
 
 const PRESET_OPTIONEN: { id: ZeitstrahlPreset; label: string }[] = [
   { id: "pm12", label: "± 12 Monate" },
@@ -777,6 +784,11 @@ export function ObjekteView({
   const [personenByEinheit, setPersonenByEinheit] = useState<
     Record<number, EinheitPerson[]>
   >({});
+  const [alleMedien, setAlleMedien] = useState<Medium[]>([]);
+  const [akteTarget, setAkteTarget] = useState<{
+    objekt: Objekt;
+    einheit?: Einheit | null;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -801,6 +813,11 @@ export function ObjekteView({
     ort: "",
     notizen: "",
   });
+  const [objBaujahrText, setObjBaujahrText] = useState("");
+  const [objHeizungsart, setObjHeizungsart] = useState("");
+  const [objEnergieTyp, setObjEnergieTyp] = useState<EnergieausweisTyp | "">("");
+  const [objEnergieKennwertText, setObjEnergieKennwertText] = useState("");
+  const [objEnergieGueltigBis, setObjEnergieGueltigBis] = useState("");
 
   // Einheit-Formular Modal
   const [einheitModalOpen, setEinheitModalOpen] = useState(false);
@@ -809,6 +826,11 @@ export function ObjekteView({
   const [einhBezeichnung, setEinhBezeichnung] = useState("");
   const [einhNutzung, setEinhNutzung] = useState<Nutzungsart>("vermietet");
   const [einhFlaecheText, setEinhFlaecheText] = useState("");
+  const [einhZimmerText, setEinhZimmerText] = useState("");
+  const [einhEtage, setEinhEtage] = useState("");
+  const [einhBalkon, setEinhBalkon] = useState("");
+  const [einhStellplatz, setEinhStellplatz] = useState("");
+  const [einhAusstattung, setEinhAusstattung] = useState("");
 
   // Personenzahl-Verlauf Modal
   const [personenEinheit, setPersonenEinheit] = useState<Einheit | null>(null);
@@ -842,10 +864,11 @@ export function ObjekteView({
     setLoading(true);
     setError(null);
     try {
-      const [objs, einhs, vertr] = await Promise.all([
+      const [objs, einhs, vertr, med] = await Promise.all([
         objekte_liste(),
         einheiten_liste(),
         vertraege_liste(),
+        medien_auflisten().catch(() => [] as Medium[]),
       ]);
       if (seq !== loadSeqRef.current) return;
 
@@ -878,6 +901,7 @@ export function ObjekteView({
       setObjekte(objs);
       setEinheiten(einhs);
       setVertraege(vertr);
+      setAlleMedien(med);
       setPersonenByEinheit(personenMap);
       setKonditionenByVertrag(konditionenMap);
     } catch (err) {
@@ -934,6 +958,11 @@ export function ObjekteView({
       ort: "",
       notizen: "",
     });
+    setObjBaujahrText("");
+    setObjHeizungsart("");
+    setObjEnergieTyp("");
+    setObjEnergieKennwertText("");
+    setObjEnergieGueltigBis("");
     setObjektModalOpen(true);
   }
 
@@ -946,6 +975,15 @@ export function ObjekteView({
       ort: obj.ort,
       notizen: obj.notizen ?? "",
     });
+    setObjBaujahrText(obj.baujahr !== null && obj.baujahr !== undefined ? String(obj.baujahr) : "");
+    setObjHeizungsart(obj.heizungsart ?? "");
+    setObjEnergieTyp(obj.energieausweis_typ ?? "");
+    setObjEnergieKennwertText(
+      obj.energiekennwert !== null && obj.energiekennwert !== undefined
+        ? String(obj.energiekennwert)
+        : "",
+    );
+    setObjEnergieGueltigBis(obj.energie_gueltig_bis ?? "");
     setObjektModalOpen(true);
   }
 
@@ -957,6 +995,24 @@ export function ObjekteView({
       setError("Bitte eine Bezeichnung für das Objekt eingeben.");
       return;
     }
+    const baujahrTrim = objBaujahrText.trim();
+    const baujahr = baujahrTrim ? Number.parseInt(baujahrTrim, 10) : null;
+    if (baujahrTrim && (Number.isNaN(baujahr!) || !/^\d{4}$/.test(baujahrTrim))) {
+      setError("Bitte ein gültiges 4-stelliges Baujahr eingeben.");
+      return;
+    }
+    const kennwertTrim = objEnergieKennwertText.trim();
+    const energiekennwert = kennwertTrim
+      ? Number.parseInt(kennwertTrim, 10)
+      : null;
+    if (
+      kennwertTrim &&
+      (Number.isNaN(energiekennwert!) || !/^\d+$/.test(kennwertTrim))
+    ) {
+      setError("Bitte einen ganzzahligen Energiekennwert (kWh/(m²·a)) eingeben.");
+      return;
+    }
+
     setSavingObjekt(true);
     try {
       await objekt_speichern(editingObjekt?.id ?? null, {
@@ -966,6 +1022,11 @@ export function ObjekteView({
         plz: objForm.plz.trim(),
         ort: objForm.ort.trim(),
         notizen: objForm.notizen?.trim() ? objForm.notizen.trim() : null,
+        baujahr,
+        heizungsart: objHeizungsart.trim() || null,
+        energieausweis_typ: objEnergieTyp || null,
+        energiekennwert,
+        energie_gueltig_bis: objEnergieGueltigBis.trim() || null,
       });
       setObjektModalOpen(false);
       await loadAll();
@@ -990,6 +1051,11 @@ export function ObjekteView({
     setEinhBezeichnung("");
     setEinhNutzung("leerstand");
     setEinhFlaecheText("");
+    setEinhZimmerText("");
+    setEinhEtage("");
+    setEinhBalkon("");
+    setEinhStellplatz("");
+    setEinhAusstattung("");
     setEinheitModalOpen(true);
   }
 
@@ -999,6 +1065,11 @@ export function ObjekteView({
     setEinhBezeichnung(einheit.bezeichnung);
     setEinhNutzung(einheit.nutzungsart);
     setEinhFlaecheText(formatCentInput(einheit.wohnflaeche_hundertstel));
+    setEinhZimmerText(formatZimmerzahl(einheit.zimmerzahl_zehntel));
+    setEinhEtage(einheit.etage ?? "");
+    setEinhBalkon(einheit.balkon_terrasse ?? "");
+    setEinhStellplatz(einheit.stellplatz ?? "");
+    setEinhAusstattung(einheit.ausstattung_kurz ?? "");
     setEinheitModalOpen(true);
   }
 
@@ -1013,6 +1084,14 @@ export function ObjekteView({
     }
     if (flaeche === null || flaeche <= 0) {
       setError("Bitte eine gültige Wohnfläche in m² eingeben (z. B. 65,50).");
+      return;
+    }
+    const zimmerTrim = einhZimmerText.trim();
+    const zimmerZehntel = zimmerTrim
+      ? parseZimmerzahlToZehntel(zimmerTrim)
+      : null;
+    if (zimmerTrim && zimmerZehntel === null) {
+      setError("Bitte eine gültige Zimmerzahl eingeben (z. B. 2,5 oder 3).");
       return;
     }
 
@@ -1030,6 +1109,11 @@ export function ObjekteView({
       bezeichnung: einhBezeichnung.trim(),
       nutzungsart: effektiveNutzung,
       wohnflaeche_hundertstel: flaeche,
+      zimmerzahl_zehntel: zimmerZehntel,
+      etage: einhEtage.trim() || null,
+      balkon_terrasse: einhBalkon.trim() || null,
+      stellplatz: einhStellplatz.trim() || null,
+      ausstattung_kurz: einhAusstattung.trim() || null,
     };
 
     setSavingEinheit(true);
@@ -1409,14 +1493,37 @@ export function ObjekteView({
                       </span>
                     </div>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                      {[obj.strasse, `${obj.plz} ${obj.ort}`.trim()]
+                      {[
+                        obj.strasse,
+                        `${obj.plz} ${obj.ort}`.trim(),
+                        obj.baujahr ? `Bj. ${obj.baujahr}` : "",
+                        obj.heizungsart ?? "",
+                        obj.energiekennwert !== null &&
+                        obj.energiekennwert !== undefined
+                          ? `${obj.energiekennwert} kWh/(m²·a)`
+                          : "",
+                        obj.notizen ?? "",
+                      ]
                         .filter(Boolean)
                         .join(" · ") || "Keine Adresse hinterlegt"}
-                      {obj.notizen ? ` · ${obj.notizen}` : ""}
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAkteTarget({ objekt: obj, einheit: null })}
+                      className="btn-secondary text-xs px-2.5 py-1 tabular-nums"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Akte &amp; Medien (
+                      {
+                        alleMedien.filter(
+                          (m) => m.objekt_id === obj.id && m.einheit_id === null,
+                        ).length
+                      }
+                      )
+                    </button>
                     <button
                       type="button"
                       onClick={() => openNewEinheit(obj.id)}
@@ -1454,7 +1561,7 @@ export function ObjekteView({
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <div className="min-w-[920px]">
+                    <div className="min-w-[1000px]">
                       <div
                         className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
                       >
@@ -1477,17 +1584,43 @@ export function ObjekteView({
                           const aktPers = getAktuellePersonen(einh.id);
                           const histCount =
                             (personenByEinheit[einh.id] ?? []).length;
+                          const einheitMedienCount = alleMedien.filter(
+                            (m) => m.einheit_id === einh.id,
+                          ).length;
+                          const vermarktungsKurz = [
+                            einh.zimmerzahl_zehntel !== null &&
+                            einh.zimmerzahl_zehntel !== undefined
+                              ? `${formatZimmerzahl(einh.zimmerzahl_zehntel)} Zi.`
+                              : "",
+                            einh.etage ?? "",
+                            einh.balkon_terrasse &&
+                            einh.balkon_terrasse !== "Kein"
+                              ? einh.balkon_terrasse
+                              : "",
+                            einh.stellplatz && einh.stellplatz !== "Kein"
+                              ? einh.stellplatz
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ");
 
                           return (
                             <div
                               key={einh.id}
                               className={`${VERWALTEN_GRID_COLS} px-4 py-2.5 text-sm hover:bg-[var(--bg-subtle)]/40`}
                             >
-                              <div
-                                className="min-w-0 truncate font-medium text-[var(--text-primary)]"
-                                title={einh.bezeichnung}
-                              >
-                                {einh.bezeichnung}
+                              <div className="min-w-0">
+                                <div
+                                  className="truncate font-medium text-[var(--text-primary)]"
+                                  title={einh.bezeichnung}
+                                >
+                                  {einh.bezeichnung}
+                                </div>
+                                {vermarktungsKurz && (
+                                  <div className="truncate text-[11px] text-[var(--text-muted)] tabular-nums">
+                                    {vermarktungsKurz}
+                                  </div>
+                                )}
                               </div>
                               <div className="min-w-0">
                                 {aktiverVertrag ? (
@@ -1592,6 +1725,15 @@ export function ObjekteView({
                               <div className="text-right space-x-1.5 whitespace-nowrap">
                                 <button
                                   type="button"
+                                  onClick={() =>
+                                    setAkteTarget({ objekt: obj, einheit: einh })
+                                  }
+                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors tabular-nums"
+                                >
+                                  Akte ({einheitMedienCount})
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openEditEinheit(einh)}
                                   className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
                                 >
@@ -1644,8 +1786,8 @@ export function ObjekteView({
             }
           }}
         >
-          <div className="card w-full max-w-lg">
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
+          <div className="card w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4 shrink-0">
               <h3
                 id="objekt-modal-title"
                 className="text-base font-semibold text-[var(--text-primary)]"
@@ -1663,7 +1805,10 @@ export function ObjekteView({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <form onSubmit={(e) => void saveObjekt(e)} className="p-5 space-y-4">
+            <form
+              onSubmit={(e) => void saveObjekt(e)}
+              className="p-5 space-y-4 overflow-y-auto"
+            >
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Bezeichnung *
@@ -1721,6 +1866,86 @@ export function ObjekteView({
                   />
                 </div>
               </div>
+
+              {/* Gebäude & Energieausweis (GEG) */}
+              <div className="border-t border-[var(--border-hairline)] pt-4 space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  Gebäude &amp; Energieausweis (GEG)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Baujahr
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="z. B. 1998"
+                      value={objBaujahrText}
+                      onChange={(e) => setObjBaujahrText(e.target.value)}
+                      className="input-field tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Heizungsart
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="z. B. Gas, Wärmepumpe, Fernwärme"
+                      value={objHeizungsart}
+                      onChange={(e) => setObjHeizungsart(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Energieausweis-Typ
+                    </label>
+                    <select
+                      value={objEnergieTyp}
+                      onChange={(e) =>
+                        setObjEnergieTyp(
+                          e.target.value as EnergieausweisTyp | "",
+                        )
+                      }
+                      className="input-field"
+                    >
+                      <option value="">Keine Angabe</option>
+                      <option value="bedarf">Bedarfsausweis</option>
+                      <option value="verbrauch">Verbrauchsausweis</option>
+                      <option value="befreit">Befreit (z. B. Denkmalschutz)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Kennwert (kWh/(m²·a))
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="z. B. 112"
+                      value={objEnergieKennwertText}
+                      onChange={(e) =>
+                        setObjEnergieKennwertText(e.target.value)
+                      }
+                      className="input-field tabular-nums"
+                    />
+                  </div>
+                </div>
+                <div className="sm:w-1/2">
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    Energieausweis gültig bis
+                  </label>
+                  <input
+                    type="date"
+                    value={objEnergieGueltigBis}
+                    onChange={(e) => setObjEnergieGueltigBis(e.target.value)}
+                    className="input-field tabular-nums"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Notizen (optional)
@@ -1732,7 +1957,7 @@ export function ObjekteView({
                     setObjForm((f) => ({ ...f, notizen: e.target.value }))
                   }
                   className="input-field"
-                  placeholder="Baujahr, Heizungsart, Hinweise …"
+                  placeholder="Hinweise zum Gebäude …"
                 />
               </div>
               <div className="flex justify-end gap-2 pt-2">
@@ -1770,8 +1995,8 @@ export function ObjekteView({
             }
           }}
         >
-          <div className="card w-full max-w-md">
-            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
+          <div className="card w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4 shrink-0">
               <h3
                 id="einheit-modal-title"
                 className="text-base font-semibold text-[var(--text-primary)]"
@@ -1791,7 +2016,7 @@ export function ObjekteView({
             </div>
             <form
               onSubmit={(e) => void saveEinheit(e)}
-              className="p-5 space-y-4"
+              className="p-5 space-y-4 overflow-y-auto"
             >
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
@@ -1850,6 +2075,76 @@ export function ObjekteView({
                   Wird exakt in Hundertstel-Quadratmetern gespeichert.
                 </p>
               </div>
+
+              {/* Vermarktungsdaten */}
+              <div className="border-t border-[var(--border-hairline)] pt-4 space-y-3">
+                <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                  Vermarktungsdaten
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Zimmerzahl
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="z. B. 2,5 oder 3"
+                      value={einhZimmerText}
+                      onChange={(e) => setEinhZimmerText(e.target.value)}
+                      className="input-field tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Etage
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="z. B. EG, 1. OG, DG"
+                      value={einhEtage}
+                      onChange={(e) => setEinhEtage(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Balkon / Terrasse
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="z. B. Balkon, Terrasse, Garten, Kein"
+                      value={einhBalkon}
+                      onChange={(e) => setEinhBalkon(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                      Stellplatz
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="z. B. Tiefgarage, Außenstellplatz, Kein"
+                      value={einhStellplatz}
+                      onChange={(e) => setEinhStellplatz(e.target.value)}
+                      className="input-field"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    Ausstattung (kurz)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="z. B. EBK, Fußbodenheizung, Kellerabteil"
+                    value={einhAusstattung}
+                    onChange={(e) => setEinhAusstattung(e.target.value)}
+                    className="input-field"
+                  />
+                </div>
+              </div>
+
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -2003,6 +2298,16 @@ export function ObjekteView({
             </div>
           </div>
         </div>
+      )}
+
+      {akteTarget && (
+        <MedienAkte
+          open
+          objekt={akteTarget.objekt}
+          einheit={akteTarget.einheit ?? null}
+          onClose={() => setAkteTarget(null)}
+          onChanged={() => void loadAll()}
+        />
       )}
 
       <ConfirmDialog

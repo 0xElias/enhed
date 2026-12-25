@@ -37,6 +37,18 @@ export interface KostenartInfo {
     | "Schuldzinsen";
 }
 
+export type EnergieausweisTyp = "bedarf" | "verbrauch" | "befreit";
+
+export type MedienKategorie =
+  | "grundriss_inserat"
+  | "grundriss_original"
+  | "foto"
+  | "energieausweis"
+  | "flaechenberechnung"
+  | "vertrag"
+  | "uebergabe"
+  | "sonstiges";
+
 export interface Objekt {
   id: number;
   bezeichnung: string;
@@ -44,6 +56,11 @@ export interface Objekt {
   plz: string;
   ort: string;
   notizen: string | null;
+  baujahr?: number | null;
+  heizungsart?: string | null;
+  energieausweis_typ?: EnergieausweisTyp | null;
+  energiekennwert?: number | null;
+  energie_gueltig_bis?: string | null;
 }
 
 export interface ObjektInput {
@@ -52,6 +69,11 @@ export interface ObjektInput {
   plz: string;
   ort: string;
   notizen: string | null;
+  baujahr?: number | null;
+  heizungsart?: string | null;
+  energieausweis_typ?: EnergieausweisTyp | null;
+  energiekennwert?: number | null;
+  energie_gueltig_bis?: string | null;
 }
 
 export interface Einheit {
@@ -61,6 +83,11 @@ export interface Einheit {
   nutzungsart: Nutzungsart;
   /** Wohnfläche als Ganzzahl in Hundertstel m² (z. B. 6550 = 65,50 m²) */
   wohnflaeche_hundertstel: number;
+  zimmerzahl_zehntel?: number | null;
+  etage?: string | null;
+  balkon_terrasse?: string | null;
+  stellplatz?: string | null;
+  ausstattung_kurz?: string | null;
 }
 
 export interface EinheitInput {
@@ -68,6 +95,11 @@ export interface EinheitInput {
   bezeichnung: string;
   nutzungsart: Nutzungsart;
   wohnflaeche_hundertstel: number;
+  zimmerzahl_zehntel?: number | null;
+  etage?: string | null;
+  balkon_terrasse?: string | null;
+  stellplatz?: string | null;
+  ausstattung_kurz?: string | null;
 }
 
 export interface EinheitPerson {
@@ -336,6 +368,10 @@ export interface BestandPruefErgebnis {
   belege_ok: number;
   fehlende_belege: string[];
   geaenderte_belege: string[];
+  medien_gesamt?: number;
+  medien_ok?: number;
+  fehlende_medien?: string[];
+  geaenderte_medien?: string[];
   alles_ok: boolean;
 }
 
@@ -343,6 +379,57 @@ export interface ZipExportErgebnis {
   dateipfad: string;
   groesse_bytes: number;
   anzahl_belege: number;
+  anzahl_medien?: number;
+}
+
+export interface Medium {
+  id: number;
+  objekt_id: number | null;
+  einheit_id: number | null;
+  vertrag_id: number | null;
+  kategorie: MedienKategorie;
+  titel: string;
+  fuer_inserat: boolean;
+  ist_titelbild: boolean;
+  sortierung: number;
+  gueltig_bis: string | null;
+  datei_relativ: string;
+  original_dateiname: string;
+  mime_type: string;
+  groesse_bytes: number;
+  sha256: string;
+  erstellt_am: string;
+}
+
+export interface MediumHinzufuegenInput {
+  objekt_id?: number | null;
+  einheit_id?: number | null;
+  vertrag_id?: number | null;
+  kategorie: MedienKategorie;
+  titel?: string | null;
+  fuer_inserat?: boolean | null;
+  ist_titelbild?: boolean | null;
+  gueltig_bis?: string | null;
+  quell_pfad?: string | null;
+  datei_base64?: string | null;
+  original_dateiname: string;
+  mime_type?: string | null;
+}
+
+export interface MediumAktualisierenInput {
+  titel: string;
+  kategorie: MedienKategorie;
+  fuer_inserat: boolean;
+  ist_titelbild: boolean;
+  sortierung: number;
+  gueltig_bis?: string | null;
+}
+
+export interface MediumDateiInhalt {
+  medium_id: number;
+  dateiname: string;
+  mime_type: string;
+  base64_daten: string;
 }
 
 export interface Einstellungen {
@@ -465,6 +552,86 @@ export type AppSeite =
   | "mietkonto"
   | "belege_import"
   | "buchungen"
+  | "anlage_v"
   | "einstellungen";
 
 export type BelegeImportTab = "belege" | "bankimport";
+
+export interface AnlageVBuchungPosten {
+  buchung_id: number;
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  einheit_bezeichnung: string | null;
+  zahlungsdatum: string;
+  buchungsart: Buchungsart;
+  kostenart: KostenartSchluessel | null;
+  kostenart_bezeichnung: string | null;
+  aussteller: string | null;
+  beschreibung: string | null;
+  betrag_cent: number;
+  original_betrag_cent: number;
+  beleg_id: number | null;
+}
+
+export interface AnlageVPosition {
+  schluessel: string;
+  bezeichnung: string;
+  untertitel: string;
+  betrag_cent: number;
+  anzahl_buchungen: number;
+  buchungen: AnlageVBuchungPosten[];
+}
+
+export interface AnlageVObjektAuswertung {
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  einnahmen: AnlageVPosition[];
+  summe_einnahmen_cent: number;
+  werbungskosten: AnlageVPosition[];
+  summe_werbungskosten_cent: number;
+  ergebnis_cent: number;
+  summe_lohnanteil_35a_cent: number;
+}
+
+export interface AnlageVParagraph35aEintrag {
+  buchung_id: number;
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  einheit_bezeichnung: string | null;
+  zahlungsdatum: string;
+  aussteller: string | null;
+  beschreibung: string | null;
+  kostenart_bezeichnung: string | null;
+  betrag_brutto_cent: number;
+  lohnanteil_35a_cent: number;
+  beleg_id: number | null;
+}
+
+export interface AnlageVPruefHinweis {
+  kategorie: "offene_buchung" | "fehlende_kostenart" | "zehn_tage_regel" | "fehlendes_objekt";
+  schweregrad: "warnung" | "hinweis";
+  titel: string;
+  beschreibung: string;
+  buchung_id: number;
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  datum: string | null;
+  betrag_cent: number;
+  beleg_id: number | null;
+}
+
+export interface AnlageVAuswertung {
+  jahr: number;
+  objekt_id: number | null;
+  verfuegbare_jahre: number[];
+  einnahmen: AnlageVPosition[];
+  summe_einnahmen_cent: number;
+  werbungskosten: AnlageVPosition[];
+  summe_werbungskosten_cent: number;
+  ergebnis_cent: number;
+  objekte: AnlageVObjektAuswertung[];
+  summe_lohnanteil_35a_cent: number;
+  paragraph_35a_eintraege: AnlageVParagraph35aEintrag[];
+  pruef_hinweise: AnlageVPruefHinweis[];
+  afa_hinweis: string;
+}

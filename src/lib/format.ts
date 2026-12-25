@@ -341,3 +341,47 @@ export function getHeuteIso(heute = new Date()): string {
   const d = String(heute.getDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
 }
+
+/**
+ * Formatiert Zehntel-Zimmer (z. B. 25 -> "2,5", 30 -> "3") rein ganzzahlig.
+ */
+export function formatZimmerzahl(zehntel: number | null | undefined): string {
+  if (zehntel === null || zehntel === undefined || !Number.isFinite(zehntel)) {
+    return "";
+  }
+  const val = Math.trunc(zehntel);
+  if (val < 0) return "";
+  const ganz = Math.floor(val / 10);
+  const rest = val % 10;
+  return rest === 0 ? String(ganz) : `${ganz},${rest}`;
+}
+
+/**
+ * Parst eine Zimmerzahl-Eingabe (z. B. "2,5" -> 25, "3" -> 30) ohne Float-Multiplikation.
+ */
+export function parseZimmerzahlToZehntel(eingabe: string): number | null {
+  const raw = eingabe.trim().replace(/\s+/g, "");
+  if (!raw) return null;
+  const norm = raw.replace(",", ".");
+  if (!/^\d+(\.\d)?$/.test(norm)) return null;
+  const [ganzStr, zehntelStr = "0"] = norm.split(".");
+  const ganz = Number.parseInt(ganzStr, 10);
+  const zehntel = Number.parseInt(zehntelStr, 10);
+  const gesamt = ganz * 10 + zehntel;
+  return Number.isSafeInteger(gesamt) ? gesamt : null;
+}
+
+/**
+ * Formatiert eine Dateigröße in Bytes lesbar (z. B. "420 KB", "2,4 MB") mit Integer-Rechnung.
+ */
+export function formatDateigroesse(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const b = Math.trunc(bytes);
+  if (b < 1024) return `${b} B`;
+  const kb = Math.round(b / 1024);
+  if (kb < 1024) return `${kb} KB`;
+  const zehntelMb = Math.round((b * 10) / (1024 * 1024));
+  const ganz = Math.floor(zehntelMb / 10);
+  const rest = zehntelMb % 10;
+  return rest === 0 ? `${ganz} MB` : `${ganz},${rest} MB`;
+}

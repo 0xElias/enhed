@@ -1428,15 +1428,38 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                     <strong>
                       {pruefErgebnis.belege_ok} / {pruefErgebnis.belege_gesamt}
                     </strong>
+                    {typeof pruefErgebnis.medien_gesamt === "number" && (
+                      <>
+                        {" "}
+                        · Akten-Medien:{" "}
+                        <strong>
+                          {pruefErgebnis.medien_ok ?? 0} /{" "}
+                          {pruefErgebnis.medien_gesamt}
+                        </strong>
+                      </>
+                    )}
                   </div>
                   {pruefErgebnis.fehlende_belege.length > 0 && (
                     <div className="font-mono break-all">
-                      Fehlend: {pruefErgebnis.fehlende_belege.join(", ")}
+                      Fehlende Belege: {pruefErgebnis.fehlende_belege.join(", ")}
                     </div>
                   )}
                   {pruefErgebnis.geaenderte_belege.length > 0 && (
                     <div className="font-mono break-all">
-                      Verändert: {pruefErgebnis.geaenderte_belege.join(", ")}
+                      Veränderte Belege:{" "}
+                      {pruefErgebnis.geaenderte_belege.join(", ")}
+                    </div>
+                  )}
+                  {(pruefErgebnis.fehlende_medien?.length ?? 0) > 0 && (
+                    <div className="font-mono break-all">
+                      Fehlende Medien:{" "}
+                      {pruefErgebnis.fehlende_medien?.join(", ")}
+                    </div>
+                  )}
+                  {(pruefErgebnis.geaenderte_medien?.length ?? 0) > 0 && (
+                    <div className="font-mono break-all">
+                      Veränderte Medien:{" "}
+                      {pruefErgebnis.geaenderte_medien?.join(", ")}
                     </div>
                   )}
                 </div>
@@ -1447,7 +1470,13 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                   <div className="flex items-center gap-1.5 font-semibold">
                     <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
                     Komplett-Backup (ZIP) erstellt ({zipErgebnis.anzahl_belege}{" "}
-                    {zipErgebnis.anzahl_belege === 1 ? "Beleg" : "Belege"})
+                    {zipErgebnis.anzahl_belege === 1 ? "Beleg" : "Belege"}
+                    {typeof zipErgebnis.anzahl_medien === "number"
+                      ? `, ${zipErgebnis.anzahl_medien} ${
+                          zipErgebnis.anzahl_medien === 1 ? "Medium" : "Medien"
+                        }`
+                      : ""}
+                    )
                   </div>
                   <div className="font-mono break-all">
                     {zipErgebnis.dateipfad}
