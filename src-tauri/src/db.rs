@@ -9,7 +9,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{DatenordnerStatus, SicherungErgebnis};
 use crate::settings::{einstellungen_speichern, Einstellungen};
 
-pub const AKTUELLE_DB_VERSION: i32 = 2;
+pub const AKTUELLE_DB_VERSION: i32 = 4;
 
 const MIGRATIONEN: &[(i32, &str, &str)] = &[
     (
@@ -21,6 +21,16 @@ const MIGRATIONEN: &[(i32, &str, &str)] = &[
         2,
         "0002_medien_und_vermarktung.sql",
         include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+    ),
+    (
+        3,
+        "0003_finanzierungen.sql",
+        include_str!("../migrations/0003_finanzierungen.sql"),
+    ),
+    (
+        4,
+        "0004_zaehler_und_nk.sql",
+        include_str!("../migrations/0004_zaehler_und_nk.sql"),
     ),
 ];
 
@@ -401,10 +411,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn erstelle_neue_db_mit_exakt_9_tabellen_und_pragmas() {
+    fn erstelle_neue_db_mit_exakt_17_tabellen_und_pragmas() {
         let dir = tempdir().unwrap();
         let (conn, version) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 4);
 
         let fk: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
@@ -433,12 +443,20 @@ mod tests {
                 "bankumsaetze",
                 "belege",
                 "buchungen",
+                "darlehen",
+                "darlehen_objekte",
+                "darlehen_staende",
                 "einheit_personen",
                 "einheiten",
                 "medien",
                 "mietkonditionen",
+                "nk_abrechnungen",
+                "nk_direktzuordnungen",
+                "nk_umlageschluessel",
                 "objekte",
                 "vertraege",
+                "zaehler",
+                "zaehlerstaende",
             ]
         );
         assert!(dir.path().join("medien").is_dir());
@@ -452,6 +470,18 @@ mod tests {
             "0001_basis.sql",
             include_str!("../migrations/0001_basis.sql"),
         )];
+        let migs_v2: &[(i32, &str, &str)] = &[
+            (
+                1,
+                "0001_basis.sql",
+                include_str!("../migrations/0001_basis.sql"),
+            ),
+            (
+                2,
+                "0002_medien_und_vermarktung.sql",
+                include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+            ),
+        ];
 
         // 1. Frische Schema-v1-Datenbank anlegen und mit realistischem Beispielbestand füllen
         {
@@ -460,8 +490,8 @@ mod tests {
             crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
         }
 
-        // 2. Mit aktueller App auf v2 migrieren
-        let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        // 2. Auf v2 migrieren
+        let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v2, 2).unwrap();
         assert_eq!(v, 2);
 
         // Vorab-Backup muss existieren und Integritätsprüfung bestehen
@@ -531,16 +561,207 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_von_v2_auf_v3_mit_backup_und_datenintegritaet() {
+        let dir = tempdir().unwrap();
+        let migs_v1: &[(i32, &str, &str)] = &[(
+            1,
+            "0001_basis.sql",
+            include_str!("../migrations/0001_basis.sql"),
+        )];
+        let migs_v2: &[(i32, &str, &str)] = &[
+            (
+                1,
+                "0001_basis.sql",
+                include_str!("../migrations/0001_basis.sql"),
+            ),
+            (
+                2,
+                "0002_medien_und_vermarktung.sql",
+                include_str!("../migrations/0002_medien_und_vermarktung.sql"),
+            ),
+        ];
+
+        // 1. Mit v1 + Beispielbestand starten
+        {
+            let (mut conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
+            assert_eq!(v, 1);
+            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+        }
+
+        // 2. Auf v2 migrieren und ein Medium anlegen
+        {
+            let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v2, 2).unwrap();
+            assert_eq!(v, 2);
+            conn.execute(
+                "INSERT INTO medien (objekt_id, kategorie, titel, fuer_inserat, ist_titelbild, sortierung, datei_relativ, original_dateiname, mime_type, groesse_bytes, sha256)
+                 VALUES (1, 'foto', 'Fassade', 1, 1, 1, 'medien/lindenstrasse-14/foto_fassade.jpg', 'fassade.jpg', 'image/jpeg', 123, '0000000000000000000000000000000000000000000000000000000000000000')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 3. Auf v3 migrieren
+        let (conn, v) = datenbank_migrieren_mit_liste(
+            dir.path(),
+            &MIGRATIONEN[..3],
+            3,
+        )
+        .unwrap();
+        assert_eq!(v, 3);
+
+        // Backup vor_migration_v2_zu_v3 prüfen
+        let sicherungen: Vec<String> = fs::read_dir(dir.path().join("sicherungen"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                pruefe_sicherung_integritaet(&e.path()).unwrap();
+                e.file_name().to_string_lossy().to_string()
+            })
+            .collect();
+        assert!(sicherungen
+            .iter()
+            .any(|name| name.contains("vor_migration_v2_zu_v3")));
+
+        // Alte Daten und Medium müssen vollständig erhalten sein
+        let obj_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get(0))
+            .unwrap();
+        let med_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM medien", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(obj_cnt, 1);
+        assert_eq!(med_cnt, 1);
+
+        // Neue Tabellen & Spalte darlehen_id in medien prüfen
+        conn.execute(
+            "INSERT INTO darlehen (bezeichnung, bank, typ, ursprungsbetrag_cent, zinssatz_bp, rate_cent, zahlungsrhythmus, stichtag, restschuld_stichtag_cent)
+             VALUES ('Hauptdarlehen', 'Sparkasse', 'annuitaet', 25000000, 325, 110000, 'monatlich', '2025-12-31', 21000000)",
+            [],
+        )
+        .unwrap();
+        let d_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO darlehen_objekte (darlehen_id, objekt_id, anteil_prozent) VALUES (?1, 1, 100)",
+            params![d_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO darlehen_staende (darlehen_id, stichtag, restschuld_cent, zinsen_jahr_cent, tilgung_jahr_cent) VALUES (?1, '2025-12-31', 21000000, 700000, 620000)",
+            params![d_id],
+        )
+        .unwrap();
+        let d_med: Option<i64> = conn
+            .query_row("SELECT darlehen_id FROM medien LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(d_med, None);
+    }
+
+    #[test]
+    fn upgrade_von_v3_auf_v4_mit_backup_und_datenintegritaet() {
+        let dir = tempdir().unwrap();
+
+        // 1. Mit v1 + Beispielbestand starten
+        {
+            let (mut conn, v) =
+                datenbank_migrieren_mit_liste(dir.path(), &MIGRATIONEN[..1], 1).unwrap();
+            assert_eq!(v, 1);
+            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+        }
+
+        // 2. Auf v2 und dann v3 migrieren, Darlehen anlegen
+        {
+            let (_, v2) = datenbank_migrieren_mit_liste(dir.path(), &MIGRATIONEN[..2], 2).unwrap();
+            assert_eq!(v2, 2);
+            let (conn, v3) =
+                datenbank_migrieren_mit_liste(dir.path(), &MIGRATIONEN[..3], 3).unwrap();
+            assert_eq!(v3, 3);
+
+            conn.execute(
+                "INSERT INTO darlehen (bezeichnung, bank, typ, ursprungsbetrag_cent, zinssatz_bp, rate_cent, zahlungsrhythmus, stichtag, restschuld_stichtag_cent)
+                 VALUES ('Bestandsdarlehen', 'Sparkasse', 'annuitaet', 15000000, 310, 75000, 'monatlich', '2025-12-31', 12000000)",
+                [],
+            )
+            .unwrap();
+            let did = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO darlehen_objekte (darlehen_id, objekt_id, anteil_prozent) VALUES (?1, 1, 100)",
+                params![did],
+            )
+            .unwrap();
+        }
+
+        // 3. Auf aktuelle v4 migrieren
+        let (conn, v4) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        assert_eq!(v4, 4);
+
+        // Backup vor_migration_v3_zu_v4 prüfen
+        let sicherungen: Vec<String> = fs::read_dir(dir.path().join("sicherungen"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                pruefe_sicherung_integritaet(&e.path()).unwrap();
+                e.file_name().to_string_lossy().to_string()
+            })
+            .collect();
+        assert!(sicherungen
+            .iter()
+            .any(|name| name.contains("vor_migration_v3_zu_v4")));
+
+        // Vorherige Daten (Objekte, Einheiten, Darlehen) müssen vollständig erhalten sein
+        let obj_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get(0))
+            .unwrap();
+        let darl_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM darlehen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(obj_cnt, 1);
+        assert_eq!(darl_cnt, 1);
+
+        // Alle 5 neuen Tabellen müssen nutzbar sein
+        conn.execute(
+            "INSERT INTO zaehler (objekt_id, einheit_id, art, zaehlernummer, bezeichnung, einheit_label)
+             VALUES (1, 1, 'kaltwasser', 'KW-100', 'Kaltwasser Küche', 'm³')",
+            [],
+        )
+        .unwrap();
+        let zid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO zaehlerstaende (zaehler_id, datum, stand_tausendstel, anlass)
+             VALUES (?1, '2025-12-31', 120000, 'jahresablesung')",
+            params![zid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nk_umlageschluessel (objekt_id, kostenart, schluessel, zaehler_art)
+             VALUES (1, 'wasser_abwasser', 'verbrauch_zaehler', 'kaltwasser')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nk_abrechnungen (objekt_id, jahr, zeitraum_von, zeitraum_bis, status)
+             VALUES (1, 2025, '2025-01-01', '2025-12-31', 'entwurf')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nk_direktzuordnungen (objekt_id, zeitraum_von, zeitraum_bis, kostenart, einheit_id, betrag_cent)
+             VALUES (1, '2025-01-01', '2025-12-31', 'instandhaltung', 1, 5000)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn migration_erstellt_gepruefte_sicherung_und_migriert_transaktional() {
         let dir = tempdir().unwrap();
         {
             let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-            assert_eq!(v, 2);
+            assert_eq!(v, 4);
             conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Testobjekt')", [])
                 .unwrap();
         }
 
-        let migs_v3: &[(i32, &str, &str)] = &[
+        let migs_v5: &[(i32, &str, &str)] = &[
             (
                 1,
                 "0001_basis.sql",
@@ -553,13 +774,23 @@ mod tests {
             ),
             (
                 3,
-                "0003_test.sql",
+                "0003_finanzierungen.sql",
+                include_str!("../migrations/0003_finanzierungen.sql"),
+            ),
+            (
+                4,
+                "0004_zaehler_und_nk.sql",
+                include_str!("../migrations/0004_zaehler_und_nk.sql"),
+            ),
+            (
+                5,
+                "0005_test.sql",
                 "ALTER TABLE objekte ADD COLUMN test_spalte TEXT NOT NULL DEFAULT 'ok';",
             ),
         ];
 
-        let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v3, 3).unwrap();
-        assert_eq!(v, 3);
+        let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v5, 5).unwrap();
+        assert_eq!(v, 5);
 
         let wert: String = conn
             .query_row("SELECT test_spalte FROM objekte LIMIT 1", [], |r| r.get(0))
@@ -588,7 +819,7 @@ mod tests {
             err,
             AppError::DbZuNeu {
                 db_version: 99,
-                app_version: 2
+                app_version: 4
             }
         ));
     }
@@ -615,16 +846,26 @@ mod tests {
             ),
             (
                 3,
-                "0003_kaputt.sql",
+                "0003_finanzierungen.sql",
+                include_str!("../migrations/0003_finanzierungen.sql"),
+            ),
+            (
+                4,
+                "0004_zaehler_und_nk.sql",
+                include_str!("../migrations/0004_zaehler_und_nk.sql"),
+            ),
+            (
+                5,
+                "0005_kaputt.sql",
                 "DELETE FROM objekte; INVALID SQL STATEMENT;",
             ),
         ];
 
-        assert!(datenbank_migrieren_mit_liste(dir.path(), fehler_migs, 3).is_err());
+        assert!(datenbank_migrieren_mit_liste(dir.path(), fehler_migs, 5).is_err());
 
-        // Daten müssen unversehrt geblieben und user_version noch 2 sein
+        // Daten müssen unversehrt geblieben und user_version noch 4 sein
         let (conn, v) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 4);
         let anzahl: i64 = conn
             .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get(0))
             .unwrap();
@@ -655,7 +896,7 @@ mod tests {
             state.oeffne_datenordner(dir_neu.path()),
             Err(AppError::DbZuNeu {
                 db_version: 42,
-                app_version: 2
+                app_version: 4
             })
         ));
         let status = state.datenordner_status().unwrap();
@@ -665,11 +906,11 @@ mod tests {
         assert!(status.fehler.is_some());
 
         // Nach Wechsel auf kompatiblen Ordner wird der Fehlerstatus zurückgesetzt
-        assert_eq!(state.oeffne_datenordner(dir_ok.path()).unwrap(), 2);
+        assert_eq!(state.oeffne_datenordner(dir_ok.path()).unwrap(), 4);
         let status_ok = state.datenordner_status().unwrap();
         assert!(status_ok.verbunden);
         assert!(!status_ok.schreibgeschuetzt);
-        assert_eq!(status_ok.schema_version, 2);
+        assert_eq!(status_ok.schema_version, 4);
         assert!(status_ok.fehler.is_none());
     }
 }

@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ArrowDownToLine,
   Building2,
+  Calculator,
   FileCheck2,
   Landmark,
   LayoutDashboard,
@@ -48,7 +49,11 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: "mietkonto", label: "Mietkonto", icon: Wallet },
   { id: "belege_import", label: "Belege & Import", icon: ReceiptText },
   { id: "buchungen", label: "Buchungen", icon: ListOrdered },
-  { id: "anlage_v", label: "Steuer (Anlage V)", icon: Landmark },
+  { id: "finanzierungen", label: "Finanzierungen", icon: Landmark },
+];
+
+const ABSCHLUSS_NAV_ITEMS: NavItem[] = [
+  { id: "abschluss", label: "Abschluss & Steuer", icon: Calculator },
 ];
 
 export function Layout({
@@ -93,9 +98,9 @@ export function Layout({
 
       <div className="print-shell flex flex-1 min-h-0 overflow-hidden">
         {!sidebarCollapsed && (
-          <aside className="print:hidden flex w-[224px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]">
+          <aside className="print:hidden flex w-56 shrink-0 flex-col overflow-x-hidden border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)]">
             <div className="px-5 pt-4 pb-3">
-              <div className="text-[20px] font-bold tracking-[-0.035em] text-[var(--text-primary)] leading-none">
+              <div className="text-xl font-bold tracking-[-0.035em] text-[var(--text-primary)] leading-none">
                 Enhed
               </div>
             </div>
@@ -112,7 +117,38 @@ export function Layout({
                     key={item.id}
                     type="button"
                     onClick={() => onNavigate(item.id)}
-                    className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-[13.5px] transition-colors cursor-pointer ${
+                    className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
+                      aktiv
+                        ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
+                        : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        aktiv
+                          ? "text-[var(--accent-text)]"
+                          : "text-[var(--text-muted)]"
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+
+              <div
+                aria-hidden="true"
+                className="my-2 border-t border-[var(--border-hairline)]"
+              />
+
+              {ABSCHLUSS_NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const aktiv = aktiveSeite === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onNavigate(item.id)}
+                    className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
                       aktiv
                         ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
                         : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -166,7 +202,7 @@ export function Layout({
               <button
                 type="button"
                 onClick={() => onNavigate("einstellungen")}
-                className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-[13.5px] transition-colors cursor-pointer ${
+                className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
                   settingsAktiv
                     ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
                     : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -188,8 +224,8 @@ export function Layout({
         <main
           className={
             fullHeight
-              ? "print-main flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
-              : "print-main flex-1 overflow-y-auto bg-[var(--bg-canvas)]"
+              ? "print-main flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
+              : "print-main flex-1 min-w-0 overflow-y-auto bg-[var(--bg-canvas)]"
           }
         >
           {status.schreibgeschuetzt && (

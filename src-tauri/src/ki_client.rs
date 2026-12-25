@@ -120,6 +120,18 @@ Regeln:
 - Unbefristete Verträge haben "vertragsende": null.
 - IBAN ohne Leerzeichen in Großbuchstaben oder null."#;
 
+const INSERAT_SYSTEM_PROMPT: &str = r#"Du bist ein sachlicher Textassistent für private Wohnungsvermieter in Deutschland.
+Formuliere einen klaren, sachlichen und gut lesbaren deutschen Wohnungsinserats-Text AUSSCHLIESSLICH auf Basis der vom Nutzer übergebenen Fakten.
+
+Verbindliche Regeln:
+1. Erfinde KEINE Angaben, Zahlen, Ausstattungsmerkmale, Lagebeschreibungen oder Konditionen, die nicht ausdrücklich in den Fakten stehen (keine Halluzinationen).
+2. Wenn Angaben in den Fakten fehlen, erwähne sie einfach nicht.
+3. Antworte AUSSCHLIESSLICH mit einem gültigen JSON-Objekt im folgenden Format:
+
+{
+  "inseratstext": "Der sachliche Inseratstext..."
+}"#;
+
 // ============================================================================
 // Schlüsselbund & JSON-Bereinigung / Validierung
 // ============================================================================
@@ -380,6 +392,21 @@ pub fn parse_und_validiere_vertrag_json(roh: &str) -> AppResult<KiVertragVorschl
         nk_vorauszahlung_cent,
         kaution_soll_cent,
         hinweis: hinweis_zusammenfuehren(modell_hinweis, hinweise),
+    })
+}
+
+/// Parst und validiert das JSON-Objekt `{"inseratstext": "..."}` für die KI-Inseratsformulierung.
+pub fn parse_und_validiere_inserat_json(roh: &str) -> AppResult<String> {
+    let sauber = bereinige_json_antwort(roh);
+    let val: Value = serde_json::from_str(sauber)
+        .map_err(|e| AppError::KiFehler(format!("Ungültiges KI-JSON: {}", e)))?;
+
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AppError::KiFehler("KI-Antwort ist kein JSON-Objekt.".into()))?;
+
+    opt_string_feld(obj, "inseratstext")?.ok_or_else(|| {
+        AppError::KiFehler("Pflichtfeld 'inseratstext' fehlt oder ist leer in der KI-Antwort.".into())
     })
 }
 
@@ -742,6 +769,42 @@ pub async fn ki_vertrag_auslesen(
     parse_und_validiere_vertrag_json(&antwort)
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ki_inseratstext_formulieren(
+    state: State<'_, AppState>,
+    fakten_text: String,
+) -> AppResult<String> {
+    let fakten = fakten_text.trim();
+    if fakten.is_empty() {
+        return Err(AppError::Validierung(
+            "Bitte Fakten zur Wohnung angeben, bevor ein Inseratstext formuliert wird.".into(),
+        ));
+    }
+
+    let api_key = api_schluessel_pruefen_mit(api_schluessel_lesen)?;
+    let ki_konfig = state.einstellungen_kopie()?.ki_konfiguration;
+    let _ = validiere_ki_base_url(&ki_konfig.base_url)?;
+
+    let user_content = vec![json!({
+        "type": "text",
+        "text": format!(
+            "Formuliere einen sachlichen Wohnungsinserats-Text ausschließlich auf Basis dieser Fakten:\n\n{}",
+            fakten
+        )
+    })];
+
+    let antwort = sende_chat_completion(
+        &ki_konfig.base_url,
+        &ki_konfig.modell,
+        &api_key,
+        INSERAT_SYSTEM_PROMPT,
+        user_content,
+    )
+    .await?;
+
+    parse_und_validiere_inserat_json(&antwort)
+}
+
 // ============================================================================
 // Unit-Tests
 // ============================================================================
@@ -927,5 +990,32 @@ mod tests {
         assert!(validiere_ki_base_url("http://api.openai.com/v1").is_err());
         assert!(validiere_ki_base_url("http://localhost.evil.com/v1").is_err());
         assert!(validiere_ki_base_url("ftp://example.com").is_err());
+    }
+
+    #[test]
+    fn inseratstext_json_validierung_mit_fences_und_fehlerfaellen() {
+        let antwort = r#"```json
+        {
+          "inseratstext": "Helle 3-Zimmer-Wohnung im 1. OG mit Balkon, 72,50 m² Wohnfläche."
+        }
+        ```"#;
+        let text = parse_und_validiere_inserat_json(antwort).unwrap();
+        assert_eq!(
+            text,
+            "Helle 3-Zimmer-Wohnung im 1. OG mit Balkon, 72,50 m² Wohnfläche."
+        );
+
+        assert!(matches!(
+            parse_und_validiere_inserat_json(r#"{"inseratstext": "   "}"#),
+            Err(AppError::KiFehler(_))
+        ));
+        assert!(matches!(
+            parse_und_validiere_inserat_json(r#"{"inseratstext": 123}"#),
+            Err(AppError::KiFehler(_))
+        ));
+        assert!(matches!(
+            parse_und_validiere_inserat_json(r#"{"text": "falscher key"}"#),
+            Err(AppError::KiFehler(_))
+        ));
     }
 }

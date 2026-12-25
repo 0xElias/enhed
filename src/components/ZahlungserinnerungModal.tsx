@@ -665,7 +665,7 @@ export function ZahlungserinnerungModal({
               </div>
             )}
             <div className="flex-1 overflow-y-auto p-5 flex justify-center">
-              <div className="w-full max-w-[740px] rounded-lg border border-[var(--border-strong)] bg-white shadow-md overflow-hidden">
+              <div className="w-full max-w-[46rem] rounded-lg border border-[var(--border-strong)] bg-white shadow-md overflow-hidden">
                 <iframe
                   title="DIN-5008-Briefvorschau"
                   srcDoc={printHtml}

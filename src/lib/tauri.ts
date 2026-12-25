@@ -1,13 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
+import { diffDaysInclusive } from "./belegung";
 import {
   formatDatum,
+  formatWohnflaeche,
   getHeuteIso,
   getStandardStichtag,
   normalizeIban,
   parseEuroToCent,
 } from "./format";
-import { getKostenartInfo } from "./kostenarten";
+import { getKostenartInfo, KOSTENARTEN_KATALOG } from "./kostenarten";
 import type {
   AnlageVAuswertung,
   AnlageVBuchungPosten,
@@ -31,13 +33,22 @@ import type {
   CsvImportErgebnis,
   CsvProfil,
   CsvVorschau,
+  Darlehen,
+  DarlehenBerechnung,
+  DarlehenInput,
+  DarlehenObjektAnteil,
+  DarlehenStand,
+  DarlehenStandInput,
   DatenordnerStatus,
   Einheit,
   EinheitInput,
   EinheitPerson,
   EinheitPersonInput,
   Einstellungen,
+  FinanzierungenUebersicht,
   GiroCodeErgebnis,
+  InseratExportErgebnis,
+  InseratExportInput,
   KiBelegVorschlag,
   KiDateiInput,
   KiVertragVorschlag,
@@ -49,11 +60,35 @@ import type {
   MietkonditionInput,
   MietkontoMonat,
   MietkontoUebersicht,
+  NkAbrechnungErgebnis,
+  NkAbrechnungStatusInfo,
+  NkAbschliessenErgebnis,
+  NkDirektzuordnung,
+  NkDirektzuordnungInput,
+  NkKostenartErgebnis,
+  NkMieterAbrechnung,
+  NkMieterKostenPosition,
+  NkPruefHinweis,
+  NkUmlageschluessel,
+  NkUmlageschluesselInput,
   Objekt,
   ObjektInput,
+  RestschuldVerlaufPunkt,
   SicherungErgebnis,
+  TilgungsplanJahr,
   Vertrag,
   VertragInput,
+  Zaehler,
+  ZaehlerInput,
+  ZaehlerStapelErgebnis,
+  ZaehlerStapelInput,
+  ZaehlerVerbrauchUebersicht,
+  ZaehlerVerbrauchZeile,
+  ZaehlerWechselnErgebnis,
+  ZaehlerWechselnInput,
+  Zaehlerstand,
+  ZaehlerstandInput,
+  ZaehlerstandSpeichernErgebnis,
   ZipExportErgebnis,
   ZuordnungsVorschlag,
 } from "../types/domain";
@@ -85,6 +120,12 @@ interface DemoStore {
   medienDateien: Record<number, MediumDateiInhalt>;
   bankumsaetze: Bankumsatz[];
   buchungen: Buchung[];
+  darlehen: Darlehen[];
+  zaehler: Zaehler[];
+  zaehlerstaende: Zaehlerstand[];
+  nkUmlageschluessel: NkUmlageschluessel[];
+  nkDirektzuordnungen: NkDirektzuordnung[];
+  nkAbrechnungen: Record<string, NkAbrechnungStatusInfo>;
 }
 
 function createEmptyStore(): DemoStore {
@@ -121,6 +162,12 @@ function createEmptyStore(): DemoStore {
     medienDateien: {},
     bankumsaetze: [],
     buchungen: [],
+    darlehen: [],
+    zaehler: [],
+    zaehlerstaende: [],
+    nkUmlageschluessel: [],
+    nkDirektzuordnungen: [],
+    nkAbrechnungen: {},
   };
 }
 
@@ -324,6 +371,7 @@ function seedDemoBestand(ordner?: string): void {
         objekt_id: 1,
         einheit_id: 10,
         vertrag_id: null,
+        darlehen_id: null,
         kategorie: "grundriss_inserat",
         titel: "Grundriss EG links (vermarktet)",
         fuer_inserat: true,
@@ -342,6 +390,7 @@ function seedDemoBestand(ordner?: string): void {
         objekt_id: 1,
         einheit_id: null,
         vertrag_id: null,
+        darlehen_id: null,
         kategorie: "energieausweis",
         titel: "Bedarfsausweis Lindenstraße 14",
         fuer_inserat: true,
@@ -556,6 +605,96 @@ function seedDemoBestand(ordner?: string): void {
         lohnanteil_35a_cent: 11850,
       },
     ],
+    darlehen: [
+      {
+        id: 90,
+        bezeichnung: "Hausfinanzierung Lindenstraße",
+        bank: "Sparkasse Münsterland Ost",
+        darlehensnummer: "482-901442",
+        typ: "annuitaet",
+        ursprungsbetrag_cent: 24000000,
+        zinssatz_bp: 345,
+        rate_cent: 115000,
+        zahlungsrhythmus: "monatlich",
+        stichtag: `${jahr}-01-01`,
+        restschuld_stichtag_cent: 19200000,
+        zinsbindung_ende: `${jahr + 4}-06-30`,
+        sondertilgung_jahr_cent: 200000,
+        verwendungszweck: "Erwerb & Modernisierung Lindenstraße 14",
+        status: "aktiv",
+        notizen: "Sondertilgungsrecht bis 5 % p. a.",
+        objekte: [
+          {
+            objekt_id: 1,
+            objekt_bezeichnung: "Lindenstraße 14",
+            anteil_prozent: 100,
+          },
+        ],
+        staende: [
+          {
+            id: 900,
+            darlehen_id: 90,
+            stichtag: `${jahr - 1}-12-31`,
+            restschuld_cent: 19200000,
+            zinsen_jahr_cent: 681200,
+            tilgung_jahr_cent: 698800,
+            notiz: `Jahreskontoauszug ${jahr - 1}`,
+          },
+        ],
+      },
+    ],
+    zaehler: [
+      {
+        id: 100,
+        objekt_id: 1,
+        einheit_id: 10,
+        art: "kaltwasser",
+        zaehlernummer: "KW-EG-4410",
+        bezeichnung: "Kaltwasser Küche/Bad EG links",
+        einheit_label: "m³",
+        eichfrist_bis: `${jahr + 2}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 101,
+        objekt_id: 1,
+        einheit_id: 10,
+        art: "warmwasser",
+        zaehlernummer: "WW-EG-4411",
+        bezeichnung: "Warmwasser EG links",
+        einheit_label: "m³",
+        eichfrist_bis: `${jahr}-09-30`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 102,
+        objekt_id: 1,
+        einheit_id: null,
+        art: "strom_allgemein",
+        zaehlernummer: "ST-ALLG-108",
+        bezeichnung: "Allgemeinstrom Treppenhaus & Heizung",
+        einheit_label: "kWh",
+        eichfrist_bis: `${jahr + 5}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+    ],
+    zaehlerstaende: [
+      { id: 1001, zaehler_id: 100, datum: `${jahr - 2}-12-31`, stand_tausendstel: 120000, anlass: "jahresablesung", notiz: null },
+      { id: 1002, zaehler_id: 100, datum: `${jahr - 1}-12-31`, stand_tausendstel: 178000, anlass: "jahresablesung", notiz: null },
+      { id: 1003, zaehler_id: 100, datum: `${jahr}-03-31`, stand_tausendstel: 194500, anlass: "zwischenstand", notiz: null },
+      { id: 1004, zaehler_id: 101, datum: `${jahr - 2}-12-31`, stand_tausendstel: 55000, anlass: "jahresablesung", notiz: null },
+      { id: 1005, zaehler_id: 101, datum: `${jahr - 1}-12-31`, stand_tausendstel: 79000, anlass: "jahresablesung", notiz: null },
+      { id: 1006, zaehler_id: 101, datum: `${jahr}-03-31`, stand_tausendstel: 85200, anlass: "zwischenstand", notiz: null },
+      { id: 1007, zaehler_id: 102, datum: `${jahr - 2}-12-31`, stand_tausendstel: 1420000, anlass: "jahresablesung", notiz: null },
+      { id: 1008, zaehler_id: 102, datum: `${jahr - 1}-12-31`, stand_tausendstel: 1890000, anlass: "jahresablesung", notiz: null },
+      { id: 1009, zaehler_id: 102, datum: `${jahr}-03-31`, stand_tausendstel: 2015000, anlass: "zwischenstand", notiz: null },
+    ],
+    nkUmlageschluessel: [],
+    nkDirektzuordnungen: [],
+    nkAbrechnungen: {},
   };
 }
 
@@ -848,7 +987,7 @@ export async function datenordner_waehlen_und_oeffnen(
   return {
     datenordner: pfad,
     verbunden: true,
-    schema_version: 2,
+    schema_version: 4,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -888,7 +1027,7 @@ export async function bestand_neu_anlegen(
   return {
     datenordner: ziel,
     verbunden: true,
-    schema_version: 2,
+    schema_version: 4,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -951,7 +1090,7 @@ export async function datenordner_status(): Promise<DatenordnerStatus> {
   return {
     datenordner: demoStore.einstellungen.datenordner,
     verbunden: demoStore.verbunden && demoStore.einstellungen.datenordner !== null,
-    schema_version: 2,
+    schema_version: 4,
     schreibgeschuetzt: false,
     fehler: null,
   };
@@ -2197,6 +2336,46 @@ export async function anlage_v_berechnen(
   const [einnahmen, summe_einnahmen_cent] = baueEinnahmen(gesamt);
   const [werbungskosten, summe_werbungskosten_cent] = baueWk(gesamt);
 
+  // Zinsabgleich mit bestätigten Darlehen-Jahreskontoauszügen
+  let bestaetigteZinsenJahrCent = 0;
+  for (const d of demoStore.darlehen) {
+    const anteilProzent =
+      objektId === null
+        ? 100
+        : (d.objekte.find((o) => o.objekt_id === objektId)?.anteil_prozent ?? 0);
+    if (anteilProzent <= 0) continue;
+    for (const s of d.staende) {
+      if (s.stichtag.startsWith(`${jahr}-`) && s.zinsen_jahr_cent > 0) {
+        bestaetigteZinsenJahrCent += Math.trunc(
+          (s.zinsen_jahr_cent * anteilProzent + 50) / 100,
+        );
+      }
+    }
+  }
+  const gebuchteSchuldzinsenCent =
+    werbungskosten.find((p) => p.schluessel === "schuldzinsen")?.betrag_cent ?? 0;
+  if (
+    bestaetigteZinsenJahrCent > 0 &&
+    bestaetigteZinsenJahrCent !== gebuchteSchuldzinsenCent
+  ) {
+    const diff = bestaetigteZinsenJahrCent - gebuchteSchuldzinsenCent;
+    pruef_hinweise.push({
+      kategorie: "zinsabgleich",
+      schweregrad: "hinweis",
+      titel: `Zinsabgleich Darlehen (${jahr})`,
+      beschreibung: `Bestätigte Darlehenszinsen laut Jahreskontoauszug (${bestaetigteZinsenJahrCent} Cent) weichen von gebuchten Schuldzinsen (${gebuchteSchuldzinsenCent} Cent) ab.`,
+      buchung_id: 0,
+      objekt_id: objektId ?? 0,
+      objekt_bezeichnung:
+        objektId !== null
+          ? (objMap.get(objektId)?.bezeichnung ?? `Objekt #${objektId}`)
+          : "Alle Objekte",
+      datum: `${jahr}-12-31`,
+      betrag_cent: diff,
+      beleg_id: null,
+    });
+  }
+
   const objekteAuswertung: AnlageVObjektAuswertung[] = [];
   for (const o of demoStore.objekte) {
     if (objektId !== null && o.id !== objektId) continue;
@@ -2280,13 +2459,34 @@ export async function csv_datei_exportieren(
 
 // ---- Objekt- & Einheits-Akte (Medien, Grundrisse, Pflichtdokumente) ----
 
-function demoSameScope(a: Medium, b: { objekt_id: number | null; einheit_id: number | null; vertrag_id: number | null }): boolean {
+function demoSameScope(
+  a: Medium,
+  b: {
+    objekt_id: number | null;
+    einheit_id: number | null;
+    vertrag_id: number | null;
+    darlehen_id?: number | null;
+  },
+): boolean {
   if (b.einheit_id !== null) return a.einheit_id === b.einheit_id;
   if (b.vertrag_id !== null) return a.vertrag_id === b.vertrag_id;
-  if (b.objekt_id !== null) {
-    return a.objekt_id === b.objekt_id && a.einheit_id === null && a.vertrag_id === null;
+  if (b.darlehen_id !== undefined && b.darlehen_id !== null) {
+    return a.darlehen_id === b.darlehen_id;
   }
-  return a.objekt_id === null && a.einheit_id === null && a.vertrag_id === null;
+  if (b.objekt_id !== null) {
+    return (
+      a.objekt_id === b.objekt_id &&
+      a.einheit_id === null &&
+      a.vertrag_id === null &&
+      (a.darlehen_id ?? null) === null
+    );
+  }
+  return (
+    a.objekt_id === null &&
+    a.einheit_id === null &&
+    a.vertrag_id === null &&
+    (a.darlehen_id ?? null) === null
+  );
 }
 
 function demoNormalizeMime(name: string, hint?: string | null): string {
@@ -2303,12 +2503,14 @@ export async function medien_auflisten(
   objektId?: number | null,
   einheitId?: number | null,
   vertragId?: number | null,
+  darlehenId?: number | null,
 ): Promise<Medium[]> {
   if (isTauriRuntime()) {
     return invoke<Medium[]>("medien_auflisten", {
       objekt_id: objektId ?? null,
       einheit_id: einheitId ?? null,
       vertrag_id: vertragId ?? null,
+      darlehen_id: darlehenId ?? null,
     });
   }
   return demoStore.medien
@@ -2316,6 +2518,7 @@ export async function medien_auflisten(
       if (objektId !== undefined && objektId !== null && m.objekt_id !== objektId) return false;
       if (einheitId !== undefined && einheitId !== null && m.einheit_id !== einheitId) return false;
       if (vertragId !== undefined && vertragId !== null && m.vertrag_id !== vertragId) return false;
+      if (darlehenId !== undefined && darlehenId !== null && (m.darlehen_id ?? null) !== darlehenId) return false;
       return true;
     })
     .sort((a, b) => a.sortierung - b.sortierung || a.id - b.id);
@@ -2348,6 +2551,7 @@ export async function medium_hinzufuegen(
     objekt_id: resolvedObjId,
     einheit_id: input.einheit_id ?? null,
     vertrag_id: input.vertrag_id ?? null,
+    darlehen_id: input.darlehen_id ?? null,
   };
   if (istTitelbild) {
     demoStore.medien = demoStore.medien.map((m) =>
@@ -2373,6 +2577,7 @@ export async function medium_hinzufuegen(
     objekt_id: resolvedObjId,
     einheit_id: input.einheit_id ?? null,
     vertrag_id: input.vertrag_id ?? null,
+    darlehen_id: input.darlehen_id ?? null,
     kategorie: input.kategorie,
     titel,
     fuer_inserat: fuerInserat,
@@ -2450,4 +2655,1384 @@ export async function medium_datei_lesen(id: number): Promise<MediumDateiInhalt>
   const found = demoStore.medienDateien[id];
   if (!found) throw new Error("Mediendatei im Demo-Bestand nicht gefunden.");
   return found;
+}
+
+// ---- Inserats-Paket & KI-Textformulierung ----
+
+function demoAsciiSlug(text: string): string {
+  const mapped = text
+    .trim()
+    .toLowerCase()
+    .replace(/ä/g, "ae")
+    .replace(/ö/g, "oe")
+    .replace(/ü/g, "ue")
+    .replace(/ß/g, "ss")
+    .replace(/[^a-z0-9_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return mapped || "datei";
+}
+
+function demoMedienExt(medium: Medium): string {
+  const fromName = medium.original_dateiname.split(".").pop()?.toLowerCase();
+  if (fromName && ["jpg", "jpeg", "png", "webp", "pdf"].includes(fromName)) {
+    return fromName;
+  }
+  if (medium.mime_type === "image/png") return "png";
+  if (medium.mime_type === "image/webp") return "webp";
+  if (medium.mime_type === "application/pdf") return "pdf";
+  return "jpg";
+}
+
+export async function ki_inseratstext_formulieren(
+  faktenText: string,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("ki_inseratstext_formulieren", {
+      fakten_text: faktenText,
+    });
+  }
+  const zeilen = faktenText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (zeilen.length === 0) {
+    return "Gepflegte Mietwohnung in ruhiger Lage. Alle Eckdaten gemäß Exposé.";
+  }
+  const kopf = zeilen[0];
+  const details = zeilen.slice(1).join("\n");
+  return [
+    `Objektbeschreibung (${kopf})`,
+    "",
+    "Zur Vermietung steht eine gepflegte Wohneinheit mit folgender Ausstattung und den wichtigsten Eckdaten auf einen Blick:",
+    "",
+    details,
+    "",
+    "Bei Interesse freuen wir uns über eine kurze Vorstellung per Nachricht.",
+  ]
+    .filter((l, idx, arr) => !(l === "" && arr[idx - 1] === ""))
+    .join("\n")
+    .trim();
+}
+
+export async function inserat_paket_exportieren(
+  input: InseratExportInput,
+): Promise<InseratExportErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<InseratExportErgebnis>("inserat_paket_exportieren", {
+      input,
+    });
+  }
+  const einheit = demoStore.einheiten.find((e) => e.id === input.einheit_id);
+  if (!einheit) {
+    throw new Error(`Einheit ID ${input.einheit_id} nicht gefunden.`);
+  }
+  const objekt = demoStore.objekte.find((o) => o.id === einheit.objekt_id);
+  if (!objekt) {
+    throw new Error(`Objekt ID ${einheit.objekt_id} nicht gefunden.`);
+  }
+
+  const ordnerName = `${demoAsciiSlug(objekt.bezeichnung)}_${demoAsciiSlug(einheit.bezeichnung)}_Inserat`;
+  const sep = input.ziel_ordner.includes("/") ? "/" : "\\";
+  const base = input.ziel_ordner.replace(/[\\/]+$/, "");
+  const exportOrdner = `${base}${sep}${ordnerName}`;
+  const textDatei = `${exportOrdner}${sep}inseratstext.txt`;
+
+  const exportierteMedien: string[] = [];
+  let uebersprungen = 0;
+  let nummer = 1;
+
+  for (const medId of input.medien_ids) {
+    const medium = demoStore.medien.find((m) => m.id === medId);
+    const gehoertZuEinheit =
+      medium &&
+      (medium.einheit_id === einheit.id ||
+        (medium.objekt_id === objekt.id && medium.einheit_id === null));
+    if (
+      !medium ||
+      !gehoertZuEinheit ||
+      !medium.fuer_inserat ||
+      medium.kategorie === "grundriss_original"
+    ) {
+      uebersprungen += 1;
+      continue;
+    }
+    const slug = medium.ist_titelbild
+      ? "titelbild"
+      : demoAsciiSlug(medium.titel);
+    const ext = demoMedienExt(medium);
+    const dateiName = `${String(nummer).padStart(2, "0")}_${slug}.${ext}`;
+    exportierteMedien.push(`${exportOrdner}${sep}${dateiName}`);
+    nummer += 1;
+  }
+
+  return {
+    export_ordner: exportOrdner,
+    text_datei: textDatei,
+    exportierte_medien: exportierteMedien,
+    uebersprungene_medien: uebersprungen,
+  };
+}
+
+// ---- Finanzierungen & Darlehen (Phase 2) ----
+
+function demoMonatsZinsCent(restschuldCent: number, zinssatzBp: number): number {
+  if (restschuldCent <= 0 || zinssatzBp <= 0) return 0;
+  return Math.trunc((restschuldCent * zinssatzBp + 60000) / 120000);
+}
+
+function demoSimuliereDarlehen(
+  d: Darlehen,
+  zielStichtag?: string | null,
+): DarlehenBerechnung {
+  const stichtag = zielStichtag?.trim() || getHeuteIso();
+  const staendeSortiert = [...d.staende].sort((a, b) =>
+    a.stichtag.localeCompare(b.stichtag),
+  );
+  const letzterStand = [...staendeSortiert]
+    .reverse()
+    .find((s) => s.stichtag <= stichtag && s.stichtag >= d.stichtag);
+
+  const basisStichtag = letzterStand ? letzterStand.stichtag : d.stichtag;
+  const basisRestschuld = letzterStand
+    ? letzterStand.restschuld_cent
+    : d.restschuld_stichtag_cent;
+
+  const monatlicheRate =
+    d.zahlungsrhythmus === "quartalsweise"
+      ? Math.trunc((d.rate_cent + 1) / 3)
+      : d.rate_cent;
+
+  const [basisJahr, basisMonat, basisTag] = parseIsoDateParts(basisStichtag);
+  const [zielJahr, zielMonat] = parseIsoDateParts(stichtag);
+  const zinsbEndeYm = d.zinsbindung_ende ? d.zinsbindung_ende.slice(0, 7) : null;
+  const zinsbEndeJahr = d.zinsbindung_ende
+    ? Number.parseInt(d.zinsbindung_ende.slice(0, 4), 10)
+    : zielJahr;
+  const planEndJahr = Math.max(zielJahr + 10, zinsbEndeJahr, basisJahr + 10);
+
+  let startY = basisJahr;
+  let startM = basisMonat;
+  // Wenn Basis-Stichtag am Monatsende (>= 28) liegt, beginnt die Fortschreibung im Folgemonat
+  if (basisTag >= 28) {
+    startM += 1;
+    if (startM > 12) {
+      startM = 1;
+      startY += 1;
+    }
+  }
+
+  let schuld = d.status === "abgeloest" ? 0 : Math.max(0, basisRestschuld);
+  let aktuelleRestschuld = schuld;
+  let aktuellerZins =
+    d.status === "abgeloest" ? 0 : demoMonatsZinsCent(schuld, d.zinssatz_bp);
+  let aktuellerTilgung =
+    d.status === "abgeloest" || d.typ === "endfaellig"
+      ? 0
+      : Math.min(schuld, Math.max(0, monatlicheRate - aktuellerZins));
+  let restschuldZinsbindungEnde: number | null = null;
+
+  const planByJahr = new Map<number, TilgungsplanJahr>();
+  const startYm = `${startY}-${String(startM).padStart(2, "0")}`;
+  const zielYm = `${zielJahr}-${String(zielMonat).padStart(2, "0")}`;
+
+  if (zinsbEndeYm && zinsbEndeYm < startYm) {
+    restschuldZinsbindungEnde = schuld;
+  }
+
+  let y = startY;
+  let m = startM;
+  while (y <= planEndJahr) {
+    const ym = `${y}-${String(m).padStart(2, "0")}`;
+    let eintrag = planByJahr.get(y);
+    if (!eintrag) {
+      eintrag = {
+        jahr: y,
+        anfangsschuld_cent: schuld,
+        zinsen_cent: 0,
+        tilgung_cent: 0,
+        sondertilgung_cent: 0,
+        restschuld_ende_cent: schuld,
+      };
+      planByJahr.set(y, eintrag);
+    }
+
+    let zinsMonat = 0;
+    let tilgMonat = 0;
+    if (d.status === "aktiv" && schuld > 0) {
+      zinsMonat = demoMonatsZinsCent(schuld, d.zinssatz_bp);
+      if (d.typ !== "endfaellig") {
+        tilgMonat = Math.min(schuld, Math.max(0, monatlicheRate - zinsMonat));
+        schuld -= tilgMonat;
+      }
+      eintrag.zinsen_cent += zinsMonat;
+      eintrag.tilgung_cent += tilgMonat;
+
+      if (m === 12 && d.sondertilgung_jahr_cent > 0 && schuld > 0) {
+        const sonder = Math.min(schuld, d.sondertilgung_jahr_cent);
+        schuld -= sonder;
+        eintrag.sondertilgung_cent += sonder;
+      }
+    }
+    eintrag.restschuld_ende_cent = schuld;
+
+    if (ym === zielYm) {
+      aktuelleRestschuld = schuld;
+      aktuellerZins = zinsMonat;
+      aktuellerTilgung = tilgMonat;
+    }
+    if (zinsbEndeYm && ym === zinsbEndeYm) {
+      restschuldZinsbindungEnde = schuld;
+    }
+
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+
+  if (zielYm < startYm) {
+    aktuelleRestschuld = basisRestschuld;
+  }
+
+  const getilgtBp =
+    d.ursprungsbetrag_cent > 0
+      ? Math.max(
+          0,
+          Math.min(
+            10000,
+            Math.trunc(
+              ((d.ursprungsbetrag_cent - aktuelleRestschuld) * 10000 +
+                Math.trunc(d.ursprungsbetrag_cent / 2)) /
+                d.ursprungsbetrag_cent,
+            ),
+          ),
+        )
+      : 0;
+
+  return {
+    darlehen: { ...d, staende: staendeSortiert },
+    basis_stichtag: basisStichtag,
+    basis_restschuld_cent: basisRestschuld,
+    aktuelle_restschuld_cent: aktuelleRestschuld,
+    aktueller_monat_zins_cent: aktuellerZins,
+    aktueller_monat_tilgung_cent: aktuellerTilgung,
+    monatliche_rate_cent: d.status === "abgeloest" ? 0 : monatlicheRate,
+    restschuld_zinsbindung_ende_cent: restschuldZinsbindungEnde,
+    getilgt_prozent_bp: getilgtBp,
+    tilgungsplan: Array.from(planByJahr.values()).filter(
+      (j) => j.jahr >= basisJahr && j.jahr <= zielJahr + 10,
+    ),
+  };
+}
+
+export async function darlehen_liste(
+  objektId?: number | null,
+): Promise<Darlehen[]> {
+  if (isTauriRuntime()) {
+    return invoke<Darlehen[]>("darlehen_liste", {
+      objekt_id: objektId ?? null,
+    });
+  }
+  const liste =
+    objektId !== undefined && objektId !== null
+      ? demoStore.darlehen.filter((d) =>
+          d.objekte.some((o) => o.objekt_id === objektId),
+        )
+      : demoStore.darlehen;
+  return liste.map((d) => ({
+    ...d,
+    objekte: [...d.objekte],
+    staende: [...d.staende],
+  }));
+}
+
+export async function darlehen_speichern(
+  id: number | null,
+  input: DarlehenInput,
+): Promise<Darlehen> {
+  if (isTauriRuntime()) {
+    return invoke<Darlehen>("darlehen_speichern", { id, input });
+  }
+  const summeProzent = input.objekte.reduce(
+    (acc, o) => acc + o.anteil_prozent,
+    0,
+  );
+  if (summeProzent > 100) {
+    throw new Error("Die Summe der Objektanteile darf 100 % nicht überschreiten.");
+  }
+  const objAnteile: DarlehenObjektAnteil[] = input.objekte.map((o) => ({
+    objekt_id: o.objekt_id,
+    objekt_bezeichnung:
+      demoStore.objekte.find((obj) => obj.id === o.objekt_id)?.bezeichnung ??
+      `Objekt #${o.objekt_id}`,
+    anteil_prozent: o.anteil_prozent,
+  }));
+
+  if (id !== null) {
+    const idx = demoStore.darlehen.findIndex((d) => d.id === id);
+    if (idx < 0) throw new Error(`Darlehen ID ${id} nicht gefunden.`);
+    const updated: Darlehen = {
+      ...demoStore.darlehen[idx],
+      ...input,
+      objekte: objAnteile,
+    };
+    demoStore.darlehen[idx] = updated;
+    return updated;
+  }
+
+  const neu: Darlehen = {
+    id: nextDemoId(),
+    ...input,
+    objekte: objAnteile,
+    staende: [],
+  };
+  demoStore.darlehen.push(neu);
+  return neu;
+}
+
+export async function darlehen_loeschen(id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("darlehen_loeschen", { id });
+  }
+  demoStore.darlehen = demoStore.darlehen.filter((d) => d.id !== id);
+  demoStore.medien = demoStore.medien.filter((m) => m.darlehen_id !== id);
+}
+
+export async function darlehen_stand_speichern(
+  input: DarlehenStandInput,
+): Promise<DarlehenStand> {
+  if (isTauriRuntime()) {
+    return invoke<DarlehenStand>("darlehen_stand_speichern", { input });
+  }
+  const d = demoStore.darlehen.find((item) => item.id === input.darlehen_id);
+  if (!d) throw new Error(`Darlehen ID ${input.darlehen_id} nicht gefunden.`);
+
+  const existingIdx = d.staende.findIndex((s) => s.stichtag === input.stichtag);
+  if (existingIdx >= 0) {
+    const updated: DarlehenStand = {
+      ...d.staende[existingIdx],
+      ...input,
+    };
+    d.staende[existingIdx] = updated;
+    return updated;
+  }
+  const created: DarlehenStand = {
+    id: nextDemoId(),
+    ...input,
+  };
+  d.staende.push(created);
+  return created;
+}
+
+export async function darlehen_stand_loeschen(id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("darlehen_stand_loeschen", { id });
+  }
+  for (const d of demoStore.darlehen) {
+    d.staende = d.staende.filter((s) => s.id !== id);
+  }
+}
+
+export async function darlehen_berechnen(
+  id: number,
+  stichtag?: string | null,
+): Promise<DarlehenBerechnung> {
+  if (isTauriRuntime()) {
+    return invoke<DarlehenBerechnung>("darlehen_berechnen", {
+      id,
+      stichtag: stichtag ?? null,
+    });
+  }
+  const d = demoStore.darlehen.find((item) => item.id === id);
+  if (!d) throw new Error(`Darlehen ID ${id} nicht gefunden.`);
+  return demoSimuliereDarlehen(d, stichtag);
+}
+
+export async function finanzierungen_uebersicht(
+  stichtag?: string | null,
+  objektId?: number | null,
+): Promise<FinanzierungenUebersicht> {
+  if (isTauriRuntime()) {
+    return invoke<FinanzierungenUebersicht>("finanzierungen_uebersicht", {
+      stichtag: stichtag ?? null,
+      objekt_id: objektId ?? null,
+    });
+  }
+  const zielStichtag = stichtag?.trim() || getHeuteIso();
+  const gefiltert =
+    objektId !== undefined && objektId !== null
+      ? demoStore.darlehen.filter((d) =>
+          d.objekte.some((o) => o.objekt_id === objektId),
+        )
+      : demoStore.darlehen;
+
+  const berechnungen = gefiltert.map((d) =>
+    demoSimuliereDarlehen(d, zielStichtag),
+  );
+
+  const anteilFaktor = (d: Darlehen): number => {
+    if (objektId === undefined || objektId === null) return 100;
+    return d.objekte.find((o) => o.objekt_id === objektId)?.anteil_prozent ?? 0;
+  };
+  const gewichtet = (cent: number, faktor: number): number =>
+    faktor === 100 ? cent : Math.trunc((cent * faktor + 50) / 100);
+
+  let gesamtRestschuld = 0;
+  let monBelastung = 0;
+  let monZins = 0;
+  let monTilg = 0;
+  let naechsteZinsbindung: string | null = null;
+  let naechstesDarlehen: string | null = null;
+
+  for (const b of berechnungen) {
+    if (b.darlehen.status !== "aktiv") continue;
+    const f = anteilFaktor(b.darlehen);
+    gesamtRestschuld += gewichtet(b.aktuelle_restschuld_cent, f);
+    monBelastung += gewichtet(b.monatliche_rate_cent, f);
+    monZins += gewichtet(b.aktueller_monat_zins_cent, f);
+    monTilg += gewichtet(b.aktueller_monat_tilgung_cent, f);
+
+    const zb = b.darlehen.zinsbindung_ende;
+    if (
+      zb &&
+      zb >= zielStichtag &&
+      (!naechsteZinsbindung || zb < naechsteZinsbindung)
+    ) {
+      naechsteZinsbindung = zb;
+      naechstesDarlehen = b.darlehen.bezeichnung;
+    }
+  }
+
+  const startJahr = Number.parseInt(zielStichtag.slice(0, 4), 10);
+  const verlauf: RestschuldVerlaufPunkt[] = [];
+  for (let offset = 0; offset <= 10; offset++) {
+    const jahr = startJahr + offset;
+    let summeJahr = 0;
+    for (const b of berechnungen) {
+      if (b.darlehen.status !== "aktiv") continue;
+      const f = anteilFaktor(b.darlehen);
+      const punkt = b.tilgungsplan.find((p) => p.jahr === jahr);
+      if (punkt) {
+        summeJahr += gewichtet(punkt.restschuld_ende_cent, f);
+      }
+    }
+    verlauf.push({
+      jahr,
+      datum: `${jahr}-12-31`,
+      gesamt_restschuld_cent: summeJahr,
+    });
+  }
+
+  return {
+    stichtag: zielStichtag,
+    gesamt_restschuld_cent: gesamtRestschuld,
+    monatliche_belastung_cent: monBelastung,
+    monatliche_zinsen_cent: monZins,
+    monatliche_tilgung_cent: monTilg,
+    naechste_zinsbindung: naechsteZinsbindung,
+    naechstes_darlehen_bezeichnung: naechstesDarlehen,
+    darlehen: berechnungen,
+    verlauf,
+  };
+}
+
+// ---- Zähler & Verbräuche (Phase 3) ----
+
+function demoZaehlerKette(startZaehlerId: number): Zaehler[] {
+  const seenBack = new Set<number>();
+  let wurzel = demoStore.zaehler.find((z) => z.id === startZaehlerId);
+  while (wurzel && !seenBack.has(wurzel.id)) {
+    seenBack.add(wurzel.id);
+    const vorgaenger = demoStore.zaehler.find(
+      (z) => z.ersetzt_durch_id === wurzel!.id,
+    );
+    if (!vorgaenger) break;
+    wurzel = vorgaenger;
+  }
+
+  const kette: Zaehler[] = [];
+  const seen = new Set<number>();
+  let curr = wurzel;
+  while (curr && !seen.has(curr.id)) {
+    seen.add(curr.id);
+    kette.push(curr);
+    curr = curr.ersetzt_durch_id
+      ? demoStore.zaehler.find((z) => z.id === curr!.ersetzt_durch_id)
+      : undefined;
+  }
+  return kette;
+}
+
+function demoPeriodenVerbrauchEinzel(
+  zaehlerId: number,
+  von: string,
+  bis: string,
+): number | null {
+  const staende = demoStore.zaehlerstaende
+    .filter((s) => s.zaehler_id === zaehlerId)
+    .sort((a, b) => a.datum.localeCompare(b.datum) || a.id - b.id);
+  if (staende.length < 2) return null;
+
+  // Startstand: letzter Stand <= von, sonst erster Stand innerhalb [von, bis]
+  let start = [...staende].reverse().find((s) => s.datum <= von);
+  if (!start) {
+    start = staende.find((s) => s.datum >= von && s.datum <= bis);
+  }
+  // Endstand: letzter Stand <= bis
+  const ende = [...staende].reverse().find((s) => s.datum <= bis);
+  if (!start || !ende || ende.datum <= start.datum) return null;
+  if (ende.stand_tausendstel < start.stand_tausendstel) return null;
+  return ende.stand_tausendstel - start.stand_tausendstel;
+}
+
+function demoPeriodenVerbrauchKette(
+  startZaehlerId: number,
+  von: string,
+  bis: string,
+): number | null {
+  const kette = demoZaehlerKette(startZaehlerId);
+  let summe = 0;
+  let hatWert = false;
+  for (const z of kette) {
+    const v = demoPeriodenVerbrauchEinzel(z.id, von, bis);
+    if (v !== null) {
+      summe += v;
+      hatWert = true;
+    }
+  }
+  return hatWert ? summe : null;
+}
+
+export async function zaehler_liste(
+  objektId?: number | null,
+  einheitId?: number | null,
+  nurAktive?: boolean,
+): Promise<Zaehler[]> {
+  if (isTauriRuntime()) {
+    const liste = await invoke<Zaehler[]>("zaehler_liste", {
+      objekt_id: objektId ?? null,
+      einheit_id: einheitId ?? null,
+    });
+    return nurAktive ? liste.filter((z) => z.aktiv) : liste;
+  }
+  return demoStore.zaehler
+    .filter((z) => {
+      if (objektId !== undefined && objektId !== null && z.objekt_id !== objektId) return false;
+      if (einheitId !== undefined && einheitId !== null && z.einheit_id !== einheitId) return false;
+      if (nurAktive && !z.aktiv) return false;
+      return true;
+    })
+    .map((z) => ({ ...z }));
+}
+
+export async function zaehler_speichern(
+  id: number | null,
+  input: ZaehlerInput,
+): Promise<Zaehler> {
+  if (isTauriRuntime()) {
+    return invoke<Zaehler>("zaehler_speichern", { id, input });
+  }
+  if (id !== null) {
+    const idx = demoStore.zaehler.findIndex((z) => z.id === id);
+    if (idx < 0) throw new Error(`Zähler ID ${id} nicht gefunden.`);
+    const updated: Zaehler = {
+      ...demoStore.zaehler[idx],
+      ...input,
+      bezeichnung: input.bezeichnung.trim(),
+      zaehlernummer: input.zaehlernummer.trim(),
+      eichfrist_bis: input.eichfrist_bis?.trim() || null,
+    };
+    demoStore.zaehler[idx] = updated;
+    return { ...updated };
+  }
+  const created: Zaehler = {
+    id: nextDemoId(),
+    ...input,
+    bezeichnung: input.bezeichnung.trim(),
+    zaehlernummer: input.zaehlernummer.trim(),
+    eichfrist_bis: input.eichfrist_bis?.trim() || null,
+    ersetzt_durch_id: null,
+  };
+  demoStore.zaehler.push(created);
+  return { ...created };
+}
+
+export async function zaehler_loeschen(id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("zaehler_loeschen", { id });
+  }
+  demoStore.zaehler = demoStore.zaehler
+    .filter((z) => z.id !== id)
+    .map((z) => (z.ersetzt_durch_id === id ? { ...z, ersetzt_durch_id: null } : z));
+  demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter(
+    (s) => s.zaehler_id !== id,
+  );
+}
+
+export async function zaehler_wechseln(
+  input: ZaehlerWechselnInput,
+): Promise<ZaehlerWechselnErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<ZaehlerWechselnErgebnis>("zaehler_wechseln", { input });
+  }
+  const altIdx = demoStore.zaehler.findIndex(
+    (z) => z.id === input.alter_zaehler_id,
+  );
+  if (altIdx < 0) {
+    throw new Error(`Zähler ID ${input.alter_zaehler_id} nicht gefunden.`);
+  }
+  const alt = demoStore.zaehler[altIdx];
+  const neuerId = nextDemoId();
+  const neuer: Zaehler = {
+    id: neuerId,
+    objekt_id: alt.objekt_id,
+    einheit_id: alt.einheit_id,
+    art: alt.art,
+    zaehlernummer: input.neue_zaehlernummer.trim(),
+    bezeichnung: input.neue_bezeichnung.trim() || alt.bezeichnung,
+    einheit_label: alt.einheit_label,
+    eichfrist_bis: input.neue_eichfrist_bis?.trim() || null,
+    aktiv: true,
+    ersetzt_durch_id: null,
+  };
+  const updatedAlt: Zaehler = {
+    ...alt,
+    aktiv: false,
+    ersetzt_durch_id: neuerId,
+  };
+  demoStore.zaehler[altIdx] = updatedAlt;
+  demoStore.zaehler.push(neuer);
+  demoStore.zaehlerstaende.push(
+    {
+      id: nextDemoId(),
+      zaehler_id: alt.id,
+      datum: input.wechsel_datum,
+      stand_tausendstel: input.endstand_alt_tausendstel,
+      anlass: "zaehlerwechsel",
+      notiz: input.notiz?.trim() || "Endstand bei Zählerwechsel",
+    },
+    {
+      id: nextDemoId(),
+      zaehler_id: neuerId,
+      datum: input.wechsel_datum,
+      stand_tausendstel: input.anfangsstand_neu_tausendstel,
+      anlass: "zaehlerwechsel",
+      notiz: input.notiz?.trim() || "Anfangsstand bei Zählerwechsel",
+    },
+  );
+  return { alter_zaehler: updatedAlt, neuer_zaehler: neuer };
+}
+
+export async function zaehlerstaende_liste(
+  zaehlerId: number,
+): Promise<Zaehlerstand[]> {
+  if (isTauriRuntime()) {
+    return invoke<Zaehlerstand[]>("zaehlerstaende_liste", {
+      zaehler_id: zaehlerId,
+    });
+  }
+  return demoStore.zaehlerstaende
+    .filter((s) => s.zaehler_id === zaehlerId)
+    .sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id)
+    .map((s) => ({ ...s }));
+}
+
+export async function zaehlerstand_speichern(
+  input: ZaehlerstandInput,
+): Promise<ZaehlerstandSpeichernErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<ZaehlerstandSpeichernErgebnis>("zaehlerstand_speichern", {
+      input,
+    });
+  }
+  const vorher = demoStore.zaehlerstaende
+    .filter((s) => s.zaehler_id === input.zaehler_id && s.datum <= input.datum)
+    .sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id)[0];
+
+  let warnung: string | null = null;
+  if (vorher && input.stand_tausendstel < vorher.stand_tausendstel) {
+    warnung = `Der neue Stand liegt unter dem vorherigen Stand vom ${formatDatum(vorher.datum)}.`;
+  }
+
+  const created: Zaehlerstand = {
+    id: nextDemoId(),
+    zaehler_id: input.zaehler_id,
+    datum: input.datum,
+    stand_tausendstel: input.stand_tausendstel,
+    anlass: input.anlass,
+    notiz: input.notiz?.trim() || null,
+  };
+  demoStore.zaehlerstaende.push(created);
+  return { stand: created, warnung_ruecklaeufig: warnung };
+}
+
+export async function zaehlerstaende_stapel_speichern(
+  input: ZaehlerStapelInput,
+): Promise<ZaehlerStapelErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<ZaehlerStapelErgebnis>("zaehlerstaende_stapel_speichern", {
+      input,
+    });
+  }
+  let gespeichert = 0;
+  const warnungen: string[] = [];
+  for (const e of input.eintraege) {
+    const res = await zaehlerstand_speichern({
+      zaehler_id: e.zaehler_id,
+      datum: input.datum,
+      stand_tausendstel: e.stand_tausendstel,
+      anlass: input.anlass,
+      notiz: e.notiz,
+    });
+    gespeichert += 1;
+    if (res.warnung_ruecklaeufig) {
+      const z = demoStore.zaehler.find((item) => item.id === e.zaehler_id);
+      warnungen.push(
+        `${z?.bezeichnung ?? `Zähler #${e.zaehler_id}`}: ${res.warnung_ruecklaeufig}`,
+      );
+    }
+  }
+  return { gespeichert, warnungen };
+}
+
+export async function zaehlerstand_loeschen(id: number): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>("zaehlerstand_loeschen", { id });
+  }
+  demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter((s) => s.id !== id);
+}
+
+export async function zaehler_verbrauch_uebersicht(
+  objektId: number | null,
+  jahr: number,
+): Promise<ZaehlerVerbrauchUebersicht> {
+  if (isTauriRuntime()) {
+    return invoke<ZaehlerVerbrauchUebersicht>("zaehler_verbrauch_uebersicht", {
+      objekt_id: objektId,
+      jahr,
+    });
+  }
+  const vorjahr = jahr - 1;
+  const aktVon = `${jahr - 1}-12-31`;
+  const aktBis = `${jahr}-12-31`;
+  const vjVon = `${vorjahr - 1}-12-31`;
+  const vjBis = `${vorjahr}-12-31`;
+
+  const gefiltert =
+    objektId !== null
+      ? demoStore.zaehler.filter((z) => z.objekt_id === objektId)
+      : demoStore.zaehler;
+
+  const zeilen: ZaehlerVerbrauchZeile[] = gefiltert.map((z) => {
+    const einh = z.einheit_id
+      ? demoStore.einheiten.find((e) => e.id === z.einheit_id)
+      : undefined;
+    const akt = demoPeriodenVerbrauchKette(z.id, aktVon, aktBis);
+    const vj = demoPeriodenVerbrauchKette(z.id, vjVon, vjBis);
+    let abweichung: number | null = null;
+    if (akt !== null && vj !== null && vj > 0) {
+      const diff = akt - vj;
+      const half = diff >= 0 ? Math.trunc(vj / 2) : -Math.trunc(vj / 2);
+      abweichung = Math.trunc((diff * 1000 + half) / vj);
+    }
+    const letzter =
+      demoStore.zaehlerstaende
+        .filter((s) => s.zaehler_id === z.id)
+        .sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id)[0] ??
+      null;
+
+    return {
+      zaehler_id: z.id,
+      objekt_id: z.objekt_id,
+      einheit_id: z.einheit_id,
+      einheit_bezeichnung: einh?.bezeichnung ?? null,
+      art: z.art,
+      zaehlernummer: z.zaehlernummer,
+      bezeichnung: z.bezeichnung,
+      einheit_label: z.einheit_label,
+      eichfrist_bis: z.eichfrist_bis,
+      aktiv: z.aktiv,
+      ersetzt_durch_id: z.ersetzt_durch_id,
+      verbrauch_aktuell_tausendstel: akt,
+      verbrauch_vorjahr_tausendstel: vj,
+      abweichung_prozent_zehntel: abweichung,
+      letzter_stand: letzter,
+    };
+  });
+
+  return { objekt_id: objektId, jahr, vorjahr, zeilen };
+}
+
+// ---- Nebenkostenabrechnung nach BetrKV (Phase 4) ----
+
+function demoRoundRatio(wert: number, zaehler: number, nenner: number): number {
+  if (nenner <= 0 || zaehler === 0 || wert === 0) return 0;
+  const produkt = wert * zaehler;
+  const half = produkt >= 0 ? Math.trunc(nenner / 2) : -Math.trunc(nenner / 2);
+  return Math.trunc((produkt + half) / nenner);
+}
+
+function demoDefaultUmlageschluessel(objektId: number): NkUmlageschluessel[] {
+  return KOSTENARTEN_KATALOG.map((ka) => {
+    const gespeichert = demoStore.nkUmlageschluessel.find(
+      (s) => s.objekt_id === objektId && s.kostenart === ka.schluessel,
+    );
+    const betrkvMatch = /^Ja\s*\(([^)]+)\)/.exec(ka.betrkv_hinweis);
+    return {
+      id: gespeichert?.id ?? null,
+      objekt_id: objektId,
+      kostenart: ka.schluessel,
+      kostenart_bezeichnung: ka.bezeichnung,
+      umlagefaehig_standard: ka.umlagefaehig,
+      betrkv_nr: betrkvMatch ? betrkvMatch[1] : null,
+      schluessel:
+        gespeichert?.schluessel ??
+        (ka.umlagefaehig ? "flaeche" : "nicht_umlagefaehig"),
+      zaehler_art: gespeichert?.zaehler_art ?? null,
+    };
+  });
+}
+
+function demoPersonenTageEinheit(
+  einheitId: number,
+  von: string,
+  bis: string,
+): number {
+  const historie = demoStore.personen
+    .filter((p) => p.einheit_id === einheitId)
+    .sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+  if (historie.length === 0) return 0;
+  let summe = 0;
+  const startDate = new Date(`${von}T00:00:00Z`);
+  const endDate = new Date(`${bis}T00:00:00Z`);
+  for (
+    let cur = new Date(startDate);
+    cur <= endDate;
+    cur.setUTCDate(cur.getUTCDate() + 1)
+  ) {
+    const iso = cur.toISOString().slice(0, 10);
+    let anzahl = 0;
+    for (const p of historie) {
+      if (p.gueltig_ab <= iso) anzahl = p.anzahl;
+      else break;
+    }
+    summe += anzahl;
+  }
+  return summe;
+}
+
+export async function nk_umlageschluessel_liste(
+  objektId: number,
+): Promise<NkUmlageschluessel[]> {
+  if (isTauriRuntime()) {
+    return invoke<NkUmlageschluessel[]>("nk_umlageschluessel_liste", {
+      objekt_id: objektId,
+    });
+  }
+  return demoDefaultUmlageschluessel(objektId);
+}
+
+export async function nk_umlageschluessel_speichern(
+  objektId: number,
+  eintraege: NkUmlageschluesselInput[],
+): Promise<NkUmlageschluessel[]> {
+  if (isTauriRuntime()) {
+    return invoke<NkUmlageschluessel[]>("nk_umlageschluessel_speichern", {
+      objekt_id: objektId,
+      eintraege,
+    });
+  }
+  for (const e of eintraege) {
+    const kaInfo = getKostenartInfo(e.kostenart);
+    const betrkvMatch = kaInfo
+      ? /^Ja\s*\(([^)]+)\)/.exec(kaInfo.betrkv_hinweis)
+      : null;
+    const item: NkUmlageschluessel = {
+      id: nextDemoId(),
+      objekt_id: e.objekt_id,
+      kostenart: e.kostenart,
+      kostenart_bezeichnung: kaInfo?.bezeichnung ?? e.kostenart,
+      umlagefaehig_standard: kaInfo?.umlagefaehig ?? false,
+      betrkv_nr: betrkvMatch ? betrkvMatch[1] : null,
+      schluessel: e.schluessel,
+      zaehler_art:
+        e.schluessel === "verbrauch_zaehler" ? (e.zaehler_art ?? "kaltwasser") : null,
+    };
+    const idx = demoStore.nkUmlageschluessel.findIndex(
+      (s) => s.objekt_id === e.objekt_id && s.kostenart === e.kostenart,
+    );
+    if (idx >= 0) demoStore.nkUmlageschluessel[idx] = item;
+    else demoStore.nkUmlageschluessel.push(item);
+  }
+  return demoDefaultUmlageschluessel(objektId);
+}
+
+export async function nk_direktzuordnungen_liste(
+  objektId: number,
+  zeitraumVon: string,
+  zeitraumBis: string,
+): Promise<NkDirektzuordnung[]> {
+  if (isTauriRuntime()) {
+    return invoke<NkDirektzuordnung[]>("nk_direktzuordnungen_liste", {
+      objekt_id: objektId,
+      zeitraum_von: zeitraumVon,
+      zeitraum_bis: zeitraumBis,
+    });
+  }
+  return demoStore.nkDirektzuordnungen
+    .filter(
+      (d) =>
+        d.objekt_id === objektId &&
+        d.zeitraum_von === zeitraumVon &&
+        d.zeitraum_bis === zeitraumBis,
+    )
+    .map((d) => ({ ...d }));
+}
+
+export async function nk_direktzuordnungen_speichern(
+  objektId: number,
+  zeitraumVon: string,
+  zeitraumBis: string,
+  eintraege: NkDirektzuordnungInput[],
+): Promise<NkDirektzuordnung[]> {
+  if (isTauriRuntime()) {
+    return invoke<NkDirektzuordnung[]>("nk_direktzuordnungen_speichern", {
+      objekt_id: objektId,
+      zeitraum_von: zeitraumVon,
+      zeitraum_bis: zeitraumBis,
+      eintraege,
+    });
+  }
+  demoStore.nkDirektzuordnungen = demoStore.nkDirektzuordnungen.filter(
+    (d) =>
+      !(
+        d.objekt_id === objektId &&
+        d.zeitraum_von === zeitraumVon &&
+        d.zeitraum_bis === zeitraumBis
+      ),
+  );
+  for (const e of eintraege) {
+    demoStore.nkDirektzuordnungen.push({
+      id: nextDemoId(),
+      ...e,
+    });
+  }
+  return nk_direktzuordnungen_liste(objektId, zeitraumVon, zeitraumBis);
+}
+
+export async function nk_abrechnung_berechnen(
+  objektId: number,
+  zeitraumVon: string,
+  zeitraumBis: string,
+): Promise<NkAbrechnungErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<NkAbrechnungErgebnis>("nk_abrechnung_berechnen", {
+      objekt_id: objektId,
+      zeitraum_von: zeitraumVon,
+      zeitraum_bis: zeitraumBis,
+    });
+  }
+  const objekt = demoStore.objekte.find((o) => o.id === objektId);
+  if (!objekt) throw new Error(`Objekt ID ${objektId} nicht gefunden.`);
+
+  const objEinheiten = demoStore.einheiten.filter((e) => e.objekt_id === objektId);
+  const periodeTage = Math.max(1, diffDaysInclusive(zeitraumVon, zeitraumBis));
+  const gesamtFlaeche = objEinheiten.reduce(
+    (acc, e) => acc + e.wohnflaeche_hundertstel,
+    0,
+  );
+  const schluesselListe = demoDefaultUmlageschluessel(objektId);
+  const schluesselMap = new Map(schluesselListe.map((s) => [s.kostenart, s]));
+
+  const pruefHinweise: NkPruefHinweis[] = [];
+  const kostenSammler = new Map<
+    string,
+    { sumCent: number; sum35a: number; anzahl: number }
+  >();
+
+  for (const b of demoStore.buchungen) {
+    if (b.objekt_id !== objektId) continue;
+    if (
+      b.buchungsart !== "ausgabe" &&
+      !(b.buchungsart === "gutschrift" && b.kostenart !== null)
+    ) {
+      continue;
+    }
+
+    const kostenCent = -b.betrag_brutto_cent;
+    let anteilCent = 0;
+    let anteil35a = 0;
+    let inPeriode = false;
+
+    if (b.leistungszeitraum_von && b.leistungszeitraum_bis) {
+      const effVon =
+        b.leistungszeitraum_von > zeitraumVon
+          ? b.leistungszeitraum_von
+          : zeitraumVon;
+      const effBis =
+        b.leistungszeitraum_bis < zeitraumBis
+          ? b.leistungszeitraum_bis
+          : zeitraumBis;
+      if (effVon <= effBis) {
+        inPeriode = true;
+        const schnittTage = diffDaysInclusive(effVon, effBis);
+        const gesamtTage = Math.max(
+          1,
+          diffDaysInclusive(b.leistungszeitraum_von, b.leistungszeitraum_bis),
+        );
+        anteilCent = demoRoundRatio(kostenCent, schnittTage, gesamtTage);
+        anteil35a = demoRoundRatio(b.lohnanteil_35a_cent, schnittTage, gesamtTage);
+      }
+    } else {
+      const refDatum = b.zahlungsdatum ?? b.leistungszeitraum_von ?? getHeuteIso();
+      if (refDatum >= zeitraumVon && refDatum <= zeitraumBis) {
+        inPeriode = true;
+        anteilCent = kostenCent;
+        anteil35a = b.lohnanteil_35a_cent;
+        pruefHinweise.push({
+          schweregrad: "hinweis",
+          titel: "Buchung ohne Leistungszeitraum",
+          beschreibung: `${b.aussteller ?? "Buchung"}: Leistungszeitraum fehlt, daher nach Datum ${formatDatum(refDatum)} zugeordnet.`,
+          buchung_id: b.id,
+        });
+      }
+    }
+
+    if (!inPeriode) continue;
+    if (b.zahlungsstatus === "offen") {
+      pruefHinweise.push({
+        schweregrad: "warnung",
+        titel: "Offene Ausgabe im Abrechnungszeitraum",
+        beschreibung: `${b.aussteller ?? "Ausgabe"} (${b.beschreibung ?? "ohne Beschreibung"}) ist noch als „offen“ markiert.`,
+        buchung_id: b.id,
+      });
+    }
+
+    const ka = b.kostenart ?? "sonstige_betriebskosten";
+    const prev = kostenSammler.get(ka) ?? { sumCent: 0, sum35a: 0, anzahl: 0 };
+    kostenSammler.set(ka, {
+      sumCent: prev.sumCent + anteilCent,
+      sum35a: prev.sum35a + anteil35a,
+      anzahl: prev.anzahl + 1,
+    });
+  }
+
+  // Aktive Verträge im Zeitraum ermitteln
+  const vertragSegmente = demoStore.vertraege
+    .filter((v) => objEinheiten.some((e) => e.id === v.einheit_id))
+    .map((v) => {
+      const effVon = v.vertragsbeginn > zeitraumVon ? v.vertragsbeginn : zeitraumVon;
+      const vEnde = v.vertragsende ?? zeitraumBis;
+      const effBis = vEnde < zeitraumBis ? vEnde : zeitraumBis;
+      return { vertrag: v, effVon, effBis };
+    })
+    .filter((seg) => seg.effVon <= seg.effBis);
+
+  const mieterPosByVertrag = new Map<number, NkMieterKostenPosition[]>();
+  for (const seg of vertragSegmente) {
+    mieterPosByVertrag.set(seg.vertrag.id, []);
+  }
+
+  const kostenartenErgebnisse: NkKostenartErgebnis[] = [];
+  let gesamtObjektkosten = 0;
+  let summeUmlagefaehigMieter = 0;
+  let summeVermieterAnteil = 0;
+
+  for (const kaInfo of KOSTENARTEN_KATALOG) {
+    const sammler = kostenSammler.get(kaInfo.schluessel);
+    if (!sammler) continue;
+    const schl = schluesselMap.get(kaInfo.schluessel)!;
+    gesamtObjektkosten += sammler.sumCent;
+
+    let summeMieterDieserKa = 0;
+    if (schl.schluessel !== "nicht_umlagefaehig") {
+      // Nenner über alle Einheiten bestimmen
+      const einheitGewicht = new Map<number, number>();
+      let gesamtGewicht = 0;
+      let basisLabel = "";
+
+      if (schl.schluessel === "flaeche") {
+        for (const e of objEinheiten) {
+          einheitGewicht.set(e.id, e.wohnflaeche_hundertstel);
+          gesamtGewicht += e.wohnflaeche_hundertstel;
+        }
+        basisLabel = `Wohnfläche (${formatWohnflaeche(gesamtGewicht)})`;
+      } else if (schl.schluessel === "einheiten") {
+        for (const e of objEinheiten) {
+          einheitGewicht.set(e.id, 1);
+          gesamtGewicht += 1;
+        }
+        basisLabel = `${gesamtGewicht} Einheiten`;
+      } else if (schl.schluessel === "personen_tage") {
+        for (const e of objEinheiten) {
+          const pt = demoPersonenTageEinheit(e.id, zeitraumVon, zeitraumBis);
+          einheitGewicht.set(e.id, pt);
+          gesamtGewicht += pt;
+        }
+        basisLabel = `${gesamtGewicht} Personentage`;
+      } else if (schl.schluessel === "verbrauch_zaehler") {
+        const art = schl.zaehler_art ?? "kaltwasser";
+        for (const e of objEinheiten) {
+          const z = demoStore.zaehler.find(
+            (item) =>
+              item.objekt_id === objektId &&
+              item.einheit_id === e.id &&
+              item.art === art,
+          );
+          const v = z
+            ? (demoPeriodenVerbrauchKette(z.id, zeitraumVon, zeitraumBis) ?? 0)
+            : 0;
+          einheitGewicht.set(e.id, v);
+          gesamtGewicht += v;
+        }
+        basisLabel = `Zählerverbrauch (${art})`;
+      } else if (schl.schluessel === "direkt") {
+        basisLabel = "Direktzuordnung";
+      }
+
+      for (const seg of vertragSegmente) {
+        const e = objEinheiten.find((item) => item.id === seg.vertrag.einheit_id)!;
+        if (e.nutzungsart === "eigengenutzt") continue;
+
+        let anteilEinheitCent = 0;
+        let anteilEinheit35a = 0;
+        let einheitAnteilLabel = "—";
+
+        if (schl.schluessel === "direkt") {
+          const direkt = demoStore.nkDirektzuordnungen.find(
+            (d) =>
+              d.objekt_id === objektId &&
+              d.zeitraum_von === zeitraumVon &&
+              d.zeitraum_bis === zeitraumBis &&
+              d.kostenart === kaInfo.schluessel &&
+              d.einheit_id === e.id,
+          );
+          anteilEinheitCent = direkt?.betrag_cent ?? 0;
+          einheitAnteilLabel = "Direktbetrag";
+        } else if (gesamtGewicht > 0) {
+          const g = einheitGewicht.get(e.id) ?? 0;
+          anteilEinheitCent = demoRoundRatio(sammler.sumCent, g, gesamtGewicht);
+          anteilEinheit35a = demoRoundRatio(sammler.sum35a, g, gesamtGewicht);
+          einheitAnteilLabel =
+            schl.schluessel === "flaeche"
+              ? formatWohnflaeche(g)
+              : String(g);
+        }
+
+        const aktiveTage = diffDaysInclusive(seg.effVon, seg.effBis);
+        const mieterBetragCent = demoRoundRatio(
+          anteilEinheitCent,
+          aktiveTage,
+          periodeTage,
+        );
+        const mieter35aCent = demoRoundRatio(
+          anteilEinheit35a,
+          aktiveTage,
+          periodeTage,
+        );
+
+        summeMieterDieserKa += mieterBetragCent;
+        mieterPosByVertrag.get(seg.vertrag.id)!.push({
+          kostenart: kaInfo.schluessel,
+          kostenart_bezeichnung: kaInfo.bezeichnung,
+          schluessel: schl.schluessel,
+          gesamtkosten_cent: sammler.sumCent,
+          verteilungsbasis_label: basisLabel,
+          einheit_anteil_label: einheitAnteilLabel,
+          anteil_einheit_cent: anteilEinheitCent,
+          zeitanteil_tage: aktiveTage,
+          periode_tage: periodeTage,
+          mieter_betrag_cent: mieterBetragCent,
+          lohnanteil_35a_cent: mieter35aCent,
+        });
+      }
+    }
+
+    const vermieterAnteil = sammler.sumCent - summeMieterDieserKa;
+    summeUmlagefaehigMieter += summeMieterDieserKa;
+    summeVermieterAnteil += vermieterAnteil;
+
+    kostenartenErgebnisse.push({
+      kostenart: kaInfo.schluessel,
+      kostenart_bezeichnung: kaInfo.bezeichnung,
+      schluessel: schl.schluessel,
+      zaehler_art: schl.zaehler_art,
+      gesamt_kosten_cent: sammler.sumCent,
+      umlagefaehig_an_mieter_cent: summeMieterDieserKa,
+      vermieter_anteil_cent: vermieterAnteil,
+      anzahl_buchungen: sammler.anzahl,
+    });
+  }
+
+  const mieterAbrechnungen: NkMieterAbrechnung[] = vertragSegmente.map((seg) => {
+    const e = objEinheiten.find((item) => item.id === seg.vertrag.einheit_id)!;
+    const positionen = mieterPosByVertrag.get(seg.vertrag.id) ?? [];
+    const summeKosten = positionen.reduce((acc, p) => acc + p.mieter_betrag_cent, 0);
+    const summe35a = positionen.reduce((acc, p) => acc + p.lohnanteil_35a_cent, 0);
+    const aktiveTage = diffDaysInclusive(seg.effVon, seg.effBis);
+
+    const kListe = demoStore.mietkonditionen
+      .filter((k) => k.vertrag_id === seg.vertrag.id)
+      .sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+
+    let vorauszahlungen = 0;
+    for (const b of demoStore.buchungen) {
+      if (
+        b.vertrag_id !== seg.vertrag.id ||
+        b.buchungsart !== "miete_ist" ||
+        b.zahlungsstatus !== "bezahlt"
+      ) {
+        continue;
+      }
+      const refDatum = b.leistungszeitraum_von ?? b.zahlungsdatum;
+      if (!refDatum || refDatum < zeitraumVon || refDatum > zeitraumBis) continue;
+      let kond: Mietkondition | undefined;
+      for (const k of kListe) {
+        if (k.gueltig_ab <= refDatum) kond = k;
+        else break;
+      }
+      if (!kond && kListe.length > 0) kond = kListe[0];
+      const [, nkAnteil] = demoTeileMieteIstCent(b.betrag_brutto_cent, kond);
+      vorauszahlungen += nkAnteil;
+    }
+
+    const bestehendeBuchung = demoStore.buchungen.find(
+      (b) =>
+        b.buchungsart === "nk_abrechnung_vorjahr" &&
+        b.vertrag_id === seg.vertrag.id &&
+        b.leistungszeitraum_von === zeitraumVon &&
+        b.leistungszeitraum_bis === zeitraumBis,
+    );
+
+    return {
+      vertrag_id: seg.vertrag.id,
+      einheit_id: e.id,
+      einheit_bezeichnung: e.bezeichnung,
+      mietername: seg.vertrag.mietername,
+      mitmieter: seg.vertrag.mitmieter,
+      zeitraum_von: seg.effVon,
+      zeitraum_bis: seg.effBis,
+      aktive_tage: aktiveTage,
+      periode_tage: periodeTage,
+      wohnflaeche_hundertstel: e.wohnflaeche_hundertstel,
+      summe_kosten_cent: summeKosten,
+      vorauszahlungen_cent: vorauszahlungen,
+      saldo_cent: summeKosten - vorauszahlungen,
+      lohnanteil_35a_cent: summe35a,
+      bereits_abgeschlossen: Boolean(bestehendeBuchung),
+      buchung_id_mietkonto: bestehendeBuchung?.id ?? null,
+      positionen,
+    };
+  });
+
+  const key = `${objektId}|${zeitraumVon}|${zeitraumBis}`;
+  const statusInfo = demoStore.nkAbrechnungen[key] ?? {
+    id: null,
+    status: "entwurf",
+    abgeschlossen_am: null,
+  };
+
+  return {
+    objekt_id: objektId,
+    objekt_bezeichnung: objekt.bezeichnung,
+    objekt_adresse: [objekt.strasse, `${objekt.plz} ${objekt.ort}`.trim()]
+      .filter(Boolean)
+      .join(", "),
+    zeitraum_von: zeitraumVon,
+    zeitraum_bis: zeitraumBis,
+    periode_tage: periodeTage,
+    gesamt_flaeche_hundertstel: gesamtFlaeche,
+    gesamt_objektkosten_cent: gesamtObjektkosten,
+    summe_umlagefaehig_mieter_cent: summeUmlagefaehigMieter,
+    summe_vermieter_anteil_cent: summeVermieterAnteil,
+    summe_vorauszahlungen_cent: mieterAbrechnungen.reduce(
+      (a, m) => a + m.vorauszahlungen_cent,
+      0,
+    ),
+    summe_saldo_cent: mieterAbrechnungen.reduce((a, m) => a + m.saldo_cent, 0),
+    summe_35a_mieter_cent: mieterAbrechnungen.reduce(
+      (a, m) => a + m.lohnanteil_35a_cent,
+      0,
+    ),
+    status: statusInfo,
+    kostenarten: kostenartenErgebnisse,
+    mieter_abrechnungen: mieterAbrechnungen,
+    pruef_hinweise: pruefHinweise,
+  };
+}
+
+export async function nk_abrechnung_abschliessen(
+  objektId: number,
+  zeitraumVon: string,
+  zeitraumBis: string,
+): Promise<NkAbschliessenErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<NkAbschliessenErgebnis>("nk_abrechnung_abschliessen", {
+      objekt_id: objektId,
+      zeitraum_von: zeitraumVon,
+      zeitraum_bis: zeitraumBis,
+    });
+  }
+  const erg = await nk_abrechnung_berechnen(objektId, zeitraumVon, zeitraumBis);
+  let erzeugt = 0;
+  let aktualisiert = 0;
+
+  for (const m of erg.mieter_abrechnungen) {
+    if (m.saldo_cent === 0) continue;
+    const idx = demoStore.buchungen.findIndex(
+      (b) =>
+        b.buchungsart === "nk_abrechnung_vorjahr" &&
+        b.vertrag_id === m.vertrag_id &&
+        b.leistungszeitraum_von === zeitraumVon &&
+        b.leistungszeitraum_bis === zeitraumBis,
+    );
+    const beschreibung = `NK-Abrechnung ${formatDatum(zeitraumVon)} – ${formatDatum(zeitraumBis)} (${m.einheit_bezeichnung})`;
+    if (idx >= 0) {
+      demoStore.buchungen[idx] = {
+        ...demoStore.buchungen[idx],
+        betrag_brutto_cent: m.saldo_cent,
+        lohnanteil_35a_cent: m.lohnanteil_35a_cent,
+        beschreibung,
+      };
+      aktualisiert += 1;
+    } else {
+      demoStore.buchungen.unshift({
+        id: nextDemoId(),
+        objekt_id: objektId,
+        einheit_id: m.einheit_id,
+        vertrag_id: m.vertrag_id,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "nk_abrechnung_vorjahr",
+        zahlungsstatus: "offen",
+        kostenart: null,
+        aussteller: m.mietername,
+        empfaenger_iban: null,
+        verwendungszweck: null,
+        beschreibung,
+        zahlungsdatum: null,
+        leistungszeitraum_von: zeitraumVon,
+        leistungszeitraum_bis: zeitraumBis,
+        betrag_brutto_cent: m.saldo_cent,
+        lohnanteil_35a_cent: m.lohnanteil_35a_cent,
+      });
+      erzeugt += 1;
+    }
+  }
+
+  const key = `${objektId}|${zeitraumVon}|${zeitraumBis}`;
+  const statusInfo: NkAbrechnungStatusInfo = {
+    id: demoStore.nkAbrechnungen[key]?.id ?? nextDemoId(),
+    status: "abgeschlossen",
+    abgeschlossen_am: getHeuteIso(),
+  };
+  demoStore.nkAbrechnungen[key] = statusInfo;
+
+  return {
+    abrechnung_status: statusInfo,
+    erzeugte_buchungen: erzeugt,
+    aktualisierte_buchungen: aktualisiert,
+  };
 }

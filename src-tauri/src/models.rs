@@ -496,6 +496,8 @@ pub struct Medium {
     pub objekt_id: Option<i64>,
     pub einheit_id: Option<i64>,
     pub vertrag_id: Option<i64>,
+    #[serde(default)]
+    pub darlehen_id: Option<i64>,
     pub kategorie: String,
     pub titel: String,
     pub fuer_inserat: bool,
@@ -518,6 +520,8 @@ pub struct MediumHinzufuegenInput {
     pub einheit_id: Option<i64>,
     #[serde(default)]
     pub vertrag_id: Option<i64>,
+    #[serde(default)]
+    pub darlehen_id: Option<i64>,
     pub kategorie: String,
     #[serde(default)]
     pub titel: Option<String>,

@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  Darlehen,
   Einheit,
   MedienKategorie,
   Medium,
@@ -72,8 +73,9 @@ type MedienFilterTab = "alle" | "grundrisse" | "fotos" | "dokumente";
 
 export interface MedienAkteProps {
   open: boolean;
-  objekt: Objekt;
+  objekt?: Objekt | null;
   einheit?: Einheit | null;
+  darlehen?: Darlehen | null;
   onClose: () => void;
   onChanged?: () => void;
 }
@@ -129,8 +131,9 @@ function pruefeEnergieAblauf(
 
 export function MedienAkte({
   open,
-  objekt,
+  objekt = null,
   einheit = null,
+  darlehen = null,
   onClose,
   onChanged,
 }: MedienAkteProps) {
@@ -140,7 +143,7 @@ export function MedienAkte({
   const [error, setError] = useState<string | null>(null);
   const [filterTab, setFilterTab] = useState<MedienFilterTab>("alle");
   const [uploadKategorie, setUploadKategorie] = useState<MedienKategorie>(
-    einheit ? "foto" : "energieausweis",
+    darlehen ? "vertrag" : einheit ? "foto" : "energieausweis",
   );
   const [dragActive, setDragActive] = useState(false);
 
@@ -180,15 +183,21 @@ export function MedienAkte({
     setLoading(true);
     setError(null);
     try {
-      const alle = await medien_auflisten(
-        objekt.id,
-        einheit ? einheit.id : null,
-        null,
-      );
+      const alle = darlehen
+        ? await medien_auflisten(null, null, null, darlehen.id)
+        : await medien_auflisten(
+            objekt ? objekt.id : null,
+            einheit ? einheit.id : null,
+            null,
+          );
       if (seq !== loadSeqRef.current) return;
-      const gefiltert = einheit
-        ? alle
-        : alle.filter((m) => m.einheit_id === null);
+      const gefiltert = darlehen
+        ? alle.filter((m) => m.darlehen_id === darlehen.id)
+        : einheit
+          ? alle
+          : alle.filter(
+              (m) => m.einheit_id === null && (m.darlehen_id ?? null) === null,
+            );
       setMedien(gefiltert);
 
       // Bild-Thumbnails leise nachladen
@@ -226,17 +235,19 @@ export function MedienAkte({
         setLoading(false);
       }
     }
-  }, [open, objekt.id, einheit]);
+  }, [open, objekt?.id, einheit, darlehen]);
 
   useEffect(() => {
     if (!open) return;
     setFilterTab("alle");
-    setUploadKategorie(einheit ? "foto" : "energieausweis");
+    setUploadKategorie(
+      darlehen ? "vertrag" : einheit ? "foto" : "energieausweis",
+    );
     setEditingId(null);
     setConfirmDeleteId(null);
     setPreviewMedium(null);
     void ladeMedien();
-  }, [open, einheit, ladeMedien]);
+  }, [open, einheit, darlehen, ladeMedien]);
 
   const sichtbareMedien = useMemo(() => {
     if (filterTab === "alle") return medien;
@@ -256,7 +267,7 @@ export function MedienAkte({
 
   const energieWarnung = useMemo(() => {
     const warnungen: { titel: string; status: "abgelaufen" | "bald"; datum: string }[] = [];
-    if (!einheit && objekt.energie_gueltig_bis) {
+    if (!einheit && !darlehen && objekt?.energie_gueltig_bis) {
       const st = pruefeEnergieAblauf(objekt.energie_gueltig_bis, heuteIso);
       if (st) {
         warnungen.push({
@@ -279,7 +290,7 @@ export function MedienAkte({
       }
     }
     return warnungen;
-  }, [einheit, objekt.energie_gueltig_bis, medien, heuteIso]);
+  }, [einheit, darlehen, objekt?.energie_gueltig_bis, medien, heuteIso]);
 
   if (!open) return null;
 
@@ -302,8 +313,9 @@ export function MedienAkte({
         }
         const b64 = await dateiZuBase64(file);
         await medium_hinzufuegen({
-          objekt_id: objekt.id,
+          objekt_id: darlehen ? null : (objekt?.id ?? null),
           einheit_id: einheit ? einheit.id : null,
+          darlehen_id: darlehen ? darlehen.id : null,
           kategorie: uploadKategorie,
           original_dateiname: file.name,
           mime_type: file.type || null,
@@ -337,8 +349,9 @@ export function MedienAkte({
             );
           }
           await medium_hinzufuegen({
-            objekt_id: objekt.id,
+            objekt_id: darlehen ? null : (objekt?.id ?? null),
             einheit_id: einheit ? einheit.id : null,
+            darlehen_id: darlehen ? darlehen.id : null,
             kategorie: uploadKategorie,
             quell_pfad: pfad,
             original_dateiname: origName,
@@ -554,14 +567,18 @@ export function MedienAkte({
               id="medien-akte-title"
               className="text-lg font-semibold text-[var(--text-primary)] truncate"
             >
-              {einheit
-                ? `Einheits-Akte: ${einheit.bezeichnung}`
-                : `Objekt-Akte: ${objekt.bezeichnung}`}
+              {darlehen
+                ? `Darlehens-Dokumente: ${darlehen.bezeichnung}`
+                : einheit
+                  ? `Einheits-Akte: ${einheit.bezeichnung}`
+                  : `Objekt-Akte: ${objekt?.bezeichnung ?? ""}`}
             </h2>
             <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
-              {einheit
-                ? `${objekt.bezeichnung} · Grundrisse, Fotos & Dokumente`
-                : "Gebäude-Dokumente, Energieausweis, Fotos & Original-Grundrisse"}
+              {darlehen
+                ? `${darlehen.bank} · Kreditverträge, Tilgungspläne & Zinsbescheinigungen`
+                : einheit
+                  ? `${objekt?.bezeichnung ?? ""} · Grundrisse, Fotos & Dokumente`
+                  : "Gebäude-Dokumente, Energieausweis, Fotos & Original-Grundrisse"}
             </p>
           </div>
           <button
@@ -602,7 +619,7 @@ export function MedienAkte({
           {/* Filter-Tabs & Upload-Steuerung */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)]">
             <div
-              className="flex items-center gap-5"
+              className="flex flex-wrap items-center gap-5"
               role="tablist"
               aria-label="Medien filtern"
             >
@@ -865,7 +882,7 @@ export function MedienAkte({
                             </div>
 
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--text-muted)] tabular-nums">
-                              <span className="font-mono text-[11px] truncate max-w-[260px]">
+                              <span className="font-mono text-[11px] truncate max-w-[16rem]">
                                 {m.original_dateiname}
                               </span>
                               <span>{formatDateigroesse(m.groesse_bytes)}</span>

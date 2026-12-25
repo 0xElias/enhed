@@ -5,6 +5,7 @@ import type {
   BankumsatzMitVorschlag,
   BelegeImportTab,
   Buchung,
+  DarlehenBerechnung,
   Einheit,
   MietkontoUebersicht,
   Objekt,
@@ -14,6 +15,7 @@ import {
   bankumsaetze_mit_vorschlaegen,
   buchungen_liste,
   einheiten_liste,
+  finanzierungen_uebersicht,
   mietkonto_berechnen,
   objekte_liste,
   vertraege_liste,
@@ -24,6 +26,7 @@ import {
   formatWohnflaeche,
   getHeuteIso,
 } from "../lib/format";
+import { addDaysIso, diffDaysInclusive } from "../lib/belegung";
 import { getKostenartLabel } from "../lib/kostenarten";
 import { ermittleBankAktualitaet } from "../lib/bankStatus";
 import { ermittleAuslaufendeVertraege } from "../lib/vertragsStatus";
@@ -119,6 +122,7 @@ export function DashboardView({
   const [offeneRechnungen, setOffeneRechnungen] = useState<Buchung[]>([]);
   const [mietkonten, setMietkonten] = useState<MietkontoUebersicht[]>([]);
   const [alleUmsaetze, setAlleUmsaetze] = useState<BankumsatzMitVorschlag[]>([]);
+  const [darlehenListe, setDarlehenListe] = useState<DarlehenBerechnung[]>([]);
   const [laedt, setLaedt] = useState(true);
   const [flussModus, setFlussModus] = useState<"jahr" | "6m">("jahr");
   const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
@@ -145,7 +149,7 @@ export function DashboardView({
     setLaedt(true);
     setFehler(null);
     try {
-      const [objs, einhs, verts, buchList, offeneBuch, umsaetze] =
+      const [objs, einhs, verts, buchList, offeneBuch, umsaetze, finanz] =
         await Promise.all([
           objekte_liste(),
           einheiten_liste(),
@@ -153,6 +157,7 @@ export function DashboardView({
           buchungen_liste({ zahlungsstatus: "bezahlt" }),
           buchungen_liste({ zahlungsstatus: "offen", buchungsart: "ausgabe" }),
           bankumsaetze_mit_vorschlaegen(null),
+          finanzierungen_uebersicht(getHeuteIso(), null).catch(() => null),
         ]);
       if (seq !== loadSeqRef.current) return;
 
@@ -172,6 +177,7 @@ export function DashboardView({
       setOffeneRechnungen(offeneBuch);
       setAlleUmsaetze(umsaetze);
       setMietkonten(konten);
+      setDarlehenListe(finanz?.darlehen ?? []);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setFehler(
@@ -307,11 +313,34 @@ export function DashboardView({
     [bankStatus.istAktuell, rueckstaende],
   );
 
+  const auslaufendeZinsbindungen = useMemo(() => {
+    const grenzIso = addDaysIso(heuteIso, 366);
+    return darlehenListe
+      .filter((c) => {
+        const zb = c.darlehen.zinsbindung_ende;
+        return (
+          c.darlehen.status === "aktiv" &&
+          Boolean(zb) &&
+          zb! >= heuteIso &&
+          zb! <= grenzIso
+        );
+      })
+      .map((c) => ({
+        calc: c,
+        restTage: Math.max(
+          0,
+          diffDaysInclusive(heuteIso, c.darlehen.zinsbindung_ende!) - 1,
+        ),
+      }))
+      .sort((a, b) => a.restTage - b.restTage);
+  }, [darlehenListe, heuteIso]);
+
   type HandlungsItem =
     | { kind: "bank_veraltet"; key: string }
     | { kind: "rueckstand"; key: string; mk: MietkontoUebersicht }
     | { kind: "rechnung"; key: string; buchung: Buchung }
     | { kind: "nachmieter"; key: string; info: (typeof nachmieterGesucht)[number] }
+    | { kind: "zinsbindung"; key: string; calc: DarlehenBerechnung; restTage: number }
     | { kind: "kaution"; key: string; mk: MietkontoUebersicht }
     | { kind: "bank_offen"; key: string };
 
@@ -329,6 +358,14 @@ export function DashboardView({
     for (const info of nachmieterGesucht) {
       items.push({ kind: "nachmieter", key: `ausl-${info.vertrag.id}`, info });
     }
+    for (const zb of auslaufendeZinsbindungen) {
+      items.push({
+        kind: "zinsbindung",
+        key: `zinsb-${zb.calc.darlehen.id}`,
+        calc: zb.calc,
+        restTage: zb.restTage,
+      });
+    }
     for (const mk of offeneKautionen) {
       items.push({ kind: "kaution", key: `kaut-${mk.vertrag.id}`, mk });
     }
@@ -341,6 +378,7 @@ export function DashboardView({
     angezeigteRueckstaende,
     offeneRechnungen,
     nachmieterGesucht,
+    auslaufendeZinsbindungen,
     offeneKautionen,
     offeneUmsaetze.length,
   ]);
@@ -1037,6 +1075,39 @@ export function DashboardView({
                                       ? onOpenVertrag(info.vertrag.id)
                                       : onNavigate("vertraege")
                                   }
+                                  className="btn-secondary px-2.5 py-1.5 text-xs shrink-0"
+                                >
+                                  Prüfen
+                                </button>
+                              </div>
+                            );
+                          }
+                          if (item.kind === "zinsbindung") {
+                            const d = item.calc.darlehen;
+                            return (
+                              <div
+                                key={item.key}
+                                className="flex items-center justify-between gap-3 px-4 py-3"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="shrink-0 whitespace-nowrap rounded-md bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                      Zinsbindung endet
+                                    </span>
+                                    <span className="truncate text-sm font-medium text-[var(--text-primary)]">
+                                      {d.bezeichnung}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 truncate text-xs text-[var(--text-secondary)] tabular-nums">
+                                    {d.bank} · endet am{" "}
+                                    {formatDatum(d.zinsbindung_ende)} (in{" "}
+                                    {item.restTage}{" "}
+                                    {item.restTage === 1 ? "Tag" : "Tagen"})
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigate("finanzierungen")}
                                   className="btn-secondary px-2.5 py-1.5 text-xs shrink-0"
                                 >
                                   Prüfen

@@ -20,7 +20,13 @@ describe("FontSize Engine", () => {
     expect(getStoredFontSizeMode()).toBe("normal");
   });
 
-  it("setzt data-font-size gezielt ohne Root-rem-Aufblähung", () => {
+  it("setzt data-font-size gezielt für Klein, Standard und Groß", () => {
+    applyFontSize("small");
+    expect(document.documentElement.style.fontSize).toBe("");
+    expect(document.documentElement.getAttribute("data-font-size")).toBe(
+      "small",
+    );
+
     applyFontSize("large");
     expect(document.documentElement.style.fontSize).toBe("");
     expect(document.documentElement.getAttribute("data-font-size")).toBe(

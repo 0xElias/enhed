@@ -133,31 +133,32 @@ pub fn aufloesen_sicherer_medien_pfad(datenordner: &Path, datei_relativ: &str) -
 }
 
 fn medium_aus_zeile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Medium> {
-    let fuer_inserat_int: i64 = r.get(6)?;
-    let ist_titelbild_int: i64 = r.get(7)?;
+    let fuer_inserat_int: i64 = r.get(7)?;
+    let ist_titelbild_int: i64 = r.get(8)?;
     Ok(Medium {
         id: r.get(0)?,
         objekt_id: r.get(1)?,
         einheit_id: r.get(2)?,
         vertrag_id: r.get(3)?,
-        kategorie: r.get(4)?,
-        titel: r.get(5)?,
+        darlehen_id: r.get(4)?,
+        kategorie: r.get(5)?,
+        titel: r.get(6)?,
         fuer_inserat: fuer_inserat_int != 0,
         ist_titelbild: ist_titelbild_int != 0,
-        sortierung: r.get(8)?,
-        gueltig_bis: r.get(9)?,
-        datei_relativ: r.get(10)?,
-        original_dateiname: r.get(11)?,
-        mime_type: r.get(12)?,
-        groesse_bytes: r.get(13)?,
-        sha256: r.get(14)?,
-        erstellt_am: r.get(15)?,
+        sortierung: r.get(9)?,
+        gueltig_bis: r.get(10)?,
+        datei_relativ: r.get(11)?,
+        original_dateiname: r.get(12)?,
+        mime_type: r.get(13)?,
+        groesse_bytes: r.get(14)?,
+        sha256: r.get(15)?,
+        erstellt_am: r.get(16)?,
     })
 }
 
-fn medium_lesen(conn: &Connection, id: i64) -> AppResult<Medium> {
+pub fn medium_lesen(conn: &Connection, id: i64) -> AppResult<Medium> {
     conn.query_row(
-        "SELECT id, objekt_id, einheit_id, vertrag_id, kategorie, titel,
+        "SELECT id, objekt_id, einheit_id, vertrag_id, darlehen_id, kategorie, titel,
                 fuer_inserat, ist_titelbild, sortierung, gueltig_bis,
                 datei_relativ, original_dateiname, mime_type, groesse_bytes,
                 sha256, erstellt_am
@@ -174,6 +175,7 @@ fn titelbild_im_scope_zuruecksetzen(
     objekt_id: Option<i64>,
     einheit_id: Option<i64>,
     vertrag_id: Option<i64>,
+    darlehen_id: Option<i64>,
     ausnahme_id: Option<i64>,
 ) -> AppResult<()> {
     if let Some(eid) = einheit_id {
@@ -200,30 +202,42 @@ fn titelbild_im_scope_zuruecksetzen(
                 params![vid],
             )?;
         }
+    } else if let Some(did) = darlehen_id {
+        if let Some(excl) = ausnahme_id {
+            tx.execute(
+                "UPDATE medien SET ist_titelbild = 0 WHERE darlehen_id = ?1 AND id != ?2",
+                params![did, excl],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE medien SET ist_titelbild = 0 WHERE darlehen_id = ?1",
+                params![did],
+            )?;
+        }
     } else if let Some(oid) = objekt_id {
         if let Some(excl) = ausnahme_id {
             tx.execute(
                 "UPDATE medien SET ist_titelbild = 0
-                 WHERE objekt_id = ?1 AND einheit_id IS NULL AND vertrag_id IS NULL AND id != ?2",
+                 WHERE objekt_id = ?1 AND einheit_id IS NULL AND vertrag_id IS NULL AND darlehen_id IS NULL AND id != ?2",
                 params![oid, excl],
             )?;
         } else {
             tx.execute(
                 "UPDATE medien SET ist_titelbild = 0
-                 WHERE objekt_id = ?1 AND einheit_id IS NULL AND vertrag_id IS NULL",
+                 WHERE objekt_id = ?1 AND einheit_id IS NULL AND vertrag_id IS NULL AND darlehen_id IS NULL",
                 params![oid],
             )?;
         }
     } else if let Some(excl) = ausnahme_id {
         tx.execute(
             "UPDATE medien SET ist_titelbild = 0
-             WHERE objekt_id IS NULL AND einheit_id IS NULL AND vertrag_id IS NULL AND id != ?1",
+             WHERE objekt_id IS NULL AND einheit_id IS NULL AND vertrag_id IS NULL AND darlehen_id IS NULL AND id != ?1",
             params![excl],
         )?;
     } else {
         tx.execute(
             "UPDATE medien SET ist_titelbild = 0
-             WHERE objekt_id IS NULL AND einheit_id IS NULL AND vertrag_id IS NULL",
+             WHERE objekt_id IS NULL AND einheit_id IS NULL AND vertrag_id IS NULL AND darlehen_id IS NULL",
             [],
         )?;
     }
@@ -235,9 +249,10 @@ pub fn medien_auflisten_db(
     objekt_id: Option<i64>,
     einheit_id: Option<i64>,
     vertrag_id: Option<i64>,
+    darlehen_id: Option<i64>,
 ) -> AppResult<Vec<Medium>> {
     let mut stmt = conn.prepare(
-        "SELECT id, objekt_id, einheit_id, vertrag_id, kategorie, titel,
+        "SELECT id, objekt_id, einheit_id, vertrag_id, darlehen_id, kategorie, titel,
                 fuer_inserat, ist_titelbild, sortierung, gueltig_bis,
                 datei_relativ, original_dateiname, mime_type, groesse_bytes,
                 sha256, erstellt_am
@@ -245,10 +260,14 @@ pub fn medien_auflisten_db(
          WHERE (?1 IS NULL OR objekt_id = ?1)
            AND (?2 IS NULL OR einheit_id = ?2)
            AND (?3 IS NULL OR vertrag_id = ?3)
+           AND (?4 IS NULL OR darlehen_id = ?4)
          ORDER BY sortierung ASC, id ASC",
     )?;
     let liste = stmt
-        .query_map(params![objekt_id, einheit_id, vertrag_id], medium_aus_zeile)?
+        .query_map(
+            params![objekt_id, einheit_id, vertrag_id, darlehen_id],
+            medium_aus_zeile,
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(liste)
 }
@@ -352,6 +371,19 @@ pub fn medium_hinzufuegen_db(
         }
     }
 
+    if let Some(did) = input.darlehen_id {
+        let existiert: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM darlehen WHERE id = ?1",
+                params![did],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existiert.is_none() {
+            return Err(AppError::NichtGefunden(format!("Darlehen ID {}", did)));
+        }
+    }
+
     let objekt_slug = if let Some(oid) = effektive_objekt_id {
         let bez: Option<String> = conn
             .query_row(
@@ -364,6 +396,8 @@ pub fn medium_hinzufuegen_db(
             Some(b) => normalisiere_ascii_slug(&b),
             None => return Err(AppError::NichtGefunden(format!("Objekt ID {}", oid))),
         }
+    } else if let Some(did) = input.darlehen_id {
+        format!("darlehen-{}", did)
     } else {
         "allgemein".to_string()
     };
@@ -431,6 +465,7 @@ pub fn medium_hinzufuegen_db(
                 effektive_objekt_id,
                 input.einheit_id,
                 input.vertrag_id,
+                input.darlehen_id,
                 None,
             )?;
         }
@@ -438,21 +473,23 @@ pub fn medium_hinzufuegen_db(
         let naechste_sortierung: i32 = tx.query_row(
             "SELECT COALESCE(MAX(sortierung), 0) + 1 FROM medien
              WHERE (?1 IS NULL OR objekt_id = ?1)
-               AND (?2 IS NULL OR einheit_id = ?2)",
-            params![effektive_objekt_id, input.einheit_id],
+               AND (?2 IS NULL OR einheit_id = ?2)
+               AND (?3 IS NULL OR darlehen_id = ?3)",
+            params![effektive_objekt_id, input.einheit_id, input.darlehen_id],
             |r| r.get(0),
         )?;
 
         tx.execute(
             "INSERT INTO medien (
-                objekt_id, einheit_id, vertrag_id, kategorie, titel,
+                objekt_id, einheit_id, vertrag_id, darlehen_id, kategorie, titel,
                 fuer_inserat, ist_titelbild, sortierung, gueltig_bis,
                 datei_relativ, original_dateiname, mime_type, groesse_bytes, sha256
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 effektive_objekt_id,
                 input.einheit_id,
                 input.vertrag_id,
+                input.darlehen_id,
                 kategorie,
                 titel,
                 if fuer_inserat { 1 } else { 0 },
@@ -521,6 +558,7 @@ pub fn medium_aktualisieren_db(
             aktuell.objekt_id,
             aktuell.einheit_id,
             aktuell.vertrag_id,
+            aktuell.darlehen_id,
             Some(id),
         )?;
     }
@@ -591,8 +629,11 @@ pub fn medien_auflisten(
     objekt_id: Option<i64>,
     einheit_id: Option<i64>,
     vertrag_id: Option<i64>,
+    darlehen_id: Option<i64>,
 ) -> AppResult<Vec<Medium>> {
-    state.with_conn(|conn| medien_auflisten_db(conn, objekt_id, einheit_id, vertrag_id))
+    state.with_conn(|conn| {
+        medien_auflisten_db(conn, objekt_id, einheit_id, vertrag_id, darlehen_id)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -678,6 +719,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: Some(e1),
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "grundriss_original".into(),
                 titel: Some("Bauplan 1974".into()),
                 fuer_inserat: Some(true),
@@ -722,6 +764,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: Some(e1),
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "foto".into(),
                 titel: Some("Wohnzimmer".into()),
                 fuer_inserat: Some(true),
@@ -744,6 +787,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: Some(e2),
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "foto".into(),
                 titel: Some("OG Küche".into()),
                 fuer_inserat: Some(true),
@@ -767,6 +811,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: Some(e1),
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "foto".into(),
                 titel: Some("Balkon".into()),
                 fuer_inserat: Some(true),
@@ -804,6 +849,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: None,
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "sonstiges".into(),
                 titel: Some("Programm".into()),
                 fuer_inserat: None,
@@ -825,6 +871,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: None,
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "foto".into(),
                 titel: None,
                 fuer_inserat: None,
@@ -850,6 +897,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: None,
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "energieausweis".into(),
                 titel: Some("Zu groß".into()),
                 fuer_inserat: None,
@@ -879,6 +927,7 @@ mod tests {
                 objekt_id: Some(oid),
                 einheit_id: None,
                 vertrag_id: None,
+                darlehen_id: None,
                 kategorie: "energieausweis".into(),
                 titel: Some("Energieausweis 2024".into()),
                 fuer_inserat: Some(false),

@@ -57,6 +57,7 @@ import {
   vertraege_liste,
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { InseratModal } from "./InseratModal";
 import { MedienAkte } from "./MedienAkte";
 import { useEscapeKey } from "../lib/useEscapeKey";
 
@@ -78,7 +79,7 @@ const LETZTER_MONAT_SCHRAFFUR_STYLE: React.CSSProperties = {
 };
 
 const VERWALTEN_GRID_COLS =
-  "grid grid-cols-[minmax(190px,1.25fr)_minmax(220px,1.55fr)_96px_minmax(210px,1.2fr)_212px] items-center gap-x-4 min-w-[1000px]";
+  "grid grid-cols-[minmax(11rem,1.25fr)_minmax(13rem,1.5fr)_6.5rem_minmax(12rem,1.15fr)_minmax(19rem,max-content)] items-center gap-x-4 min-w-[66rem]";
 
 const PRESET_OPTIONEN: { id: ZeitstrahlPreset; label: string }[] = [
   { id: "pm12", label: "± 12 Monate" },
@@ -382,7 +383,7 @@ function BelegungsZeitstrahl({
     <div className="bg-[var(--bg-surface)]">
       {/* Zeitstrahl-Raster über volle Breite */}
       <div className="overflow-x-auto">
-        <div className="min-w-[700px] w-full">
+        <div className="min-w-[44rem] w-full">
           {/* Skalen-Kopf */}
           <div className="flex border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
             <div className="w-52 sm:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2 flex flex-col justify-end">
@@ -788,6 +789,10 @@ export function ObjekteView({
   const [akteTarget, setAkteTarget] = useState<{
     objekt: Objekt;
     einheit?: Einheit | null;
+  } | null>(null);
+  const [inseratTarget, setInseratTarget] = useState<{
+    objekt: Objekt;
+    einheit: Einheit;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1561,7 +1566,7 @@ export function ObjekteView({
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
-                    <div className="min-w-[1000px]">
+                    <div className="min-w-[66rem]">
                       <div
                         className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
                       >
@@ -1723,6 +1728,15 @@ export function ObjekteView({
                                 </button>
                               </div>
                               <div className="text-right space-x-1.5 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setInseratTarget({ objekt: obj, einheit: einh })
+                                  }
+                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)]/50 transition-colors"
+                                >
+                                  Inserat vorbereiten
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -2307,6 +2321,15 @@ export function ObjekteView({
           einheit={akteTarget.einheit ?? null}
           onClose={() => setAkteTarget(null)}
           onChanged={() => void loadAll()}
+        />
+      )}
+
+      {inseratTarget && (
+        <InseratModal
+          open
+          objekt={inseratTarget.objekt}
+          einheit={inseratTarget.einheit}
+          onClose={() => setInseratTarget(null)}
         />
       )}
 

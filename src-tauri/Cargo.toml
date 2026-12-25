@@ -1,6 +1,6 @@
 [package]
 name = "enhed"
-version = "0.1.2"
+version = "0.2.0"
 description = "Enhed — Lokale Vermietungsverwaltung für private Kleinvermieter"
 authors = ["Enhed"]
 license = "MIT"
@@ -33,6 +33,7 @@ csv = "1.3"
 qrcode = "0.14"
 base64 = "0.22"
 thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

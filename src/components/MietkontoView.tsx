@@ -372,7 +372,7 @@ export function MietkontoView({
       ) : (
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-6 items-stretch">
           {/* Linke Vertragsliste */}
-          <aside className="w-full lg:w-[320px] xl:w-[348px] shrink-0 flex flex-col min-h-0 gap-3">
+          <aside className="w-full lg:w-80 xl:w-[22rem] shrink-0 flex flex-col min-h-0 gap-3">
             <div className="flex items-baseline justify-between gap-2 text-xs text-[var(--text-secondary)] tabular-nums shrink-0">
               <span>
                 <strong className="text-[var(--text-primary)]">

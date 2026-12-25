@@ -1,18 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatAbweichungZehntel,
   formatCent,
   formatCentInput,
   formatDateigroesse,
   formatDatum,
   formatIban,
   formatIbanInput,
+  formatTausendstel,
   formatTelefonDeutsch,
   formatWohnflaeche,
   formatZimmerzahl,
+  formatZinssatzBp,
+  formatZinssatzInput,
   isValidIban,
   parseEuroToCent,
+  parseTausendstel,
   parseWohnflaecheToHundertstel,
   parseZimmerzahlToZehntel,
+  parseZinssatzToBp,
   pruefeIban,
 } from "./format";
 
@@ -66,6 +72,40 @@ describe("Wohnfläche, Datum & IBAN", () => {
     expect(parseZimmerzahlToZehntel("-1")).toBeNull();
     expect(formatDateigroesse(512)).toBe("512 B");
     expect(formatDateigroesse(2048)).toBe("2 KB");
+  });
+
+  it("formatiert und parst Zinssätze in Basispunkten ohne Float-Ungenauigkeit", () => {
+    expect(formatZinssatzBp(345)).toBe("3,45 %");
+    expect(formatZinssatzBp(0)).toBe("0,00 %");
+    expect(formatZinssatzBp(1250)).toBe("12,50 %");
+    expect(formatZinssatzInput(345)).toBe("3,45");
+    expect(parseZinssatzToBp("3,45 %")).toBe(345);
+    expect(parseZinssatzToBp("3.45")).toBe(345);
+    expect(parseZinssatzToBp("4")).toBe(400);
+    expect(parseZinssatzToBp("0,00")).toBe(0);
+    expect(parseZinssatzToBp("-1,25")).toBeNull();
+    expect(parseZinssatzToBp("3,456")).toBeNull();
+    expect(parseZinssatzToBp("")).toBeNull();
+  });
+
+  it("formatiert und parst Tausendstel-Zählerstände sowie Zehntel-Prozent-Abweichungen ohne Floats", () => {
+    expect(formatTausendstel(0)).toBe("0,000");
+    expect(formatTausendstel(123450)).toBe("123,450");
+    expect(formatTausendstel(1234500)).toBe("1.234,500");
+    expect(formatTausendstel(-500)).toBe("-0,500");
+
+    expect(parseTausendstel("123,45")).toBe(123450);
+    expect(parseTausendstel("123,456")).toBe(123456);
+    expect(parseTausendstel("1.234,5")).toBe(1234500);
+    expect(parseTausendstel("42")).toBe(42000);
+    expect(parseTausendstel("0,001")).toBe(1);
+    expect(parseTausendstel("12,3456")).toBeNull();
+    expect(parseTausendstel("-5")).toBeNull();
+    expect(parseTausendstel("")).toBeNull();
+
+    expect(formatAbweichungZehntel(125)).toBe("+12,5 %");
+    expect(formatAbweichungZehntel(-80)).toBe("-8,0 %");
+    expect(formatAbweichungZehntel(0)).toBe("0,0 %");
   });
 
   it("formatiert ISO-Daten deutsch", () => {

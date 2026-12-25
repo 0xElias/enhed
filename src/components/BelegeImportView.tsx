@@ -30,7 +30,7 @@ export function BelegeImportView({
         </div>
 
         <div
-          className="flex items-center gap-6 border-b border-[var(--border-hairline)]"
+          className="flex flex-wrap items-center gap-x-6 gap-y-1 border-b border-[var(--border-hairline)]"
           role="tablist"
           aria-label="Belege und Import"
         >

@@ -387,6 +387,7 @@ export interface Medium {
   objekt_id: number | null;
   einheit_id: number | null;
   vertrag_id: number | null;
+  darlehen_id?: number | null;
   kategorie: MedienKategorie;
   titel: string;
   fuer_inserat: boolean;
@@ -405,6 +406,7 @@ export interface MediumHinzufuegenInput {
   objekt_id?: number | null;
   einheit_id?: number | null;
   vertrag_id?: number | null;
+  darlehen_id?: number | null;
   kategorie: MedienKategorie;
   titel?: string | null;
   fuer_inserat?: boolean | null;
@@ -552,10 +554,13 @@ export type AppSeite =
   | "mietkonto"
   | "belege_import"
   | "buchungen"
-  | "anlage_v"
+  | "finanzierungen"
+  | "abschluss"
   | "einstellungen";
 
 export type BelegeImportTab = "belege" | "bankimport";
+
+export type AbschlussTab = "steuer" | "nk" | "zaehler";
 
 export interface AnlageVBuchungPosten {
   buchung_id: number;
@@ -608,7 +613,12 @@ export interface AnlageVParagraph35aEintrag {
 }
 
 export interface AnlageVPruefHinweis {
-  kategorie: "offene_buchung" | "fehlende_kostenart" | "zehn_tage_regel" | "fehlendes_objekt";
+  kategorie:
+    | "offene_buchung"
+    | "fehlende_kostenart"
+    | "zehn_tage_regel"
+    | "fehlendes_objekt"
+    | "zinsabgleich";
   schweregrad: "warnung" | "hinweis";
   titel: string;
   beschreibung: string;
@@ -634,4 +644,391 @@ export interface AnlageVAuswertung {
   paragraph_35a_eintraege: AnlageVParagraph35aEintrag[];
   pruef_hinweise: AnlageVPruefHinweis[];
   afa_hinweis: string;
+}
+
+export interface InseratExportInput {
+  einheit_id: number;
+  ziel_ordner: string;
+  inseratstext: string;
+  medien_ids: number[];
+}
+
+export interface InseratExportErgebnis {
+  export_ordner: string;
+  text_datei: string;
+  exportierte_medien: string[];
+  uebersprungene_medien: number;
+}
+
+// ---- Finanzierungen & Darlehen ----
+
+export type DarlehenTyp = "annuitaet" | "endfaellig" | "bauspar" | "privat";
+export type Zahlungsrhythmus = "monatlich" | "quartalsweise";
+export type DarlehenStatus = "aktiv" | "abgeloest";
+
+export interface DarlehenObjektAnteil {
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  anteil_prozent: number;
+}
+
+export interface DarlehenObjektAnteilInput {
+  objekt_id: number;
+  anteil_prozent: number;
+}
+
+export interface DarlehenStand {
+  id: number;
+  darlehen_id: number;
+  stichtag: string;
+  restschuld_cent: number;
+  zinsen_jahr_cent: number;
+  tilgung_jahr_cent: number;
+  notiz: string | null;
+}
+
+export interface DarlehenStandInput {
+  darlehen_id: number;
+  stichtag: string;
+  restschuld_cent: number;
+  zinsen_jahr_cent: number;
+  tilgung_jahr_cent: number;
+  notiz: string | null;
+}
+
+export interface Darlehen {
+  id: number;
+  bezeichnung: string;
+  bank: string;
+  darlehensnummer: string | null;
+  typ: DarlehenTyp;
+  ursprungsbetrag_cent: number;
+  zinssatz_bp: number;
+  rate_cent: number;
+  zahlungsrhythmus: Zahlungsrhythmus;
+  stichtag: string;
+  restschuld_stichtag_cent: number;
+  zinsbindung_ende: string | null;
+  sondertilgung_jahr_cent: number;
+  verwendungszweck: string | null;
+  status: DarlehenStatus;
+  notizen: string | null;
+  objekte: DarlehenObjektAnteil[];
+  staende: DarlehenStand[];
+}
+
+export interface DarlehenInput {
+  bezeichnung: string;
+  bank: string;
+  darlehensnummer: string | null;
+  typ: DarlehenTyp;
+  ursprungsbetrag_cent: number;
+  zinssatz_bp: number;
+  rate_cent: number;
+  zahlungsrhythmus: Zahlungsrhythmus;
+  stichtag: string;
+  restschuld_stichtag_cent: number;
+  zinsbindung_ende: string | null;
+  sondertilgung_jahr_cent: number;
+  verwendungszweck: string | null;
+  status: DarlehenStatus;
+  notizen: string | null;
+  objekte: DarlehenObjektAnteilInput[];
+}
+
+export interface TilgungsplanJahr {
+  jahr: number;
+  anfangsschuld_cent: number;
+  zinsen_cent: number;
+  tilgung_cent: number;
+  sondertilgung_cent: number;
+  restschuld_ende_cent: number;
+}
+
+export interface DarlehenBerechnung {
+  darlehen: Darlehen;
+  basis_stichtag: string;
+  basis_restschuld_cent: number;
+  aktuelle_restschuld_cent: number;
+  aktueller_monat_zins_cent: number;
+  aktueller_monat_tilgung_cent: number;
+  monatliche_rate_cent: number;
+  restschuld_zinsbindung_ende_cent: number | null;
+  getilgt_prozent_bp: number;
+  tilgungsplan: TilgungsplanJahr[];
+}
+
+export interface RestschuldVerlaufPunkt {
+  jahr: number;
+  datum: string;
+  gesamt_restschuld_cent: number;
+}
+
+export interface FinanzierungenUebersicht {
+  stichtag: string;
+  gesamt_restschuld_cent: number;
+  monatliche_belastung_cent: number;
+  monatliche_zinsen_cent: number;
+  monatliche_tilgung_cent: number;
+  naechste_zinsbindung: string | null;
+  naechstes_darlehen_bezeichnung: string | null;
+  darlehen: DarlehenBerechnung[];
+  verlauf: RestschuldVerlaufPunkt[];
+}
+
+// ---- Zähler & Verbräuche (Phase 3) ----
+
+export type ZaehlerArt =
+  | "kaltwasser"
+  | "warmwasser"
+  | "heizung"
+  | "strom_allgemein"
+  | "gas"
+  | "sonstiges";
+
+export type ZaehlerEinheitLabel = "m³" | "kWh" | "Einheiten";
+
+export type ZaehlerAnlass =
+  | "jahresablesung"
+  | "einzug"
+  | "auszug"
+  | "zaehlerwechsel"
+  | "zwischenstand";
+
+export interface Zaehler {
+  id: number;
+  objekt_id: number;
+  einheit_id: number | null;
+  art: ZaehlerArt;
+  zaehlernummer: string;
+  bezeichnung: string;
+  einheit_label: ZaehlerEinheitLabel;
+  eichfrist_bis: string | null;
+  aktiv: boolean;
+  ersetzt_durch_id: number | null;
+}
+
+export interface ZaehlerInput {
+  objekt_id: number;
+  einheit_id: number | null;
+  art: ZaehlerArt;
+  zaehlernummer: string;
+  bezeichnung: string;
+  einheit_label: ZaehlerEinheitLabel;
+  eichfrist_bis: string | null;
+  aktiv: boolean;
+}
+
+export interface Zaehlerstand {
+  id: number;
+  zaehler_id: number;
+  datum: string; // YYYY-MM-DD
+  stand_tausendstel: number;
+  anlass: ZaehlerAnlass;
+  notiz: string | null;
+}
+
+export interface ZaehlerstandInput {
+  zaehler_id: number;
+  datum: string;
+  stand_tausendstel: number;
+  anlass: ZaehlerAnlass;
+  notiz: string | null;
+}
+
+export interface ZaehlerstandSpeichernErgebnis {
+  stand: Zaehlerstand;
+  warnung_ruecklaeufig: string | null;
+}
+
+export interface ZaehlerWechselnInput {
+  alter_zaehler_id: number;
+  wechsel_datum: string;
+  endstand_alt_tausendstel: number;
+  neue_zaehlernummer: string;
+  neue_bezeichnung: string;
+  neue_eichfrist_bis: string | null;
+  anfangsstand_neu_tausendstel: number;
+  notiz: string | null;
+}
+
+export interface ZaehlerWechselnErgebnis {
+  alter_zaehler: Zaehler;
+  neuer_zaehler: Zaehler;
+}
+
+export interface ZaehlerStapelEintragInput {
+  zaehler_id: number;
+  stand_tausendstel: number;
+  notiz: string | null;
+}
+
+export interface ZaehlerStapelInput {
+  objekt_id: number;
+  datum: string;
+  anlass: ZaehlerAnlass;
+  eintraege: ZaehlerStapelEintragInput[];
+}
+
+export interface ZaehlerStapelErgebnis {
+  gespeichert: number;
+  warnungen: string[];
+}
+
+export interface ZaehlerVerbrauchZeile {
+  zaehler_id: number;
+  objekt_id: number;
+  einheit_id: number | null;
+  einheit_bezeichnung: string | null;
+  art: ZaehlerArt;
+  zaehlernummer: string;
+  bezeichnung: string;
+  einheit_label: ZaehlerEinheitLabel;
+  eichfrist_bis: string | null;
+  aktiv: boolean;
+  ersetzt_durch_id: number | null;
+  verbrauch_aktuell_tausendstel: number | null;
+  verbrauch_vorjahr_tausendstel: number | null;
+  abweichung_prozent_zehntel: number | null;
+  letzter_stand: Zaehlerstand | null;
+}
+
+export interface ZaehlerVerbrauchUebersicht {
+  objekt_id: number | null;
+  jahr: number;
+  vorjahr: number;
+  zeilen: ZaehlerVerbrauchZeile[];
+}
+
+// ---- Nebenkostenabrechnung (Phase 4) ----
+
+export type NkSchluesselTyp =
+  | "flaeche"
+  | "personen_tage"
+  | "einheiten"
+  | "verbrauch_zaehler"
+  | "direkt"
+  | "nicht_umlagefaehig";
+
+export interface NkUmlageschluessel {
+  id: number | null;
+  objekt_id: number;
+  kostenart: KostenartSchluessel;
+  kostenart_bezeichnung: string;
+  umlagefaehig_standard: boolean;
+  betrkv_nr: string | null;
+  schluessel: NkSchluesselTyp;
+  zaehler_art: ZaehlerArt | null;
+}
+
+export interface NkUmlageschluesselInput {
+  objekt_id: number;
+  kostenart: KostenartSchluessel;
+  schluessel: NkSchluesselTyp;
+  zaehler_art: ZaehlerArt | null;
+}
+
+export interface NkDirektzuordnung {
+  id: number | null;
+  objekt_id: number;
+  zeitraum_von: string;
+  zeitraum_bis: string;
+  kostenart: KostenartSchluessel;
+  einheit_id: number;
+  betrag_cent: number;
+  notiz: string | null;
+}
+
+export interface NkDirektzuordnungInput {
+  objekt_id: number;
+  zeitraum_von: string;
+  zeitraum_bis: string;
+  kostenart: KostenartSchluessel;
+  einheit_id: number;
+  betrag_cent: number;
+  notiz: string | null;
+}
+
+export interface NkPruefHinweis {
+  schweregrad: "warnung" | "hinweis";
+  titel: string;
+  beschreibung: string;
+  buchung_id: number | null;
+}
+
+export interface NkKostenartErgebnis {
+  kostenart: KostenartSchluessel;
+  kostenart_bezeichnung: string;
+  schluessel: NkSchluesselTyp;
+  zaehler_art: ZaehlerArt | null;
+  gesamt_kosten_cent: number;
+  umlagefaehig_an_mieter_cent: number;
+  vermieter_anteil_cent: number;
+  anzahl_buchungen: number;
+}
+
+export interface NkMieterKostenPosition {
+  kostenart: KostenartSchluessel;
+  kostenart_bezeichnung: string;
+  schluessel: NkSchluesselTyp;
+  gesamtkosten_cent: number;
+  verteilungsbasis_label: string;
+  einheit_anteil_label: string;
+  anteil_einheit_cent: number;
+  zeitanteil_tage: number;
+  periode_tage: number;
+  mieter_betrag_cent: number;
+  lohnanteil_35a_cent: number;
+}
+
+export interface NkMieterAbrechnung {
+  vertrag_id: number;
+  einheit_id: number;
+  einheit_bezeichnung: string;
+  mietername: string;
+  mitmieter: string | null;
+  zeitraum_von: string;
+  zeitraum_bis: string;
+  aktive_tage: number;
+  periode_tage: number;
+  wohnflaeche_hundertstel: number;
+  summe_kosten_cent: number;
+  vorauszahlungen_cent: number;
+  saldo_cent: number;
+  lohnanteil_35a_cent: number;
+  bereits_abgeschlossen: boolean;
+  buchung_id_mietkonto: number | null;
+  positionen: NkMieterKostenPosition[];
+}
+
+export interface NkAbrechnungStatusInfo {
+  id: number | null;
+  status: "entwurf" | "abgeschlossen";
+  abgeschlossen_am: string | null;
+}
+
+export interface NkAbrechnungErgebnis {
+  objekt_id: number;
+  objekt_bezeichnung: string;
+  objekt_adresse: string;
+  zeitraum_von: string;
+  zeitraum_bis: string;
+  periode_tage: number;
+  gesamt_flaeche_hundertstel: number;
+  gesamt_objektkosten_cent: number;
+  summe_umlagefaehig_mieter_cent: number;
+  summe_vermieter_anteil_cent: number;
+  summe_vorauszahlungen_cent: number;
+  summe_saldo_cent: number;
+  summe_35a_mieter_cent: number;
+  status: NkAbrechnungStatusInfo;
+  kostenarten: NkKostenartErgebnis[];
+  mieter_abrechnungen: NkMieterAbrechnung[];
+  pruef_hinweise: NkPruefHinweis[];
+}
+
+export interface NkAbschliessenErgebnis {
+  abrechnung_status: NkAbrechnungStatusInfo;
+  erzeugte_buchungen: number;
+  aktualisierte_buchungen: number;
 }

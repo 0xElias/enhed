@@ -1,7 +1,7 @@
 {
   "name": "enhed",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Enhed — Schlanke Open-Source-Desktop-Anwendung für private Kleinvermieter",
   "license": "MIT",
   "type": "module",

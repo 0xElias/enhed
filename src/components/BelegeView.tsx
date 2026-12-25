@@ -829,7 +829,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Datum</span>
                         {datumFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {datumFilterCount}
                           </span>
                         )}
@@ -857,7 +857,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Aussteller</span>
                         {ausstellerFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {ausstellerFilterCount}
                           </span>
                         )}
@@ -885,7 +885,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Objekt / Einheit</span>
                         {objektEinheitFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {objektEinheitFilterCount}
                           </span>
                         )}
@@ -912,7 +912,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Datei / Typ</span>
                         {dateiFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {dateiFilterCount}
                           </span>
                         )}
@@ -939,7 +939,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Buchungen / Status</span>
                         {statusFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {statusFilterCount}
                           </span>
                         )}
@@ -966,7 +966,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                       >
                         <span>Summe</span>
                         {summeFilterCount > 0 && (
-                          <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                             {summeFilterCount}
                           </span>
                         )}
@@ -1027,7 +1027,7 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                             {formatDatum(z.datumIso)}
                           </td>
                           <td className="py-3 px-3 text-sm font-medium text-[var(--text-primary)]">
-                            <div className="max-w-[220px] truncate" title={z.ausstellerLabel}>
+                            <div className="max-w-[14rem] truncate" title={z.ausstellerLabel}>
                               {z.ausstellerLabel}
                             </div>
                           </td>
@@ -1039,16 +1039,16 @@ export function BelegeView({ embedded = false }: BelegeViewProps) {
                               {z.einheitLabel}
                             </div>
                           </td>
-                          <td className="py-3 px-3 min-w-[200px]">
+                          <td className="py-3 px-3 min-w-[12.5rem]">
                             <div className="flex items-center gap-2">
-                              <span className="font-medium text-[var(--text-primary)] truncate max-w-[230px]" title={z.beleg.original_dateiname}>
+                              <span className="font-medium text-[var(--text-primary)] truncate max-w-[15rem]" title={z.beleg.original_dateiname}>
                                 {z.beleg.original_dateiname}
                               </span>
                               <span className="shrink-0 rounded bg-[var(--bg-subtle)] border border-[var(--border-hairline)] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
                                 {z.dateiTyp === "pdf" ? "PDF" : "Bild"}
                               </span>
                             </div>
-                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)] truncate max-w-[280px]" title={`${z.beleg.relativer_pfad} · SHA-256: ${z.beleg.sha256}`}>
+                            <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)] truncate max-w-[18rem]" title={`${z.beleg.relativer_pfad} · SHA-256: ${z.beleg.sha256}`}>
                               {z.beleg.relativer_pfad} · {z.beleg.sha256.slice(0, 8)}…
                             </div>
                           </td>

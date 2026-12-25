@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, ShieldAlert } from "lucide-react";
 import type {
+  AbschlussTab,
   AppSeite,
   BelegeImportTab,
   DatenordnerStatus,
@@ -34,7 +35,8 @@ import { VertraegeView } from "./components/VertraegeView";
 import { MietkontoView } from "./components/MietkontoView";
 import { BelegeImportView } from "./components/BelegeImportView";
 import { BuchungenView } from "./components/BuchungenView";
-import { AnlageVView } from "./components/AnlageVView";
+import { FinanzierungenView } from "./components/FinanzierungenView";
+import { AbschlussView } from "./components/AbschlussView";
 
 const SEITEN_TITEL: Record<AppSeite, string> = {
   dashboard: "Übersicht",
@@ -43,7 +45,8 @@ const SEITEN_TITEL: Record<AppSeite, string> = {
   mietkonto: "Mietkonto",
   belege_import: "Belege & Import",
   buchungen: "Buchungen",
-  anlage_v: "Steuer (Anlage V)",
+  finanzierungen: "Finanzierungen",
+  abschluss: "Abschluss & Steuer",
   einstellungen: "Einstellungen",
 };
 
@@ -53,6 +56,8 @@ export function App() {
   const aktiveSeite = history[historyIdx] ?? "dashboard";
   const [belegeImportTab, setBelegeImportTab] =
     useState<BelegeImportTab>("belege");
+  const [abschlussTab, setAbschlussTab] = useState<AbschlussTab>("steuer");
+  const [focusBuchungId, setFocusBuchungId] = useState<number | null>(null);
   const [focusVertragId, setFocusVertragId] = useState<number | null>(null);
   const [prefillVertragEinheitId, setPrefillVertragEinheitId] = useState<
     number | null
@@ -381,8 +386,24 @@ export function App() {
             onTabChange={setBelegeImportTab}
           />
         )}
-        {aktiveSeite === "buchungen" && <BuchungenView />}
-        {aktiveSeite === "anlage_v" && <AnlageVView />}
+        {aktiveSeite === "buchungen" && (
+          <BuchungenView
+            focusBuchungId={focusBuchungId}
+            onFocusBuchungHandled={() => setFocusBuchungId(null)}
+          />
+        )}
+        {aktiveSeite === "finanzierungen" && <FinanzierungenView />}
+        {aktiveSeite === "abschluss" && (
+          <AbschlussView
+            activeTab={abschlussTab}
+            onTabChange={setAbschlussTab}
+            onOpenBuchung={(id) => {
+              setFocusBuchungId(id);
+              setAktiveSeite("buchungen");
+            }}
+            onOpenFinanzierungen={() => setAktiveSeite("finanzierungen")}
+          />
+        )}
         {aktiveSeite === "einstellungen" && (
           <SettingsView
             status={status}

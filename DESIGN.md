@@ -37,7 +37,20 @@ Jede Hauptansicht beginnt mit demselben ruhigen Seitenkopf:
 - **Warn- und Fehlerfarben:** Amber und Rose werden streng nur für echten Handlungsbedarf (offene Rechnungen, Mietrückstände, fehlende Nachmieter, Fehlerhinweise) eingesetzt.
 - **Verbotene Muster:** Keine `border-l-4` / `border-l-2`-Streifen auf Karten, keine dekorativen farbigen Icons neben Überschriften, keine `teal-*`- oder `slate-*`-Standardflächen, keine `window.confirm/alert/prompt`-Aufrufe.
 
-## 6. Fensterrahmen & Naming
+## 6. Navigation, Underline-Tabs & Visualisierungen
+
+- **Flache Seitenleiste ohne Gruppen-Überschriften:** Die Hauptnavigation listet oben die operativen Ansichten (`Übersicht`, `Objekte & Einheiten`, `Verträge`, `Mietkonto`, `Belege & Import`, `Buchungen`, `Finanzierungen`), getrennt durch einen dezenten Hairline-Trenner (`my-2 border-t border-[var(--border-hairline)]`) gefolgt von `Abschluss & Steuer`. Am unteren Rand sitzt fest `Einstellungen`.
+- **Flache Underline-Tabs (`BelegeImportView`, `ObjekteView`, `AbschlussView`):** Unteransichten (z. B. `Steuer (Anlage V)` unter `Abschluss & Steuer`) werden über einheitliche Underline-Tabs direkt unter dem Seitenkopf umgeschaltet (`border-b border-[var(--border-hairline)]`, aktiver Tab mit `border-b-2 border-[var(--accent)] text-[var(--accent-text)]`). Eingebettete Teilansichten verzichten auf ein zweites `h1`.
+- **Ruhige SVG/CSS-Visualisierungen (`DashboardView`, `AnlageVView`, `FinanzierungenView`):** Kennzahlen-Diagramme (Zahlungsfluss, Einnahmen/Werbungskosten-Vergleich, gestapelte Kostenverteilung, Restschuld-Verlauf) werden ohne externe Chart-Bibliotheken direkt in reinem SVG/CSS mit ganzzahligen Werten (`tabular-nums`) und der Marken-Palette (`--chart-income`, `--chart-expense`, `--chart-owner`, `--accent`) umgesetzt.
+
+## 7. Fensterrahmen & Naming
 
 - **Nahtlose Titelleiste:** Eigene 36-px-Titelleiste (`decorations: false`) in `--bg-sidebar` mit Sidebar-Toggle, Zurück-/Vorwärts-Navigation, `data-tauri-drag-region` und eigenen Fenstersteuerungs-Buttons.
 - **Produktname & Version:** Die Anwendung heißt schlicht **Enhed** — ohne Zusätze wie „Private Vermietungsverwaltung“ oder interne Entwicklungsstufen („Stufe 1“). Versionsangaben werden dynamisch über `getAppVersion()` bezogen.
+
+## 8. Skalierung, proportionale Breiten & Scroll-Disziplin
+
+- **Root-Schriftgrößen-Skalierung:** Die Textgrößen *Klein / Standard / Groß* skalieren zentral über `html[data-font-size="..."]` (`14.5px` / `16px` / `18px`), sodass sämtliche Tailwind-`rem`-Klassen (Schriften, Paddings, Gaps, Spaltenbreiten, Icons) harmonisch mitwachsen. Navigationen und Fließtexte verwenden keine starren `px`-Schriftgrößen.
+- **Proportionale Breiten:** Seitenleisten, Unter-Navigationen, Formular-Labels, Filter-Inputs und Modal-Breiten nutzen ausschließlich **`rem`-basierte Breiten** (Tailwind-Skala, `w-max min-w-[13rem]` oder `minmax(…rem, max-content)`), niemals starre `px`-Werte wie `w-[224px]` oder `grid-cols-[204px_1fr]`.
+- **Scroll-Verbot auf Navigationen:** `overflow-x-auto` ist ausschließlich für explizit breite Datentabellen (`Buchungen`, `Belege`, `BankImport`, `AnlageV`-Details, `Tilgungsplan`, `Mietkonto`-Monatstabelle, `NkAbrechnung`-Tabellen, `Zaehler`-Historie) und die Belegungs-Zeitleiste erlaubt — **niemals** für Sidebars, Sub-Navs, Seitenköpfe oder Formulare.
+- **Kein Layout-Überlauf:** Alle Content-Spalten nutzen `min-w-0` bzw. `minmax(0, 1fr)`; Button-, Tab-, Filter- und Badge-Leisten nutzen `flex-wrap`, damit bei großer Schrift und `minWidth: 1024` nichts abgeschnitten wird.

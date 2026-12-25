@@ -385,3 +385,118 @@ export function formatDateigroesse(bytes: number): string {
   const rest = zehntelMb % 10;
   return rest === 0 ? `${ganz} MB` : `${ganz},${rest} MB`;
 }
+
+/**
+ * Formatiert Basispunkte als deutschen Prozentsatz (z. B. 345 -> "3,45 %") rein ganzzahlig.
+ */
+export function formatZinssatzBp(bp: number): string {
+  if (!Number.isFinite(bp)) return "0,00 %";
+  const val = Math.trunc(bp);
+  const negativ = val < 0;
+  const abs = Math.abs(val);
+  const ganz = Math.floor(abs / 100);
+  const rest = String(abs % 100).padStart(2, "0");
+  return `${negativ ? "-" : ""}${ganz},${rest} %`;
+}
+
+/**
+ * Formatiert Basispunkte für Texteingabefelder ohne Prozentzeichen (z. B. 345 -> "3,45").
+ */
+export function formatZinssatzInput(bp: number): string {
+  if (!Number.isFinite(bp) || bp < 0) return "0,00";
+  const val = Math.trunc(bp);
+  const ganz = Math.floor(val / 100);
+  const rest = String(val % 100).padStart(2, "0");
+  return `${ganz},${rest}`;
+}
+
+/**
+ * Parst einen Zinssatz (z. B. "3,45 %", "3.45", "4") exakt in Basispunkte (Integer) ohne Floats.
+ */
+export function parseZinssatzToBp(eingabe: string): number | null {
+  const cleaned = eingabe.replace(/%/g, "").trim();
+  const parsed = parseEuroToCent(cleaned);
+  if (parsed === null || parsed < 0) return null;
+  return parsed;
+}
+
+/**
+ * Formatiert Tausendstel-Einheiten (z. B. Zählerstände/Verbräuche) rein ganzzahlig mit 3 Nachkommastellen
+ * (z. B. 123450 -> "123,450", 1234500 -> "1.234,500").
+ */
+export function formatTausendstel(val: number): string {
+  if (!Number.isFinite(val)) return "0,000";
+  const rounded = Math.trunc(val);
+  const negativ = rounded < 0;
+  const abs = Math.abs(rounded);
+  const ganz = Math.floor(abs / 1000);
+  const rest = String(abs % 1000).padStart(3, "0");
+  const ganzStr = ganz.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `${negativ ? "-" : ""}${ganzStr},${rest}`;
+}
+
+/**
+ * Parst einen Zählerstand / Verbrauch (bis zu 3 Nachkommastellen) ohne Float-Multiplikation in ganze Tausendstel.
+ */
+export function parseTausendstel(eingabe: string): number | null {
+  const raw = eingabe.trim().replace(/\s+/g, "");
+  if (!raw || raw.startsWith("-") || raw.endsWith("-")) return null;
+  const cleaned = raw.startsWith("+") ? raw.slice(1) : raw;
+  if (!cleaned) return null;
+
+  const lastComma = cleaned.lastIndexOf(",");
+  const lastDot = cleaned.lastIndexOf(".");
+
+  let ganzteilStr = cleaned;
+  let nachkommaStr = "";
+
+  if (lastComma >= 0 && lastDot >= 0) {
+    if (lastComma > lastDot) {
+      ganzteilStr = cleaned.slice(0, lastComma).replace(/\./g, "");
+      nachkommaStr = cleaned.slice(lastComma + 1);
+    } else {
+      ganzteilStr = cleaned.slice(0, lastDot).replace(/,/g, "");
+      nachkommaStr = cleaned.slice(lastDot + 1);
+    }
+  } else if (lastComma >= 0) {
+    ganzteilStr = cleaned.slice(0, lastComma).replace(/\./g, "");
+    nachkommaStr = cleaned.slice(lastComma + 1);
+  } else if (lastDot >= 0) {
+    const dotCount = (cleaned.match(/\./g) ?? []).length;
+    if (dotCount > 1) {
+      ganzteilStr = cleaned.replace(/\./g, "");
+      nachkommaStr = "";
+    } else {
+      ganzteilStr = cleaned.slice(0, lastDot).replace(/,/g, "");
+      nachkommaStr = cleaned.slice(lastDot + 1);
+    }
+  }
+
+  if (!/^\d*$/.test(ganzteilStr) || !/^\d*$/.test(nachkommaStr)) {
+    return null;
+  }
+  if (ganzteilStr === "" && nachkommaStr === "") {
+    return null;
+  }
+  if (nachkommaStr.length > 3) {
+    return null;
+  }
+
+  const ganz = ganzteilStr === "" ? 0 : Number.parseInt(ganzteilStr, 10);
+  const tausendstelTeil = Number.parseInt(nachkommaStr.padEnd(3, "0"), 10);
+  const gesamt = ganz * 1000 + tausendstelTeil;
+  return Number.isSafeInteger(gesamt) ? gesamt : null;
+}
+
+/**
+ * Formatiert eine Prozentabweichung in Zehntel-Prozent (z. B. 125 -> "+12,5 %", -80 -> "-8,0 %").
+ */
+export function formatAbweichungZehntel(zehntel: number): string {
+  if (!Number.isFinite(zehntel)) return "0,0 %";
+  const rounded = Math.trunc(zehntel);
+  const vorzeichen = rounded > 0 ? "+" : rounded < 0 ? "-" : "";
+  const abs = Math.abs(rounded);
+  const ganz = Math.floor(abs / 10);
+  const rest = abs % 10;
+  return `${vorzeichen}${ganz},${rest} %`;
+}

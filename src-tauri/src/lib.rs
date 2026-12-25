@@ -6,13 +6,17 @@ pub mod db;
 pub mod demo_data;
 pub mod error;
 pub mod error_log;
+pub mod finanzierungen;
 pub mod girocode;
 pub mod ki_client;
 pub mod kostenarten;
 pub mod medien;
 pub mod mietkonto;
 pub mod models;
+pub mod nk_abrechnung;
 pub mod settings;
+pub mod vermarktung;
+pub mod zaehler;
 
 pub use db::AppState;
 
@@ -138,6 +142,30 @@ pub fn run() {
             csv_import::bankumsatz_status_zuruecksetzen,
             ki_client::ki_beleg_auslesen,
             ki_client::ki_vertrag_auslesen,
+            ki_client::ki_inseratstext_formulieren,
+            vermarktung::inserat_paket_exportieren,
+            finanzierungen::darlehen_liste,
+            finanzierungen::darlehen_speichern,
+            finanzierungen::darlehen_loeschen,
+            finanzierungen::darlehen_stand_speichern,
+            finanzierungen::darlehen_stand_loeschen,
+            finanzierungen::darlehen_berechnen,
+            finanzierungen::finanzierungen_uebersicht,
+            zaehler::zaehler_liste,
+            zaehler::zaehler_speichern,
+            zaehler::zaehler_loeschen,
+            zaehler::zaehler_wechseln,
+            zaehler::zaehlerstaende_liste,
+            zaehler::zaehlerstand_speichern,
+            zaehler::zaehlerstaende_stapel_speichern,
+            zaehler::zaehlerstand_loeschen,
+            zaehler::zaehler_verbrauch_uebersicht,
+            nk_abrechnung::nk_umlageschluessel_liste,
+            nk_abrechnung::nk_umlageschluessel_speichern,
+            nk_abrechnung::nk_direktzuordnungen_liste,
+            nk_abrechnung::nk_direktzuordnungen_speichern,
+            nk_abrechnung::nk_abrechnung_berechnen,
+            nk_abrechnung::nk_abrechnung_abschliessen,
         ])
         .run(tauri::generate_context!())
         .expect("Fehler beim Starten von Enhed");

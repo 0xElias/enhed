@@ -101,7 +101,7 @@ export function GiroCodeModal({
         if (e.target === e.currentTarget && !savingPaid) onClose();
       }}
     >
-      <div className="card w-fit min-w-[460px] max-w-[92vw] max-h-[90vh] overflow-y-auto shadow-2xl">
+      <div className="card w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-6 py-4">
           <div>
             <h3
@@ -138,7 +138,7 @@ export function GiroCodeModal({
           )}
 
           {!loading && giroCode && (
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-[204px_minmax(340px,auto)] items-start">
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-[13rem_minmax(0,1fr)] items-start">
               {/* QR-Code Box (heller Hintergrund für sichere Kamera-Erkennung auch im Dark Mode) */}
               <div className="flex flex-col items-center rounded-xl border border-[var(--border-hairline)] bg-white p-3">
                 <img
@@ -202,7 +202,7 @@ export function GiroCodeModal({
                     type="date"
                     value={zahlungsdatum}
                     onChange={(e) => setZahlungsdatum(e.target.value)}
-                    className="input-field max-w-[200px]"
+                    className="input-field max-w-[13rem]"
                   />
                 </div>
                 <button
@@ -244,7 +244,7 @@ function CopyRow({
   const valueClass = highlight
     ? "text-base font-bold text-[var(--text-primary)] tabular-nums whitespace-nowrap"
     : mono
-      ? "font-mono text-[13px] whitespace-nowrap tabular-nums font-medium text-[var(--text-primary)]"
+      ? "font-mono text-[0.8125rem] whitespace-nowrap tabular-nums font-medium text-[var(--text-primary)]"
       : value.length <= 54
         ? "text-sm font-medium text-[var(--text-primary)] sm:whitespace-nowrap break-words"
         : "text-sm font-medium text-[var(--text-primary)] break-words";

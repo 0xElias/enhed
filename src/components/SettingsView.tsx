@@ -121,8 +121,9 @@ const FONT_SIZE_OPTIONS: {
   id: FontSizeMode;
   label: string;
 }[] = [
+  { id: "small", label: "Klein" },
   { id: "normal", label: "Standard" },
-  { id: "large", label: "Groß (besser lesbar)" },
+  { id: "large", label: "Groß" },
 ];
 
 export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
@@ -548,11 +549,11 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
         </p>
       </div>
 
-      <div className="flex flex-col md:flex-row gap-8 lg:gap-12 items-start">
+      <div className="flex flex-col md:flex-row gap-6 lg:gap-10 items-start">
         {/* Linke Unter-Navigation */}
         <nav
           aria-label="Einstellungskategorien"
-          className="w-full md:w-56 shrink-0 md:sticky md:top-6 flex md:flex-col gap-1 overflow-x-auto pb-1 md:pb-0"
+          className="w-full md:w-max md:min-w-[13rem] shrink-0 md:sticky md:top-6 flex flex-wrap md:flex-col gap-1 overflow-x-visible"
         >
           {KATEGORIEN.map((kat) => {
             const Icon = kat.icon;
@@ -562,7 +563,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 key={kat.id}
                 type="button"
                 onClick={() => setAktiveKategorie(kat.id)}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-[13.5px] whitespace-nowrap transition-colors cursor-pointer ${
+                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm whitespace-nowrap transition-colors cursor-pointer ${
                   aktiv
                     ? "bg-[var(--bg-hover)] font-semibold text-[var(--text-primary)]"
                     : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
@@ -611,7 +612,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                     </p>
                   </div>
                   <div
-                    className="inline-flex rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
+                    className="inline-flex flex-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
                     role="radiogroup"
                     aria-label="Erscheinungsbild wählen"
                   >
@@ -647,11 +648,13 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                     <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                       {fontSize === "large"
                         ? "Vergrößerte Schrift in der gesamten Anwendung aktiv."
-                        : "Normale Desktop-Textgröße."}
+                        : fontSize === "small"
+                          ? "Kompakte Schriftgröße für maximale Informationsdichte."
+                          : "Normale Desktop-Textgröße."}
                     </p>
                   </div>
                   <div
-                    className="inline-flex rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
+                    className="inline-flex flex-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
                     role="radiogroup"
                     aria-label="Textgröße wählen"
                   >
@@ -1371,12 +1374,12 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 <label className="block text-xs font-medium text-[var(--text-secondary)]">
                   Aktiver Speicherort oder bestehenden Datenordner verbinden
                 </label>
-                <div className="flex flex-col gap-2 sm:flex-row">
+                <div className="flex flex-wrap gap-2">
                   <input
                     type="text"
                     value={ordnerInput}
                     onChange={(e) => setOrdnerInput(e.target.value)}
-                    className="input-field font-mono text-xs"
+                    className="input-field flex-1 min-w-[12rem] font-mono text-xs"
                   />
                   <button
                     type="button"

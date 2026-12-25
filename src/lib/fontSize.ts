@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type FontSizeMode = "normal" | "large";
+export type FontSizeMode = "small" | "normal" | "large";
 
 export const FONT_SIZE_STORAGE_KEY = "enhed.fontSize";
 
 function isFontSizeMode(value: unknown): value is FontSizeMode {
-  return value === "normal" || value === "large";
+  return value === "small" || value === "normal" || value === "large";
 }
 
 export function getStoredFontSizeMode(): FontSizeMode {
@@ -23,9 +23,8 @@ export function getStoredFontSizeMode(): FontSizeMode {
 export function applyFontSize(mode: FontSizeMode): void {
   if (typeof document !== "undefined") {
     const root = document.documentElement;
-    // Root-Schriftgröße bleibt stabil (16px), damit Seitenleiste, Überschriften
-    // und Abstände nicht aufgebläht werden. Gezieltes Hochskalieren kleiner Schriften
-    // erfolgt über html[data-font-size="large"] in index.css.
+    // Zentrale Root-Skalierung erfolgt über html[data-font-size="..."] in index.css,
+    // sodass alle Tailwind-rem-Werte (Schrift, Abstände, Spaltenbreiten) mitwachsen.
     root.style.fontSize = "";
     root.setAttribute("data-font-size", mode);
   }

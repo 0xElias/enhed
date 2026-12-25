@@ -202,7 +202,7 @@ fn baue_werbungskosten_positionen(s: WerbungskostenSammler) -> (Vec<AnlageVPosit
     (positionen, summe)
 }
 
-fn kondition_fuer_buchung<'a>(
+pub fn kondition_fuer_buchung<'a>(
     konditionen_nach_vertrag: &'a HashMap<i64, Vec<&'a Mietkondition>>,
     vertrag_id: i64,
     stichtag: &str,
@@ -223,7 +223,7 @@ fn kondition_fuer_buchung<'a>(
 }
 
 /// Teilt eine vereinnahmte Miete (`miete_ist`) rein ganzzahlig in (Kaltmiete, NK-Vorauszahlung).
-fn teile_miete_ist_cent(
+pub fn teile_miete_ist_cent(
     betrag_cent: i64,
     kondition: Option<&Mietkondition>,
 ) -> (i64, i64) {
@@ -849,7 +849,7 @@ pub fn anlage_v_berechnen_db(
         buchungen.push(b);
     }
 
-    Ok(anlage_v_berechnen_daten(
+    let mut auswertung = anlage_v_berechnen_daten(
         jahr,
         objekt_id,
         &objekte,
@@ -858,7 +858,53 @@ pub fn anlage_v_berechnen_db(
         &mietkonditionen,
         &buchungen,
         &erstellt_am_map,
-    ))
+    );
+
+    let bestaetigt_cent = crate::finanzierungen::bestaetigte_jahreszinsen_cent(conn, jahr, objekt_id)?;
+    if bestaetigt_cent > 0 {
+        let gebucht_cent = auswertung
+            .werbungskosten
+            .iter()
+            .find(|p| p.schluessel == "schuldzinsen")
+            .map(|p| p.betrag_cent)
+            .unwrap_or(0);
+        if bestaetigt_cent != gebucht_cent {
+            let objekt_bez =
+                crate::finanzierungen::zinsabgleich_objekt_bezeichnung(conn, objekt_id)?;
+            let fmt_eur = |cent: i64| -> String {
+                let sign = if cent < 0 { "-" } else { "" };
+                let abs = cent.unsigned_abs();
+                format!("{}{},{:02} €", sign, abs / 100, abs % 100)
+            };
+            auswertung.pruef_hinweise.push(AnlageVPruefHinweis {
+                kategorie: "zinsabgleich".to_string(),
+                schweregrad: "hinweis".to_string(),
+                titel: "Zinsabgleich: Abweichung zu bestätigten Darlehenszinsen".to_string(),
+                beschreibung: format!(
+                    "Für {} sind laut bestätigten Darlehensständen {} Schuldzinsen hinterlegt, in den Buchungen aber {} als Schuldzinsen verbucht (Differenz: {}).",
+                    jahr,
+                    fmt_eur(bestaetigt_cent),
+                    fmt_eur(gebucht_cent),
+                    fmt_eur(bestaetigt_cent - gebucht_cent),
+                ),
+                buchung_id: 0,
+                objekt_id: objekt_id.unwrap_or(0),
+                objekt_bezeichnung: objekt_bez,
+                datum: Some(format!("{:04}-12-31", jahr)),
+                betrag_cent: bestaetigt_cent - gebucht_cent,
+                beleg_id: None,
+            });
+            auswertung.pruef_hinweise.sort_by(|a, b| {
+                let prio = |s: &str| if s == "warnung" { 0 } else { 1 };
+                prio(&a.schweregrad)
+                    .cmp(&prio(&b.schweregrad))
+                    .then_with(|| a.datum.cmp(&b.datum))
+                    .then_with(|| a.buchung_id.cmp(&b.buchung_id))
+            });
+        }
+    }
+
+    Ok(auswertung)
 }
 
 #[cfg(test)]

@@ -272,27 +272,22 @@
   color: #F2F1EC;
 }
 
-/* Gezielte Anhebung kleiner Schriftgrößen im Modus „Groß (besser lesbar)“,
-   ohne Überschriften, Seitenleiste oder Kartenabstände unnötig aufzublähen. */
-html[data-font-size="large"] .text-xs,
-html[data-font-size="large"] .text-\[11px\],
-html[data-font-size="large"] .text-\[10px\] {
-  font-size: 0.9375rem;
-  line-height: 1.35rem;
+/* Harmonische Root-Schriftgrößen-Skalierung (Klein / Standard / Groß),
+   sodass sämtliche Tailwind-rem-Werte (Schrift, Paddings, Gaps, Spaltenbreiten) mitwachsen. */
+html {
+  font-size: 16px;
 }
 
-html[data-font-size="large"] .text-\[13px\],
-html[data-font-size="large"] .text-\[13\.5px\],
-html[data-font-size="large"] .text-sm {
-  font-size: 1rem;
-  line-height: 1.5rem;
+html[data-font-size="small"] {
+  font-size: 14.5px;
 }
 
-html[data-font-size="large"] .input-field,
-html[data-font-size="large"] .btn-primary,
-html[data-font-size="large"] .btn-secondary,
-html[data-font-size="large"] .btn-danger {
-  font-size: 1rem;
+html[data-font-size="normal"] {
+  font-size: 16px;
+}
+
+html[data-font-size="large"] {
+  font-size: 18px;
 }
 
 @keyframes saveCheckPop {
@@ -358,5 +353,21 @@ html[data-font-size="large"] .btn-danger {
   .surface-panel {
     break-inside: avoid-page;
     box-shadow: none !important;
+  }
+
+  body.printing-expose #root {
+    display: none !important;
+  }
+
+  body.printing-expose #expose-print-root {
+    display: block !important;
+  }
+
+  body.printing-nk #root {
+    display: none !important;
+  }
+
+  body.printing-nk #nk-print-root {
+    display: block !important;
   }
 }

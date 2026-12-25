@@ -710,7 +710,7 @@ export function BelegSplitPruefung({
                 required
                 value={zahlungsdatum}
                 onChange={(e) => setZahlungsdatum(e.target.value)}
-                className="input-field max-w-[220px]"
+                className="input-field max-w-[14rem]"
               />
             </div>
           ) : (

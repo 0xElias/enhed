@@ -5,6 +5,7 @@ import {
   Edit3,
   FileSignature,
   History,
+  Megaphone,
   Plus,
   Sparkles,
   Trash2,
@@ -48,7 +49,9 @@ import {
   renderPdfToPngBase64,
 } from "./PdfPreview";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { InseratModal } from "./InseratModal";
 import { findeNachfolgeVertrag } from "../lib/vertragsStatus";
+import { addDaysIso } from "../lib/absender";
 import { useEscapeKey } from "../lib/useEscapeKey";
 
 type WizardStep = 1 | 2 | 3;
@@ -122,6 +125,12 @@ export function VertraegeView({
     "alle" | "uebergang" | "nachmieter"
   >("alle");
   const [archivOffen, setArchivOffen] = useState(false);
+  const [inseratContext, setInseratContext] = useState<{
+    objekt: Objekt;
+    einheit: Einheit;
+    kondition: Mietkondition | null;
+    bezugsfreiAb: string | null;
+  } | null>(null);
   const cardRefs = useRef<Record<number, HTMLElement | null>>({});
   const loadSeqRef = useRef(0);
   const heuteIso = useMemo(() => getHeuteIso(), []);
@@ -771,6 +780,33 @@ export function VertraegeView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {nachfolgerOffen &&
+                        einh &&
+                        (() => {
+                          const obj = objekte.find(
+                            (o) => o.id === einh.objekt_id,
+                          );
+                          if (!obj) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setInseratContext({
+                                  objekt: obj,
+                                  einheit: einh,
+                                  kondition: aktKond,
+                                  bezugsfreiAb: v.vertragsende
+                                    ? addDaysIso(v.vertragsende, 1)
+                                    : null,
+                                })
+                              }
+                              className="btn-secondary text-xs px-2.5 py-1.5 text-[var(--accent-text)]"
+                            >
+                              <Megaphone className="h-3.5 w-3.5" />
+                              Inserat vorbereiten
+                            </button>
+                          );
+                        })()}
                       {onOpenMietkonto && (
                         <button
                           type="button"
@@ -1669,6 +1705,17 @@ export function VertraegeView({
             </div>
           </div>
         </div>
+      )}
+
+      {inseratContext && (
+        <InseratModal
+          open
+          objekt={inseratContext.objekt}
+          einheit={inseratContext.einheit}
+          kondition={inseratContext.kondition}
+          bezugsfreiAb={inseratContext.bezugsfreiAb}
+          onClose={() => setInseratContext(null)}
+        />
       )}
 
       <ConfirmDialog

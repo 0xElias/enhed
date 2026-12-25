@@ -696,7 +696,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                     }
                   }
                 }}
-                className="input-field py-1 max-w-[220px]"
+                className="input-field py-1 max-w-[14rem]"
               >
                 <option value="">— Profil wählen —</option>
                 {einstellungen.csv_profile.map((p) => (
@@ -1094,7 +1094,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                         {vorschau.spalten.map((_, cIdx) => (
                           <td
                             key={cIdx}
-                            className="py-1.5 px-3 text-[var(--text-secondary)] whitespace-nowrap max-w-[220px] truncate"
+                            className="py-1.5 px-3 text-[var(--text-secondary)] whitespace-nowrap max-w-[14rem] truncate"
                           >
                             {row[cIdx] ?? ""}
                           </td>
@@ -1499,7 +1499,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                       </div>
 
                       <div className="flex flex-wrap items-end gap-3">
-                        <div className="flex-1 min-w-[200px]">
+                        <div className="flex-1 min-w-[12.5rem]">
                           <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                             Beschreibung
                           </label>

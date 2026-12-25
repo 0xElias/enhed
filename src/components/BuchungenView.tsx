@@ -131,7 +131,15 @@ function toggleArrayItem<T>(list: T[], item: T): T[] {
     : [...list, item];
 }
 
-export function BuchungenView() {
+interface BuchungenViewProps {
+  focusBuchungId?: number | null;
+  onFocusBuchungHandled?: () => void;
+}
+
+export function BuchungenView({
+  focusBuchungId = null,
+  onFocusBuchungHandled,
+}: BuchungenViewProps = {}) {
   const [allBuchungen, setAllBuchungen] = useState<Buchung[]>([]);
   const [objekte, setObjekte] = useState<Objekt[]>([]);
   const [einheiten, setEinheiten] = useState<Einheit[]>([]);
@@ -214,6 +222,10 @@ export function BuchungenView() {
   const [savingBezahlt, setSavingBezahlt] = useState(false);
   const loadSeqRef = useRef(0);
   const belegSeqRef = useRef(0);
+  const [highlightedBuchungId, setHighlightedBuchungId] = useState<
+    number | null
+  >(null);
+  const rowRefs = useRef<Record<number, HTMLTableRowElement | null>>({});
 
   useEscapeKey(bezahltModalBuchung !== null && !savingBezahlt, () =>
     setBezahltModalBuchung(null),
@@ -286,6 +298,21 @@ export function BuchungenView() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (highlightedBuchungId === null) return;
+    const scrollTimer = window.setTimeout(() => {
+      const el = rowRefs.current[highlightedBuchungId];
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 60);
+    const clearTimer = window.setTimeout(() => setHighlightedBuchungId(null), 2600);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [highlightedBuchungId]);
 
   const computePopoverCoords = useCallback(
     (key: FilterPopoverKey): PopoverCoords | null => {
@@ -695,6 +722,38 @@ export function BuchungenView() {
     setEditModalOpen(true);
   }
 
+  useEffect(() => {
+    if (focusBuchungId === null || loading) return;
+    const target = allBuchungen.find((b) => b.id === focusBuchungId);
+    if (!target) {
+      onFocusBuchungHandled?.();
+      return;
+    }
+
+    initialYearCheckedRef.current = true;
+    const refDatum = target.zahlungsdatum ?? target.leistungszeitraum_von;
+    const targetJahr =
+      refDatum && /^\d{4}/.test(refDatum) ? Number(refDatum.slice(0, 4)) : "";
+
+    setFilterObjektId("");
+    setFilterEinheitId("");
+    setFilterJahr(targetJahr);
+    setFilterBetragRichtung("alle");
+    setFilterBetragMinText("");
+    setFilterBetragMaxText("");
+    setFilterArten([]);
+    setFilterStatus("");
+    setFilterKostenarten([]);
+    setFilterText("");
+    setFilterAktion("alle");
+    setOpenPopover(null);
+    setPopoverCoords(null);
+
+    setHighlightedBuchungId(target.id);
+    openEditBuchung(target);
+    onFocusBuchungHandled?.();
+  }, [focusBuchungId, loading, allBuchungen, onFocusBuchungHandled]);
+
   async function saveBuchung(e: React.FormEvent) {
     e.preventDefault();
     if (saving) return;
@@ -978,7 +1037,7 @@ export function BuchungenView() {
                     >
                       <span>Datum / Status</span>
                       {datumStatusFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {datumStatusFilterCount}
                         </span>
                       )}
@@ -1006,7 +1065,7 @@ export function BuchungenView() {
                     >
                       <span>Art &amp; Kostenart</span>
                       {artKostenartFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {artKostenartFilterCount}
                         </span>
                       )}
@@ -1033,7 +1092,7 @@ export function BuchungenView() {
                     >
                       <span>Aussteller &amp; Beschreibung</span>
                       {sucheFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {sucheFilterCount}
                         </span>
                       )}
@@ -1061,7 +1120,7 @@ export function BuchungenView() {
                     >
                       <span>Objekt / Einheit</span>
                       {objektEinheitFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {objektEinheitFilterCount}
                         </span>
                       )}
@@ -1088,7 +1147,7 @@ export function BuchungenView() {
                     >
                       <span>Betrag</span>
                       {betragFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {betragFilterCount}
                         </span>
                       )}
@@ -1114,7 +1173,7 @@ export function BuchungenView() {
                     >
                       <span>Aktionen</span>
                       {aktionFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
+                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
                           {aktionFilterCount}
                         </span>
                       )}
@@ -1164,7 +1223,14 @@ export function BuchungenView() {
                     return (
                       <tr
                         key={b.id}
-                        className="hover:bg-[var(--bg-subtle)] align-top"
+                        ref={(el) => {
+                          rowRefs.current[b.id] = el;
+                        }}
+                        className={`align-top transition-colors ${
+                          highlightedBuchungId === b.id
+                            ? "bg-[var(--accent-soft)]/65"
+                            : "hover:bg-[var(--bg-subtle)]"
+                        }`}
                       >
                         <td className="py-3 px-4 whitespace-nowrap">
                           {b.zahlungsstatus === "offen" ? (
