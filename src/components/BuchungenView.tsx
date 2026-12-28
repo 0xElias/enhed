@@ -1,22 +1,16 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 import {
   Check,
-  ChevronDown,
   Edit3,
   Eye,
   Plus,
   QrCode,
-  Receipt,
-  RotateCcw,
-  Search,
   Trash2,
   X,
 } from "lucide-react";
@@ -41,7 +35,6 @@ import {
 } from "../lib/format";
 import {
   getKostenartInfo,
-  getKostenartLabel,
   KOSTENARTEN_KATALOG,
 } from "../lib/kostenarten";
 import {
@@ -58,6 +51,17 @@ import { GiroCodeModal } from "./GiroCodeModal";
 import { PdfPreview } from "./PdfPreview";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import {
+  FilterColumn,
+  PropertyFilter,
+  ResetFilters,
+  SearchFilter,
+  YearFilter,
+  useAmountFilter,
+} from "./ui/TableFilters";
+import { BookingAssignment } from "./ui/BookingAssignment";
+import { SegmentedControl } from "./ui/ActionControls";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 const BUCHUNGSART_META: Record<
   Buchungsart,
@@ -93,30 +97,6 @@ const BUCHUNGSART_ORDER: readonly Buchungsart[] = [
   "nk_abrechnung_vorjahr",
 ];
 
-type FilterPopoverKey =
-  | "datum_status"
-  | "art_kostenart"
-  | "suche"
-  | "objekt_einheit"
-  | "betrag"
-  | "aktion";
-
-interface PopoverCoords {
-  top: number;
-  left: number;
-  maxHeight: number;
-  width: number;
-}
-
-const POPOVER_WIDTH: Record<FilterPopoverKey, number> = {
-  datum_status: 264,
-  art_kostenart: 320,
-  suche: 288,
-  objekt_einheit: 296,
-  betrag: 280,
-  aktion: 264,
-};
-
 function istAktionErforderlich(b: Buchung): boolean {
   return (
     b.zahlungsstatus === "offen" ||
@@ -125,18 +105,43 @@ function istAktionErforderlich(b: Buchung): boolean {
   );
 }
 
-function toggleArrayItem<T>(list: T[], item: T): T[] {
-  return list.includes(item)
-    ? list.filter((entry) => entry !== item)
-    : [...list, item];
+function FilterChecklist<T extends string>({ title, items, value, onChange }: {
+  title: string;
+  items: [T, string][];
+  value: T[];
+  onChange: (selection: T[]) => void;
+}) {
+  return (
+    <fieldset>
+      <legend className="mb-1 font-semibold">{title}</legend>
+      {value.length > 0 && (
+        <button type="button" className="btn-ghost text-xs" onClick={() => onChange([])}>
+          {title} zurücksetzen
+        </button>
+      )}
+      {items.map(([id, label]) => (
+        <label key={id} className="flex items-center gap-2 rounded-md p-1.5 hover:bg-[var(--bg-subtle)]">
+          <input type="checkbox" className="size-4 shrink-0 accent-[var(--accent)]"
+            checked={value.includes(id)} onChange={(event) => onChange(
+              event.target.checked ? [...value, id] : value.filter((other) => other !== id),
+            )} />
+          {label}
+        </label>
+      ))}
+    </fieldset>
+  );
 }
 
 interface BuchungenViewProps {
+  openNewBuchungRequest?: boolean;
+  onOpenNewBuchungHandled?: () => void;
   focusBuchungId?: number | null;
   onFocusBuchungHandled?: () => void;
 }
 
 export function BuchungenView({
+  openNewBuchungRequest = false,
+  onOpenNewBuchungHandled,
   focusBuchungId = null,
   onFocusBuchungHandled,
 }: BuchungenViewProps = {}) {
@@ -145,7 +150,10 @@ export function BuchungenView({
   const [einheiten, setEinheiten] = useState<Einheit[]>([]);
   const [vertraege, setVertraege] = useState<Vertrag[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
   const [error, setError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const aktuellesJahr = useMemo(() => new Date().getFullYear(), []);
   const initialYearCheckedRef = useRef(false);
@@ -154,11 +162,7 @@ export function BuchungenView({
   const [filterObjektId, setFilterObjektId] = useState<number | "">("");
   const [filterEinheitId, setFilterEinheitId] = useState<number | "">("");
   const [filterJahr, setFilterJahr] = useState<number | "">(aktuellesJahr);
-  const [filterBetragRichtung, setFilterBetragRichtung] = useState<
-    "alle" | "einnahmen" | "ausgaben"
-  >("alle");
-  const [filterBetragMinText, setFilterBetragMinText] = useState("");
-  const [filterBetragMaxText, setFilterBetragMaxText] = useState("");
+  const { count: amountCount, matches: matchesAmount, controls: amountControls, reset: resetAmount } = useAmountFilter();
   const [filterArten, setFilterArten] = useState<Buchungsart[]>([]);
   const [filterStatus, setFilterStatus] = useState<Zahlungsstatus | "">("");
   const [filterKostenarten, setFilterKostenarten] = useState<
@@ -168,19 +172,6 @@ export function BuchungenView({
   const [filterAktion, setFilterAktion] = useState<
     "alle" | "erforderlich" | "erledigt"
   >("alle");
-
-  // Popover state & refs (fixed positioning against overflow-x-auto clipping)
-  const [openPopover, setOpenPopover] = useState<FilterPopoverKey | null>(null);
-  const [popoverCoords, setPopoverCoords] = useState<PopoverCoords | null>(
-    null,
-  );
-  const datumBtnRef = useRef<HTMLButtonElement | null>(null);
-  const artBtnRef = useRef<HTMLButtonElement | null>(null);
-  const sucheBtnRef = useRef<HTMLButtonElement | null>(null);
-  const objektBtnRef = useRef<HTMLButtonElement | null>(null);
-  const betragBtnRef = useRef<HTMLButtonElement | null>(null);
-  const aktionBtnRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   // Modals
   const [giroBuchung, setGiroBuchung] = useState<Buchung | null>(null);
@@ -192,6 +183,7 @@ export function BuchungenView({
     null,
   );
   const [belegPreviewLoading, setBelegPreviewLoading] = useState(false);
+  const showBelegPreviewLoading = useDelayedLoading(belegPreviewLoading, 150);
 
   // Bestätigungsdialog für Buchungslöschung
   const [pendingDeleteBuchung, setPendingDeleteBuchung] =
@@ -253,6 +245,7 @@ export function BuchungenView({
       setEinheiten(einhs);
       setVertraege(verts);
       setAllBuchungen(list);
+      setHasLoaded(true);
 
       if (!initialYearCheckedRef.current && list.length > 0) {
         initialYearCheckedRef.current = true;
@@ -314,103 +307,6 @@ export function BuchungenView({
     };
   }, [highlightedBuchungId]);
 
-  const computePopoverCoords = useCallback(
-    (key: FilterPopoverKey): PopoverCoords | null => {
-      const btn =
-        key === "datum_status"
-          ? datumBtnRef.current
-          : key === "art_kostenart"
-            ? artBtnRef.current
-            : key === "suche"
-              ? sucheBtnRef.current
-              : key === "betrag"
-                ? betragBtnRef.current
-                : key === "aktion"
-                  ? aktionBtnRef.current
-                  : objektBtnRef.current;
-      if (!btn) return null;
-      const rect = btn.getBoundingClientRect();
-      const width = POPOVER_WIDTH[key];
-      const top = rect.bottom + 6;
-      const rawLeft =
-        key === "betrag" || key === "aktion" ? rect.right - width : rect.left;
-      const left = Math.max(
-        12,
-        Math.min(rawLeft, window.innerWidth - width - 12),
-      );
-      const maxHeight = Math.max(220, window.innerHeight - top - 16);
-      return { top, left, maxHeight, width };
-    },
-    [],
-  );
-
-  const togglePopover = useCallback(
-    (key: FilterPopoverKey) => {
-      setOpenPopover((prev) => {
-        if (prev === key) {
-          setPopoverCoords(null);
-          return null;
-        }
-        setPopoverCoords(computePopoverCoords(key));
-        return key;
-      });
-    },
-    [computePopoverCoords],
-  );
-
-  useEffect(() => {
-    if (!openPopover) return;
-
-    function handleMouseDown(e: MouseEvent) {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (popoverRef.current?.contains(target)) return;
-      if (
-        datumBtnRef.current?.contains(target) ||
-        artBtnRef.current?.contains(target) ||
-        sucheBtnRef.current?.contains(target) ||
-        objektBtnRef.current?.contains(target) ||
-        betragBtnRef.current?.contains(target) ||
-        aktionBtnRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setOpenPopover(null);
-      setPopoverCoords(null);
-    }
-
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        setOpenPopover(null);
-        setPopoverCoords(null);
-      }
-    }
-
-    function handleReposition(e: Event) {
-      if (
-        e.type === "scroll" &&
-        e.target instanceof Node &&
-        popoverRef.current?.contains(e.target)
-      ) {
-        return;
-      }
-      if (openPopover) {
-        setPopoverCoords(computePopoverCoords(openPopover));
-      }
-    }
-
-    document.addEventListener("mousedown", handleMouseDown);
-    document.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("resize", handleReposition);
-    window.addEventListener("scroll", handleReposition, true);
-    return () => {
-      document.removeEventListener("mousedown", handleMouseDown);
-      document.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("resize", handleReposition);
-      window.removeEventListener("scroll", handleReposition, true);
-    };
-  }, [openPopover, computePopoverCoords]);
-
   const availableYears = useMemo(() => {
     const yearSet = new Set<number>();
     for (const b of allBuchungen) {
@@ -425,16 +321,6 @@ export function BuchungenView({
     return Array.from(yearSet).sort((a, b) => b - a);
   }, [allBuchungen, filterJahr]);
 
-  const betragMinCent = useMemo(() => {
-    const parsed = parseEuroToCent(filterBetragMinText);
-    return parsed !== null && parsed > 0 ? Math.abs(parsed) : null;
-  }, [filterBetragMinText]);
-
-  const betragMaxCent = useMemo(() => {
-    const parsed = parseEuroToCent(filterBetragMaxText);
-    return parsed !== null && parsed > 0 ? Math.abs(parsed) : null;
-  }, [filterBetragMaxText]);
-
   const filteredBuchungen = useMemo(() => {
     const query = filterText.trim().toLowerCase();
     return allBuchungen.filter((b) => {
@@ -444,24 +330,7 @@ export function BuchungenView({
       if (filterEinheitId !== "" && b.einheit_id !== filterEinheitId) {
         return false;
       }
-      if (filterBetragRichtung === "einnahmen" && b.betrag_brutto_cent <= 0) {
-        return false;
-      }
-      if (filterBetragRichtung === "ausgaben" && b.betrag_brutto_cent >= 0) {
-        return false;
-      }
-      if (
-        betragMinCent !== null &&
-        Math.abs(b.betrag_brutto_cent) < betragMinCent
-      ) {
-        return false;
-      }
-      if (
-        betragMaxCent !== null &&
-        Math.abs(b.betrag_brutto_cent) > betragMaxCent
-      ) {
-        return false;
-      }
+      if (!matchesAmount(b.betrag_brutto_cent)) return false;
       if (filterJahr !== "") {
         const refDatum = b.zahlungsdatum ?? b.leistungszeitraum_von;
         if (!refDatum || !refDatum.startsWith(String(filterJahr))) {
@@ -507,9 +376,7 @@ export function BuchungenView({
     filterObjektId,
     filterEinheitId,
     filterJahr,
-    filterBetragRichtung,
-    betragMinCent,
-    betragMaxCent,
+    matchesAmount,
     filterStatus,
     filterArten,
     filterKostenarten,
@@ -517,168 +384,37 @@ export function BuchungenView({
     filterText,
   ]);
 
-  const datumStatusFilterCount =
-    (filterJahr !== "" ? 1 : 0) + (filterStatus !== "" ? 1 : 0);
+  const datumStatusFilterCount = filterStatus !== "" ? 1 : 0;
   const artKostenartFilterCount =
     filterArten.length + filterKostenarten.length;
   const sucheFilterCount = filterText.trim() !== "" ? 1 : 0;
   const objektEinheitFilterCount =
     (filterObjektId !== "" ? 1 : 0) + (filterEinheitId !== "" ? 1 : 0);
-  const betragFilterCount =
-    (filterBetragRichtung !== "alle" ? 1 : 0) +
-    (betragMinCent !== null ? 1 : 0) +
-    (betragMaxCent !== null ? 1 : 0);
   const aktionFilterCount = filterAktion !== "alle" ? 1 : 0;
 
-  const hasAnyFilterOrSearch =
-    filterStatus !== "" ||
-    artKostenartFilterCount > 0 ||
-    sucheFilterCount > 0 ||
-    objektEinheitFilterCount > 0 ||
-    betragFilterCount > 0 ||
-    aktionFilterCount > 0 ||
-    filterJahr !== aktuellesJahr;
+  const activeColumnFilterCount =
+    datumStatusFilterCount +
+    artKostenartFilterCount +
+    sucheFilterCount +
+    objektEinheitFilterCount +
+    amountCount +
+    aktionFilterCount;
 
-  function resetAllFilters() {
+  function resetColumnFilters() {
     setFilterObjektId("");
     setFilterEinheitId("");
-    setFilterJahr(aktuellesJahr);
-    setFilterBetragRichtung("alle");
-    setFilterBetragMinText("");
-    setFilterBetragMaxText("");
+    resetAmount();
     setFilterArten([]);
     setFilterStatus("");
     setFilterKostenarten([]);
     setFilterText("");
     setFilterAktion("alle");
-    setOpenPopover(null);
-    setPopoverCoords(null);
   }
 
-  const activeChips = useMemo(() => {
-    const chips: Array<{ key: string; label: string; onRemove: () => void }> =
-      [];
-    if (filterJahr !== aktuellesJahr) {
-      chips.push({
-        key: "jahr",
-        label: filterJahr === "" ? "Zeitraum: Alle Jahre" : `Jahr: ${filterJahr}`,
-        onRemove: () => setFilterJahr(aktuellesJahr),
-      });
-    }
-    if (filterStatus !== "") {
-      chips.push({
-        key: "status",
-        label: `Status: ${filterStatus === "offen" ? "Offen" : "Bezahlt"}`,
-        onRemove: () => setFilterStatus(""),
-      });
-    }
-    for (const art of filterArten) {
-      chips.push({
-        key: `art-${art}`,
-        label: `Art: ${BUCHUNGSART_META[art].label}`,
-        onRemove: () =>
-          setFilterArten((prev) => prev.filter((item) => item !== art)),
-      });
-    }
-    for (const ka of filterKostenarten) {
-      chips.push({
-        key: `ka-${ka}`,
-        label: `Kostenart: ${getKostenartLabel(ka)}`,
-        onRemove: () =>
-          setFilterKostenarten((prev) => prev.filter((item) => item !== ka)),
-      });
-    }
-    if (filterText.trim() !== "") {
-      chips.push({
-        key: "suche",
-        label: `Suche: „${filterText.trim()}“`,
-        onRemove: () => setFilterText(""),
-      });
-    }
-    if (filterObjektId !== "") {
-      const objName =
-        objekte.find((o) => o.id === filterObjektId)?.bezeichnung ??
-        `Objekt #${filterObjektId}`;
-      chips.push({
-        key: "objekt",
-        label: `Objekt: ${objName}`,
-        onRemove: () => setFilterObjektId(""),
-      });
-    }
-    if (filterEinheitId !== "") {
-      const einhName =
-        einheiten.find((e) => e.id === filterEinheitId)?.bezeichnung ??
-        `Einheit #${filterEinheitId}`;
-      chips.push({
-        key: "einheit",
-        label: `Einheit: ${einhName}`,
-        onRemove: () => setFilterEinheitId(""),
-      });
-    }
-    if (filterBetragRichtung !== "alle") {
-      chips.push({
-        key: "betrag-richtung",
-        label:
-          filterBetragRichtung === "einnahmen"
-            ? "Nur Einnahmen (+)"
-            : "Nur Ausgaben (−)",
-        onRemove: () => setFilterBetragRichtung("alle"),
-      });
-    }
-    if (betragMinCent !== null) {
-      chips.push({
-        key: "betrag-min",
-        label: `Betrag ≥ ${formatCent(betragMinCent)}`,
-        onRemove: () => setFilterBetragMinText(""),
-      });
-    }
-    if (betragMaxCent !== null) {
-      chips.push({
-        key: "betrag-max",
-        label: `Betrag ≤ ${formatCent(betragMaxCent)}`,
-        onRemove: () => setFilterBetragMaxText(""),
-      });
-    }
-    if (filterAktion !== "alle") {
-      chips.push({
-        key: "aktion",
-        label:
-          filterAktion === "erforderlich"
-            ? "Aktion erforderlich"
-            : "Keine Aktion / Erledigt",
-        onRemove: () => setFilterAktion("alle"),
-      });
-    }
-    return chips;
-  }, [
-    aktuellesJahr,
-    filterJahr,
-    filterStatus,
-    filterArten,
-    filterKostenarten,
-    filterText,
-    filterObjektId,
-    filterEinheitId,
-    filterBetragRichtung,
-    betragMinCent,
-    betragMaxCent,
-    filterAktion,
-    objekte,
-    einheiten,
-  ]);
-
-  useLayoutEffect(() => {
-    if (!openPopover) return;
-    setPopoverCoords(computePopoverCoords(openPopover));
-  }, [
-    openPopover,
-    activeChips.length,
-    filterText,
-    filteredBuchungen.length,
-    computePopoverCoords,
-  ]);
+  const filterProps = { results: hasLoaded ? filteredBuchungen.length : null };
 
   function openNewBuchung() {
+    setFormError(null);
     setEditingBuchung(null);
     setFormObjektId(objekte[0]?.id ?? 0);
     setFormEinheitId(null);
@@ -698,7 +434,14 @@ export function BuchungenView({
     setEditModalOpen(true);
   }
 
+  useEffect(() => {
+    if (!openNewBuchungRequest || !hasLoaded) return;
+    if (objekte.length) openNewBuchung();
+    onOpenNewBuchungHandled?.();
+  }, [openNewBuchungRequest, hasLoaded, objekte, onOpenNewBuchungHandled]);
+
   function openEditBuchung(b: Buchung) {
+    setFormError(null);
     setEditingBuchung(b);
     setFormObjektId(b.objekt_id);
     setFormEinheitId(b.einheit_id);
@@ -714,7 +457,7 @@ export function BuchungenView({
     setFormLeistungVon(b.leistungszeitraum_von ?? "");
     setFormLeistungBis(b.leistungszeitraum_bis ?? "");
     setFormBetragText(
-      b.buchungsart === "nk_abrechnung_vorjahr"
+      b.buchungsart === "nk_abrechnung_vorjahr" || b.buchungsart === "kaution"
         ? formatCentInput(b.betrag_brutto_cent)
         : formatCentInput(Math.abs(b.betrag_brutto_cent)),
     );
@@ -726,6 +469,7 @@ export function BuchungenView({
     if (focusBuchungId === null || loading) return;
     const target = allBuchungen.find((b) => b.id === focusBuchungId);
     if (!target) {
+      if (hasLoaded) setError("Diese Buchung ist nicht mehr vorhanden.");
       onFocusBuchungHandled?.();
       return;
     }
@@ -735,53 +479,46 @@ export function BuchungenView({
     const targetJahr =
       refDatum && /^\d{4}/.test(refDatum) ? Number(refDatum.slice(0, 4)) : "";
 
-    setFilterObjektId("");
-    setFilterEinheitId("");
+    resetColumnFilters();
     setFilterJahr(targetJahr);
-    setFilterBetragRichtung("alle");
-    setFilterBetragMinText("");
-    setFilterBetragMaxText("");
-    setFilterArten([]);
-    setFilterStatus("");
-    setFilterKostenarten([]);
-    setFilterText("");
-    setFilterAktion("alle");
-    setOpenPopover(null);
-    setPopoverCoords(null);
 
     setHighlightedBuchungId(target.id);
     openEditBuchung(target);
     onFocusBuchungHandled?.();
-  }, [focusBuchungId, loading, allBuchungen, onFocusBuchungHandled]);
+  }, [focusBuchungId, loading, hasLoaded, allBuchungen, onFocusBuchungHandled]);
 
   async function saveBuchung(e: React.FormEvent) {
     e.preventDefault();
     if (saving) return;
-    setError(null);
+    setFormError(null);
 
     if (!formObjektId) {
-      setError("Bitte ein Objekt auswählen.");
+      setFormError("Bitte ein Objekt auswählen.");
       return;
     }
     const rawBetrag = parseEuroToCent(formBetragText);
     if (rawBetrag === null || rawBetrag === 0) {
-      setError("Bitte einen gültigen Betrag ungleich 0,00 € eingeben.");
+      setFormError("Bitte einen gültigen Betrag ungleich 0,00 € eingeben.");
       return;
     }
     if (formStatus === "bezahlt" && !formZahlungsdatum) {
-      setError("Bei Status „bezahlt“ ist ein Zahlungsdatum erforderlich.");
+      setFormError("Bei Status „bezahlt“ ist ein Zahlungsdatum erforderlich.");
       return;
     }
-    const lohn35a = parseEuroToCent(formLohn35aText) ?? 0;
+    const lohn35a = formLohn35aText.trim() ? parseEuroToCent(formLohn35aText) : 0;
+    if (lohn35a === null || lohn35a < 0 || lohn35a > Math.abs(rawBetrag)) {
+      setFormError("Bitte prüfen Sie den Lohnanteil. Er muss zwischen 0 € und dem Bruttobetrag liegen.");
+      return;
+    }
+    if (formLeistungVon && formLeistungBis && formLeistungBis < formLeistungVon) {
+      setFormError("Das Ende des Leistungszeitraums liegt vor dem Beginn.");
+      return;
+    }
 
     let signedCent = rawBetrag;
     if (formArt === "ausgabe") {
       signedCent = -Math.abs(rawBetrag);
-    } else if (
-      formArt === "miete_ist" ||
-      formArt === "gutschrift" ||
-      formArt === "kaution"
-    ) {
+    } else if (formArt === "miete_ist" || formArt === "gutschrift") {
       signedCent = Math.abs(rawBetrag);
     }
 
@@ -802,7 +539,7 @@ export function BuchungenView({
       leistungszeitraum_von: formLeistungVon.trim() || null,
       leistungszeitraum_bis: formLeistungBis.trim() || null,
       betrag_brutto_cent: signedCent,
-      lohnanteil_35a_cent: Math.max(0, lohn35a),
+      lohnanteil_35a_cent: lohn35a,
     };
 
     setSaving(true);
@@ -811,7 +548,7 @@ export function BuchungenView({
       setEditModalOpen(false);
       await reloadBuchungen();
     } catch (err) {
-      setError(
+      setFormError(
         err instanceof Error
           ? err.message
           : "Buchung konnte nicht gespeichert werden.",
@@ -849,13 +586,13 @@ export function BuchungenView({
     e.preventDefault();
     if (!bezahltModalBuchung || !bezahltDatum || savingBezahlt) return;
     setSavingBezahlt(true);
-    setError(null);
+    setFormError(null);
     try {
       await buchung_als_bezahlt_markieren(bezahltModalBuchung.id, bezahltDatum);
       setBezahltModalBuchung(null);
       await reloadBuchungen();
     } catch (err) {
-      setError(
+      setFormError(
         err instanceof Error
           ? err.message
           : "Status konnte nicht aktualisiert werden.",
@@ -887,324 +624,151 @@ export function BuchungenView({
     }
   }
 
-  const formEinheiten = einheiten.filter((e) => e.objekt_id === formObjektId);
-
-  const summeEinnahmen = filteredBuchungen
-    .filter((b) => b.betrag_brutto_cent > 0 && b.zahlungsstatus === "bezahlt")
-    .reduce((acc, b) => acc + b.betrag_brutto_cent, 0);
-  const summeAusgabenBezahlt = filteredBuchungen
-    .filter((b) => b.betrag_brutto_cent < 0 && b.zahlungsstatus === "bezahlt")
-    .reduce((acc, b) => acc + b.betrag_brutto_cent, 0);
-  const summeOffen = filteredBuchungen
-    .filter((b) => b.zahlungsstatus === "offen")
-    .reduce((acc, b) => acc + b.betrag_brutto_cent, 0);
-
-  const summeSaldo = summeEinnahmen + summeAusgabenBezahlt;
-  const zeitraumLabel =
-    filterJahr === "" ? "Alle Jahre" : String(filterJahr);
+  let income = 0, expenses = 0, pendingIncome = 0, pendingExpenses = 0;
+  for (const { betrag_brutto_cent: amount, zahlungsstatus } of filteredBuchungen) {
+    if (zahlungsstatus === "offen") {
+      if (amount > 0) pendingIncome += amount;
+      else pendingExpenses -= amount;
+    } else if (amount > 0) income += amount;
+    else expenses -= amount;
+  }
+  const totals: [string, number, string][] = [
+    ["Einnahmen", income, "text-[var(--accent-text)]"],
+    ["Ausgaben", expenses, ""],
+    ["Saldo", income - expenses, income < expenses ? "text-rose-700 dark:text-rose-400" : ""],
+    ["Noch zu erhalten", pendingIncome, pendingIncome ? "text-amber-700 dark:text-amber-300" : ""],
+    ["Noch zu zahlen", pendingExpenses, pendingExpenses ? "text-amber-700 dark:text-amber-300" : ""],
+  ];
+  const visibleError = editModalOpen || bezahltModalBuchung ? formError : error;
+  const errorMessage = visibleError && (
+    <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+      {visibleError}
+    </div>
+  );
 
   return (
     <div className="w-full space-y-4">
-      <div>
-        <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-          Buchungen
-        </h1>
-        <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Alle Einnahmen, Ausgaben, Kautionen und Vorjahres-Abrechnungen – jederzeit bearbeitbar.
-        </p>
+      <div className="min-h-[3.5rem] flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            Buchungen
+          </h1>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">
+            Über die Spaltenüberschriften können Sie filtern. Der Saldo enthält nur bezahlte Buchungen.
+          </p>
+        </div>
+        <button type="button" onClick={openNewBuchung} disabled={!hasLoaded || objekte.length === 0} className="btn-primary">
+          <Plus className="h-4 w-4" />
+          Neue Buchung
+        </button>
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
-          {error}
-        </div>
-      )}
+      {!editModalOpen && !bezahltModalBuchung && errorMessage}
 
-      {/* Ruhige Summen- & Aktionsleiste (Filter sitzen komplett in der Tabellen-Kopfzeile) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 py-1">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm tabular-nums">
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-xs text-[var(--text-muted)]">
-              Einnahmen {zeitraumLabel}
-            </span>
-            <span className="font-semibold text-[var(--accent-text)]">
-              {formatCent(summeEinnahmen)}
-            </span>
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2 min-h-[2.75rem] text-sm tabular-nums">
+        <YearFilter years={availableYears} value={filterJahr} onChange={setFilterJahr} />
+        {totals.map(([label, amount, color]) => (
+          <div className="flex flex-col" key={label}>
+            <span className="text-xs text-[var(--text-secondary)]">{label}</span>
+            <span className={`font-semibold ${color}`}>{hasLoaded ? formatCent(amount) : "—"}</span>
           </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-xs text-[var(--text-muted)]">Ausgaben</span>
-            <span className="font-semibold text-[var(--text-primary)]">
-              {formatCent(Math.abs(summeAusgabenBezahlt))}
-            </span>
-          </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-xs text-[var(--text-muted)]">Saldo</span>
-            <span
-              className={`font-semibold ${
-                summeSaldo < 0
-                  ? "text-rose-700 dark:text-rose-400"
-                  : "text-[var(--text-primary)]"
-              }`}
-            >
-              {formatCent(summeSaldo)}
-            </span>
-          </div>
-          <span className="hidden sm:inline h-4 w-px bg-[var(--border-hairline)]" />
-          <div className="flex items-baseline gap-1.5">
-            <span className="text-xs text-[var(--text-muted)]">Offen</span>
-            <span className="font-semibold text-amber-700 dark:text-amber-300">
-              {formatCent(Math.abs(summeOffen))}
-            </span>
-          </div>
-          <span className="text-xs text-[var(--text-muted)]">
-            ({filteredBuchungen.length}{" "}
-            {filteredBuchungen.length === 1 ? "Eintrag" : "Einträge"})
+        ))}
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <span className="text-xs text-[var(--text-secondary)]">
+            {hasLoaded && `${filteredBuchungen.length} von ${allBuchungen.length}`}
           </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {hasAnyFilterOrSearch && (
-            <button
-              type="button"
-              onClick={resetAllFilters}
-              className="btn-secondary text-xs"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Filter zurücksetzen
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={openNewBuchung}
-            disabled={objekte.length === 0}
-            className="btn-primary"
-          >
-            <Plus className="h-4 w-4" />
-            Neue Buchung
-          </button>
+          <ResetFilters count={activeColumnFilterCount} reset={resetColumnFilters} />
         </div>
       </div>
-
-      {/* Entfernbare Filter-Chips (nur sichtbar, wenn Spaltenfilter aktiv sind) */}
-      {activeChips.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {activeChips.map((chip) => (
-            <span
-              key={chip.key}
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-xs text-[var(--text-secondary)]"
-            >
-              <span>{chip.label}</span>
-              <button
-                type="button"
-                onClick={chip.onRemove}
-                className="rounded-full p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-secondary)]"
-                aria-label={`${chip.label} entfernen`}
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
 
       {/* Buchungsliste */}
       <div className="surface-panel overflow-hidden">
-        {loading ? (
-          <div className="p-8 text-center text-sm text-[var(--text-muted)]">
-            Buchungen werden geladen …
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                  <th className="py-2.5 px-4">
-                    <button
-                      ref={datumBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("datum_status")}
-                      aria-expanded={openPopover === "datum_status"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] ${
-                        datumStatusFilterCount > 0 ||
-                        openPopover === "datum_status"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Datum / Status</span>
-                      {datumStatusFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {datumStatusFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "datum_status" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
-
-                  <th className="py-2.5 px-3">
-                    <button
-                      ref={artBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("art_kostenart")}
-                      aria-expanded={openPopover === "art_kostenart"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] ${
-                        artKostenartFilterCount > 0 ||
-                        openPopover === "art_kostenart"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Art &amp; Kostenart</span>
-                      {artKostenartFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {artKostenartFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "art_kostenart" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
-
-                  <th className="py-2.5 px-3">
-                    <button
-                      ref={sucheBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("suche")}
-                      aria-expanded={openPopover === "suche"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
-                        sucheFilterCount > 0 || openPopover === "suche"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Aussteller &amp; Beschreibung</span>
-                      {sucheFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {sucheFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "suche" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
-
-                  <th className="py-2.5 px-3">
-                    <button
-                      ref={objektBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("objekt_einheit")}
-                      aria-expanded={openPopover === "objekt_einheit"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
-                        objektEinheitFilterCount > 0 ||
-                        openPopover === "objekt_einheit"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Objekt / Einheit</span>
-                      {objektEinheitFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {objektEinheitFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "objekt_einheit" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
-
-                  <th className="py-2.5 px-3 text-right">
-                    <button
-                      ref={betragBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("betrag")}
-                      aria-expanded={openPopover === "betrag"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center justify-end gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
-                        betragFilterCount > 0 || openPopover === "betrag"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Betrag</span>
-                      {betragFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {betragFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "betrag" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
-                  <th className="py-2.5 px-4 text-right">
-                    <button
-                      ref={aktionBtnRef}
-                      type="button"
-                      onClick={() => togglePopover("aktion")}
-                      aria-expanded={openPopover === "aktion"}
-                      aria-haspopup="dialog"
-                      className={`inline-flex items-center justify-end gap-1.5 rounded px-1.5 py-1 -mx-1.5 -my-1 uppercase tracking-wide transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] ${
-                        aktionFilterCount > 0 || openPopover === "aktion"
-                          ? "text-[var(--accent-text)]"
-                          : ""
-                      }`}
-                    >
-                      <span>Aktionen</span>
-                      {aktionFilterCount > 0 && (
-                        <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent)] px-1 text-[10px] font-semibold text-white tabular-nums">
-                          {aktionFilterCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 transition-transform ${
-                          openPopover === "aktion" ? "rotate-180" : ""
-                        }`}
-                      />
-                    </button>
-                  </th>
+                  <FilterColumn {...filterProps} label="Datum / Status" count={datumStatusFilterCount} reset={() => setFilterStatus("")}>
+                    <SegmentedControl ariaLabel="Zahlungsstatus" value={filterStatus} onChange={setFilterStatus}
+                      options={[
+                        { value: "", label: "Alle" },
+                        { value: "offen", label: "Offen" },
+                        { value: "bezahlt", label: "Bezahlt" },
+                      ]} />
+                  </FilterColumn>
+                  <FilterColumn {...filterProps} label="Art &amp; Kostenart" count={artKostenartFilterCount}
+                    reset={() => { setFilterArten([]); setFilterKostenarten([]); }}>
+                    <FilterChecklist title="Buchungsart" value={filterArten} onChange={setFilterArten}
+                      items={BUCHUNGSART_ORDER.map((art) => [art, BUCHUNGSART_META[art].label])} />
+                    <FilterChecklist title="Kostenart" value={filterKostenarten} onChange={setFilterKostenarten}
+                      items={KOSTENARTEN_KATALOG.map((k) => [k.schluessel, k.bezeichnung])} />
+                  </FilterColumn>
+                  <FilterColumn {...filterProps} label="Aussteller &amp; Beschreibung" count={sucheFilterCount} reset={() => setFilterText("")}>
+                    <SearchFilter label="Aussteller, Beschreibung, Zweck oder IBAN" value={filterText} onChange={setFilterText} />
+                  </FilterColumn>
+                  <FilterColumn {...filterProps} label="Objekt / Einheit" count={objektEinheitFilterCount}
+                    reset={() => { setFilterObjektId(""); setFilterEinheitId(""); }}>
+                    <PropertyFilter objekte={objekte} einheiten={einheiten}
+                      objektId={filterObjektId} einheitId={filterEinheitId}
+                      onObjekt={setFilterObjektId} onEinheit={setFilterEinheitId} />
+                  </FilterColumn>
+                  <FilterColumn {...filterProps} label="Betrag" count={amountCount} reset={resetAmount} right>
+                    {amountControls}
+                  </FilterColumn>
+                  <FilterColumn {...filterProps} label="Aktionen" count={aktionFilterCount} reset={() => setFilterAktion("alle")} right>
+                    <SegmentedControl ariaLabel="Handlungsbedarf" value={filterAktion} onChange={setFilterAktion}
+                      options={[
+                        { value: "alle", label: "Alle" },
+                        { value: "erforderlich", label: "Zu prüfen" },
+                        { value: "erledigt", label: "Erledigt" },
+                      ]} />
+                    <p>„Zu prüfen“ zeigt offene Zahlungen, Ausgaben ohne Kostenart und Mieten ohne Vertrag.</p>
+                  </FilterColumn>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">
-                {filteredBuchungen.length === 0 ? (
+                {!hasLoaded ? (
+                  showInitialLoading ? (
+                    <tr>
+                      <td
+                        colSpan={6}
+                        className="p-8 text-center text-sm text-[var(--text-muted)]"
+                      >
+                        Buchungen werden geladen …
+                      </td>
+                    </tr>
+                  ) : null
+                ) : filteredBuchungen.length === 0 ? (
                   <tr>
                     <td
                       colSpan={6}
                       className="p-10 text-center text-sm text-[var(--text-muted)]"
                     >
-                      <Receipt className="h-8 w-8 text-[var(--text-muted)] mx-auto mb-2" />
-                      <div>
-                        Keine Buchungen für diese Filterkriterien gefunden.
-                      </div>
-                      {hasAnyFilterOrSearch && (
-                        <button
-                          type="button"
-                          onClick={resetAllFilters}
-                          className="mt-2 text-xs font-medium text-[var(--accent-text)] hover:underline"
-                        >
-                          Filter zurücksetzen
-                        </button>
+                      {!objekte.length
+                        ? "Legen Sie zuerst unter „Objekte & Einheiten“ ein Objekt an."
+                        : !allBuchungen.length
+                          ? "Mit „Neue Buchung“ erfassen Sie Ihre erste Einnahme oder Ausgabe."
+                          : "Keine Buchungen für diese Auswahl gefunden."}
+                      {allBuchungen.length > 0 && (activeColumnFilterCount > 0 || filterJahr !== "") && (
+                        <div className="mt-2 flex flex-wrap items-center justify-center gap-3">
+                          {activeColumnFilterCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={resetColumnFilters}
+                              className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                            >
+                              Spaltenfilter zurücksetzen
+                            </button>
+                          )}
+                          {filterJahr !== "" && (
+                            <button
+                              type="button"
+                              onClick={() => setFilterJahr("")}
+                              className="text-xs font-medium text-[var(--accent-text)] hover:underline"
+                            >
+                              Alle Jahre anzeigen
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1311,14 +875,14 @@ export function BuchungenView({
                         </td>
 
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex flex-wrap justify-end gap-1.5">
+                          <div className="inline-flex flex-wrap justify-end items-center gap-1">
                             {b.zahlungsstatus === "offen" &&
                               b.buchungsart === "ausgabe" &&
                               b.empfaenger_iban && (
                                 <button
                                   type="button"
                                   onClick={() => setGiroBuchung(b)}
-                                  className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] inline-flex items-center gap-1"
+                                  className="btn-ghost text-xs"
                                   title="GiroCode anzeigen"
                                 >
                                   <QrCode className="h-3.5 w-3.5 text-[var(--accent-text)]" />
@@ -1330,14 +894,15 @@ export function BuchungenView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  setFormError(null);
                                   setBezahltModalBuchung(b);
                                   setBezahltDatum(getHeuteIso());
                                 }}
-                                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] inline-flex items-center gap-1"
+                                className="btn-ghost text-xs"
                                 title="Als bezahlt markieren"
                               >
                                 <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-                                Bezahlt
+                                Als bezahlt markieren
                               </button>
                             )}
 
@@ -1345,7 +910,7 @@ export function BuchungenView({
                               <button
                                 type="button"
                                 onClick={() => void openOriginalBeleg(b.beleg_id!)}
-                                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] inline-flex items-center gap-1"
+                                className="btn-ghost text-xs"
                                 title="Originalbeleg ansehen"
                               >
                                 <Eye className="h-3.5 w-3.5" />
@@ -1356,16 +921,18 @@ export function BuchungenView({
                             <button
                               type="button"
                               onClick={() => openEditBuchung(b)}
-                              className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                              className="btn-ghost px-2 py-1.5"
                               title="Bearbeiten"
+                              aria-label="Buchung bearbeiten"
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                             </button>
                             <button
                               type="button"
                               onClick={() => void deleteBuchung(b)}
-                              className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                              className="btn-destructive-outline text-xs px-2 py-1.5"
                               title="Löschen"
+                              aria-label="Buchung löschen"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1378,623 +945,7 @@ export function BuchungenView({
               </tbody>
             </table>
           </div>
-        )}
       </div>
-
-      {/* Spaltenkopf-Filter-Popover per Portal + fixed-Positionierung gegen overflow-Clipping */}
-      {openPopover &&
-        popoverCoords &&
-        createPortal(
-          <div
-            ref={popoverRef}
-            role="dialog"
-            aria-label="Spaltenfilter"
-            style={{
-              position: "fixed",
-              top: popoverCoords.top,
-              left: popoverCoords.left,
-              width: popoverCoords.width,
-              maxHeight: popoverCoords.maxHeight,
-            }}
-            className="z-50 flex flex-col rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-lg overflow-hidden text-sm text-[var(--text-secondary)]"
-          >
-            {openPopover === "datum_status" && (
-              <div className="p-3.5 space-y-3.5 overflow-y-auto">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                      Jahr
-                    </span>
-                    {filterJahr !== "" && (
-                      <button
-                        type="button"
-                        onClick={() => setFilterJahr("")}
-                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                      >
-                        Alle
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setFilterJahr("")}
-                      className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                        filterJahr === ""
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                          : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                      }`}
-                    >
-                      Alle Jahre
-                    </button>
-                    {availableYears.map((y) => (
-                      <button
-                        key={y}
-                        type="button"
-                        onClick={() => setFilterJahr(y)}
-                        className={`rounded-md border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
-                          filterJahr === y
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                        }`}
-                      >
-                        {y}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="border-t border-[var(--border-hairline)] pt-3">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)] mb-1.5">
-                    Zahlungsstatus
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { value: "", label: "Alle" },
-                        { value: "offen", label: "Offen" },
-                        { value: "bezahlt", label: "Bezahlt" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.label}
-                        type="button"
-                        onClick={() => setFilterStatus(opt.value)}
-                        className={`rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${
-                          filterStatus === opt.value
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {datumStatusFilterCount > 0 && (
-                  <div className="border-t border-[var(--border-hairline)] pt-2.5 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterJahr("");
-                        setFilterStatus("");
-                      }}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Spaltenfilter zurücksetzen
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {openPopover === "art_kostenart" && (
-              <div className="p-3.5 space-y-3 overflow-y-auto">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                      Buchungsart
-                    </span>
-                    {filterArten.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setFilterArten([])}
-                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                      >
-                        Zurücksetzen
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-1">
-                    {BUCHUNGSART_ORDER.map((art) => {
-                      const checked = filterArten.includes(art);
-                      return (
-                        <button
-                          key={art}
-                          type="button"
-                          onClick={() =>
-                            setFilterArten((prev) => toggleArrayItem(prev, art))
-                          }
-                          className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                            checked
-                              ? "bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium"
-                              : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                          }`}
-                        >
-                          <span
-                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                              checked
-                                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]"
-                                : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
-                            }`}
-                          >
-                            {checked && <Check className="h-3 w-3" />}
-                          </span>
-                          <span>{BUCHUNGSART_META[art].label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="border-t border-[var(--border-hairline)] pt-2.5">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                      Kostenart
-                    </span>
-                    {filterKostenarten.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setFilterKostenarten([])}
-                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                      >
-                        Zurücksetzen
-                      </button>
-                    )}
-                  </div>
-                  <div className="max-h-52 overflow-y-auto space-y-0.5 pr-1">
-                    {KOSTENARTEN_KATALOG.map((k) => {
-                      const checked = filterKostenarten.includes(k.schluessel);
-                      return (
-                        <button
-                          key={k.schluessel}
-                          type="button"
-                          onClick={() =>
-                            setFilterKostenarten((prev) =>
-                              toggleArrayItem(prev, k.schluessel),
-                            )
-                          }
-                          className={`flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                            checked
-                              ? "bg-[var(--accent-soft)] text-[var(--text-primary)] font-medium"
-                              : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                          }`}
-                        >
-                          <span
-                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
-                              checked
-                                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]"
-                                : "border-[var(--border-strong)] bg-[var(--bg-surface)]"
-                            }`}
-                          >
-                            {checked && <Check className="h-3 w-3" />}
-                          </span>
-                          <span className="truncate">{k.bezeichnung}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {artKostenartFilterCount > 0 && (
-                  <div className="border-t border-[var(--border-hairline)] pt-2.5 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterArten([]);
-                        setFilterKostenarten([]);
-                      }}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Spaltenfilter zurücksetzen
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {openPopover === "suche" && (
-              <div className="p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                    Textsuche
-                  </span>
-                  {filterText !== "" && (
-                    <button
-                      type="button"
-                      onClick={() => setFilterText("")}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Leeren
-                    </button>
-                  )}
-                </div>
-                <div className="relative">
-                  <Search className="pointer-events-none h-3.5 w-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    autoFocus
-                    placeholder="Aussteller, Beschreibung, Zweck, IBAN …"
-                    value={filterText}
-                    onChange={(e) => setFilterText(e.target.value)}
-                    className="input-field pl-8 text-xs"
-                  />
-                </div>
-              </div>
-            )}
-
-            {openPopover === "betrag" && (
-              <div className="p-3.5 space-y-3.5 overflow-y-auto">
-                <div>
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)] mb-1.5">
-                    Richtung
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { value: "alle", label: "Alle" },
-                        { value: "einnahmen", label: "Einnahmen" },
-                        { value: "ausgaben", label: "Ausgaben" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setFilterBetragRichtung(opt.value)}
-                        className={`rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${
-                          filterBetragRichtung === opt.value
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="border-t border-[var(--border-hairline)] pt-3">
-                  <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)] mb-1.5">
-                    Schnellfilter Mindestbetrag
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {[
-                      { label: "Alle", min: "" },
-                      { label: "≥ 100 €", min: "100" },
-                      { label: "≥ 500 €", min: "500" },
-                      { label: "≥ 1.000 €", min: "1000" },
-                    ].map((preset) => {
-                      const active =
-                        (preset.min === "" && betragMinCent === null) ||
-                        (preset.min !== "" &&
-                          betragMinCent === Number(preset.min) * 100);
-                      return (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => setFilterBetragMinText(preset.min)}
-                          className={`rounded-md border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
-                            active
-                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                              : "border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="border-t border-[var(--border-hairline)] pt-3 grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                      Mindestbetrag (€)
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      placeholder="z. B. 100"
-                      value={filterBetragMinText}
-                      onChange={(e) => setFilterBetragMinText(e.target.value)}
-                      className="input-field py-1.5 text-xs tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
-                      Höchstbetrag (€)
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      placeholder="z. B. 2500"
-                      value={filterBetragMaxText}
-                      onChange={(e) => setFilterBetragMaxText(e.target.value)}
-                      className="input-field py-1.5 text-xs tabular-nums"
-                    />
-                  </div>
-                </div>
-
-                {betragFilterCount > 0 && (
-                  <div className="border-t border-[var(--border-hairline)] pt-2.5 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterBetragRichtung("alle");
-                        setFilterBetragMinText("");
-                        setFilterBetragMaxText("");
-                      }}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Spaltenfilter zurücksetzen
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {openPopover === "aktion" && (
-              <div className="p-3.5 space-y-2.5 overflow-y-auto">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                    Handlungsbedarf
-                  </span>
-                  {filterAktion !== "alle" && (
-                    <button
-                      type="button"
-                      onClick={() => setFilterAktion("alle")}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Zurücksetzen
-                    </button>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  {(
-                    [
-                      {
-                        value: "alle",
-                        label: "Alle Buchungen",
-                        hint: "Ohne Aktionsfilter",
-                      },
-                      {
-                        value: "erforderlich",
-                        label: "Aktion erforderlich",
-                        hint: "Offene Zahlung oder fehlende Zuordnung",
-                      },
-                      {
-                        value: "erledigt",
-                        label: "Keine Aktion / Erledigt",
-                        hint: "Vollständig bezahlt und zugeordnet",
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const active = filterAktion === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          setFilterAktion(opt.value);
-                          setOpenPopover(null);
-                          setPopoverCoords(null);
-                        }}
-                        className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                          active
-                            ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                            : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        <div>
-                          <div
-                            className={`text-xs ${
-                              active
-                                ? "font-semibold text-[var(--accent-text)]"
-                                : "font-medium text-[var(--text-primary)]"
-                            }`}
-                          >
-                            {opt.label}
-                          </div>
-                          <div className="text-[11px] text-[var(--text-muted)]">
-                            {opt.hint}
-                          </div>
-                        </div>
-                        {active && (
-                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {openPopover === "objekt_einheit" && (
-              <div className="p-3.5 space-y-3 overflow-y-auto">
-                <div>
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                      Objekt
-                    </span>
-                    {filterObjektId !== "" && (
-                      <button
-                        type="button"
-                        onClick={() => setFilterObjektId("")}
-                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                      >
-                        Alle
-                      </button>
-                    )}
-                  </div>
-                  <div className="space-y-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterObjektId("");
-                        setFilterEinheitId("");
-                      }}
-                      className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                        filterObjektId === "" && filterEinheitId === ""
-                          ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
-                          : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      <span>Alle Objekte &amp; Einheiten</span>
-                      {filterObjektId === "" && filterEinheitId === "" && (
-                        <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                      )}
-                    </button>
-
-                    {objekte.map((o) => {
-                      const active = filterObjektId === o.id;
-                      return (
-                        <button
-                          key={o.id}
-                          type="button"
-                          onClick={() => {
-                            setFilterObjektId(o.id);
-                            if (
-                              filterEinheitId !== "" &&
-                              einheiten.find((e) => e.id === filterEinheitId)
-                                ?.objekt_id !== o.id
-                            ) {
-                              setFilterEinheitId("");
-                            }
-                          }}
-                          className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                            active
-                              ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
-                              : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                          }`}
-                        >
-                          <span className="truncate">{o.bezeichnung}</span>
-                          {active && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="border-t border-[var(--border-hairline)] pt-2.5">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                      Einheit
-                    </span>
-                    {filterEinheitId !== "" && (
-                      <button
-                        type="button"
-                        onClick={() => setFilterEinheitId("")}
-                        className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                      >
-                        Alle
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
-                    {filterObjektId !== "" ? (
-                      <div className="space-y-0.5">
-                        {einheiten
-                          .filter((e) => e.objekt_id === filterObjektId)
-                          .map((einh) => {
-                            const active = filterEinheitId === einh.id;
-                            return (
-                              <button
-                                key={einh.id}
-                                type="button"
-                                onClick={() =>
-                                  setFilterEinheitId(active ? "" : einh.id)
-                                }
-                                className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-xs transition-colors ${
-                                  active
-                                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
-                                    : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                                }`}
-                              >
-                                <span className="truncate">
-                                  {einh.bezeichnung}
-                                </span>
-                                {active && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
-                                )}
-                              </button>
-                            );
-                          })}
-                      </div>
-                    ) : (
-                      objekte.map((o) => {
-                        const objEinheiten = einheiten.filter(
-                          (e) => e.objekt_id === o.id,
-                        );
-                        if (objEinheiten.length === 0) return null;
-                        return (
-                          <div key={o.id} className="space-y-0.5">
-                            <div className="px-2 text-[11px] font-medium text-[var(--text-muted)] truncate">
-                              {o.bezeichnung}
-                            </div>
-                            {objEinheiten.map((einh) => {
-                              const active = filterEinheitId === einh.id;
-                              return (
-                                <button
-                                  key={einh.id}
-                                  type="button"
-                                  onClick={() =>
-                                    setFilterEinheitId(active ? "" : einh.id)
-                                  }
-                                  className={`flex w-full items-center justify-between rounded-md px-2 py-1 pl-3 text-left text-xs transition-colors ${
-                                    active
-                                      ? "bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium"
-                                      : "hover:bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                                  }`}
-                                >
-                                  <span className="truncate">
-                                    {einh.bezeichnung}
-                                  </span>
-                                  {active && (
-                                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-
-                {objektEinheitFilterCount > 0 && (
-                  <div className="border-t border-[var(--border-hairline)] pt-2.5 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFilterObjektId("");
-                        setFilterEinheitId("");
-                      }}
-                      className="text-xs font-medium text-[var(--accent-text)] hover:underline"
-                    >
-                      Spaltenfilter zurücksetzen
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>,
-          document.body,
-        )}
 
       {/* Modal: GiroCode */}
       {giroBuchung && (
@@ -2050,10 +1001,10 @@ export function BuchungenView({
                 </strong>
               </p>
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BuchungenView-bezahltDatum" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Zahlungsdatum *
                 </label>
-                <input
+                <input id="BuchungenView-bezahltDatum"
                   type="date"
                   required
                   value={bezahltDatum}
@@ -2061,6 +1012,7 @@ export function BuchungenView({
                   className="input-field tabular-nums"
                 />
               </div>
+              {errorMessage}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -2075,7 +1027,7 @@ export function BuchungenView({
                   disabled={savingBezahlt}
                   className="btn-primary"
                 >
-                  {savingBezahlt ? "Speichert …" : "Bestätigen"}
+                  {savingBezahlt ? "Speichert …" : "Als bezahlt markieren"}
                 </button>
               </div>
             </form>
@@ -2121,15 +1073,15 @@ export function BuchungenView({
             </div>
             <div className="p-4 flex-1 overflow-auto">
               {belegPreviewLoading ? (
-                <div className="py-16 text-center text-sm text-[var(--text-muted)]">
-                  Beleg wird geladen …
+                <div className="h-[38rem] flex items-center justify-center text-sm text-[var(--text-muted)]">
+                  {showBelegPreviewLoading ? "Beleg wird geladen …" : null}
                 </div>
               ) : belegPreview ? (
                 <PdfPreview
                   base64Daten={belegPreview.base64_daten}
                   mimeType={belegPreview.mime_type}
                   dateiname={belegPreview.dateiname}
-                  className="h-[620px]"
+                  className="h-[38rem]"
                 />
               ) : null}
             </div>
@@ -2175,10 +1127,10 @@ export function BuchungenView({
             <form onSubmit={(e) => void saveBuchung(e)} className="p-5 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formArt" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Buchungsart *
                   </label>
-                  <select
+                  <select id="BuchungenView-formArt"
                     value={formArt}
                     onChange={(e) => setFormArt(e.target.value as Buchungsart)}
                     className="input-field"
@@ -2186,7 +1138,7 @@ export function BuchungenView({
                     <option value="ausgabe">Ausgabe (−)</option>
                     <option value="miete_ist">Miete Ist (+)</option>
                     <option value="gutschrift">Gutschrift (+)</option>
-                    <option value="kaution">Kaution (+)</option>
+                    <option value="kaution">Kaution (±)</option>
                     <option value="nk_abrechnung_vorjahr">
                       NK Vorjahr (±)
                     </option>
@@ -2194,10 +1146,10 @@ export function BuchungenView({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formStatus" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Zahlungsstatus *
                   </label>
-                  <select
+                  <select id="BuchungenView-formStatus"
                     value={formStatus}
                     onChange={(e) =>
                       setFormStatus(e.target.value as Zahlungsstatus)
@@ -2210,10 +1162,10 @@ export function BuchungenView({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formBetragText" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Betrag brutto (€) *
                   </label>
-                  <input
+                  <input id="BuchungenView-formBetragText"
                     type="text"
                     required
                     placeholder="z. B. 125,00"
@@ -2225,77 +1177,19 @@ export function BuchungenView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                    Objekt *
-                  </label>
-                  <select
-                    value={formObjektId}
-                    onChange={(e) => {
-                      setFormObjektId(Number(e.target.value));
-                      setFormEinheitId(null);
-                    }}
-                    className="input-field"
-                  >
-                    {objekte.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {o.bezeichnung}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                    Einheit (optional)
-                  </label>
-                  <select
-                    value={formEinheitId ?? ""}
-                    onChange={(e) =>
-                      setFormEinheitId(
-                        e.target.value ? Number(e.target.value) : null,
-                      )
-                    }
-                    className="input-field"
-                  >
-                    <option value="">Gesamtobjekt</option>
-                    {formEinheiten.map((einh) => (
-                      <option key={einh.id} value={einh.id}>
-                        {einh.bezeichnung}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                    Vertrag (optional)
-                  </label>
-                  <select
-                    value={formVertragId ?? ""}
-                    onChange={(e) =>
-                      setFormVertragId(
-                        e.target.value ? Number(e.target.value) : null,
-                      )
-                    }
-                    className="input-field"
-                  >
-                    <option value="">— Kein Vertrag —</option>
-                    {vertraege.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.mietername}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                <BookingAssignment
+                  objekte={objekte} einheiten={einheiten} vertraege={vertraege}
+                  objektId={formObjektId} einheitId={formEinheitId} vertragId={formVertragId}
+                  onObjekt={setFormObjektId} onEinheit={setFormEinheitId} onVertrag={setFormVertragId}
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formKostenart" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Kostenart
                   </label>
-                  <select
+                  <select id="BuchungenView-formKostenart"
                     value={formKostenart}
                     onChange={(e) =>
                       setFormKostenart(
@@ -2314,10 +1208,10 @@ export function BuchungenView({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formAussteller" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Aussteller / Zahler
                   </label>
-                  <input
+                  <input id="BuchungenView-formAussteller"
                     type="text"
                     value={formAussteller}
                     onChange={(e) => setFormAussteller(e.target.value)}
@@ -2328,10 +1222,10 @@ export function BuchungenView({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formIban" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Empfänger-IBAN (optional, für GiroCode)
                   </label>
-                  <input
+                  <input id="BuchungenView-formIban"
                     type="text"
                     value={formIban}
                     onChange={(e) => setFormIban(e.target.value)}
@@ -2339,10 +1233,10 @@ export function BuchungenView({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formZweck" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Verwendungszweck (optional)
                   </label>
-                  <input
+                  <input id="BuchungenView-formZweck"
                     type="text"
                     value={formZweck}
                     onChange={(e) => setFormZweck(e.target.value)}
@@ -2352,10 +1246,10 @@ export function BuchungenView({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BuchungenView-formBeschreibung" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Beschreibung
                 </label>
-                <input
+                <input id="BuchungenView-formBeschreibung"
                   type="text"
                   value={formBeschreibung}
                   onChange={(e) => setFormBeschreibung(e.target.value)}
@@ -2365,10 +1259,10 @@ export function BuchungenView({
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formZahlungsdatum" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Zahlungsdatum {formStatus === "bezahlt" ? "*" : "(leer)"}
                   </label>
-                  <input
+                  <input id="BuchungenView-formZahlungsdatum"
                     type="date"
                     disabled={formStatus === "offen"}
                     required={formStatus === "bezahlt"}
@@ -2378,10 +1272,10 @@ export function BuchungenView({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formLeistungVon" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Leistung von
                   </label>
-                  <input
+                  <input id="BuchungenView-formLeistungVon"
                     type="date"
                     value={formLeistungVon}
                     onChange={(e) => setFormLeistungVon(e.target.value)}
@@ -2389,10 +1283,10 @@ export function BuchungenView({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formLeistungBis" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Leistung bis
                   </label>
-                  <input
+                  <input id="BuchungenView-formLeistungBis"
                     type="date"
                     value={formLeistungBis}
                     onChange={(e) => setFormLeistungBis(e.target.value)}
@@ -2400,10 +1294,10 @@ export function BuchungenView({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BuchungenView-formLohn35aText" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     § 35a Lohn (€)
                   </label>
-                  <input
+                  <input id="BuchungenView-formLohn35aText"
                     type="text"
                     value={formLohn35aText}
                     onChange={(e) => setFormLohn35aText(e.target.value)}
@@ -2412,9 +1306,11 @@ export function BuchungenView({
                 </div>
               </div>
 
+              {errorMessage}
               <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-hairline)]">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => setEditModalOpen(false)}
                   className="btn-secondary"
                 >

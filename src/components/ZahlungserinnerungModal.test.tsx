@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MietkontoUebersicht } from "../types/domain";
 import * as tauriApi from "../lib/tauri";
@@ -93,9 +93,11 @@ describe("ZahlungserinnerungModal", () => {
       betreff: "Zahlungserinnerung Miete",
       nachricht: "Hallo Hannah & Lukas Weber,\n\nbitte überweisen Sie den offenen Betrag.",
       fristIso: "2027-01-02",
-      heuteIso: "2026-12-23",
+      heuteIso: "2026-12-28",
     });
 
+    expect(html).toContain("Stand Mietkonto: 23.12.2026");
+    expect(html).toContain("28.12.2026");
     expect(html).toContain("size: A4 portrait;");
     expect(html).toContain("margin: 0;");
     expect(html).toContain("DE67 4334 3434 3434 00");
@@ -105,7 +107,7 @@ describe("ZahlungserinnerungModal", () => {
     expect(html).not.toContain("border-left");
   });
 
-  it("wechselt in die In-App-Briefvorschau und öffnet Google Mail per Auswahl", () => {
+  it("wechselt in die In-App-Briefvorschau und öffnet Google Mail per Auswahl", async () => {
     const externSpy = vi
       .spyOn(tauriApi, "extern_oeffnen")
       .mockResolvedValue(undefined);
@@ -125,7 +127,10 @@ describe("ZahlungserinnerungModal", () => {
     fireEvent.change(clientSelect, { target: { value: "gmail" } });
     fireEvent.click(screen.getByRole("button", { name: "In Google Mail öffnen" }));
 
-    expect(externSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(externSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Geöffnet")).toBeTruthy();
+    });
     expect(externSpy.mock.calls[0][0]).toContain(
       "https://mail.google.com/mail/?view=cm&fs=1",
     );

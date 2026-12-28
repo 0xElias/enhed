@@ -6,12 +6,11 @@ import {
   Check,
   CheckCircle2,
   DatabaseBackup,
+  FileText,
   FolderOpen,
   Info,
   KeyRound,
   Landmark,
-  Monitor,
-  Moon,
   Plus,
   RefreshCw,
   Save,
@@ -19,7 +18,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Sun,
   Trash2,
   UserCheck,
   Wand2,
@@ -38,6 +36,7 @@ import {
   bestand_neu_anlegen,
   bestand_pruefen,
   bestand_zip_exportieren,
+  datenordner_status,
   datenordner_waehlen_und_oeffnen,
   dialog_datei_speichern,
   dialog_ordner_waehlen,
@@ -48,11 +47,14 @@ import {
   ki_api_schluessel_speichern,
   objekte_liste,
   sicherung_erstellen,
+  isTauriRuntime,
 } from "../lib/tauri";
 import {
+  formatCentInput,
   formatIbanInput,
   formatTelefonDeutsch,
   getHeuteIso,
+  parseEuroToCent,
   pruefeIban,
 } from "../lib/format";
 import { type ThemeMode, useTheme } from "../lib/theme";
@@ -80,10 +82,17 @@ import {
   type ManuelleUpdatePruefung,
   sucheNachUpdateManuell,
 } from "../lib/updater";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { NotfallmappeModal } from "./NotfallmappeModal";
+import { ActionDropdown, SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
+import { useAsyncState } from "../hooks/useAsyncState";
 
 interface SettingsViewProps {
+  auftrag?: "datenbank_sichern" | "bestand_waehlen";
+  onHandled?: () => void;
   status: DatenordnerStatus;
-  onStatusChanged: (newStatus: DatenordnerStatus) => void;
+  onStatusChanged: (newStatus: DatenordnerStatus) => Promise<void>;
+  onStatusUnknown: (meldung: string) => void;
 }
 
 type SettingsKategorie =
@@ -110,11 +119,10 @@ const KATEGORIEN: Array<{
 const THEME_OPTIONS: {
   id: ThemeMode;
   label: string;
-  icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: "system", label: "System", icon: Monitor },
-  { id: "light", label: "Hell", icon: Sun },
-  { id: "dark", label: "Dunkel", icon: Moon },
+  { id: "system", label: "System" },
+  { id: "light", label: "Hell" },
+  { id: "dark", label: "Dunkel" },
 ];
 
 const FONT_SIZE_OPTIONS: {
@@ -126,7 +134,7 @@ const FONT_SIZE_OPTIONS: {
   { id: "large", label: "Groß" },
 ];
 
-export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
+export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag, onHandled }: SettingsViewProps) {
   const { mode, resolved, setMode } = useTheme();
   const { fontSize, setFontSize } = useFontSize();
   const [aktiveKategorie, setAktiveKategorie] =
@@ -138,13 +146,22 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
   const [absender, setAbsender] = useState<VermieterAbsender>(() =>
     loadVermieterAbsender(),
   );
-  const [einstellungen, setEinstellungen] = useState<Einstellungen | null>(null);
+  const {
+    data: einstellungen,
+    error: loadError,
+    hasLoaded,
+    isLoading,
+    showInitialLoading,
+    run: runLoad,
+    setData: setEinstellungen,
+  } = useAsyncState<Einstellungen>();
   const [objekte, setObjekte] = useState<Objekt[]>([]);
   const [einheiten, setEinheiten] = useState<Einheit[]>([]);
   const [profilScopes, setProfilScopes] = useState<
     Record<string, BankKontoScope>
   >(() => loadAllProfilScopes());
   const [ordnerInput, setOrdnerInput] = useState("");
+  const [ruecklageSatzInput, setRuecklageSatzInput] = useState("10,00");
   const [apiSchluesselInput, setApiSchluesselInput] = useState("");
   const [speichert, setSpeichert] = useState(false);
   const [sicherungErgebnis, setSicherungErgebnis] =
@@ -156,6 +173,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
   );
   const [neuerBestandOffen, setNeuerBestandOffen] = useState(false);
   const [neuerBestandName, setNeuerBestandName] = useState("");
+  const [notfallmappeOffen, setNotfallmappeOffen] = useState(false);
   const [updateCheckStatus, setUpdateCheckStatus] =
     useState<ManuelleUpdatePruefung | null>(null);
   const [updatePrueft, setUpdatePrueft] = useState(false);
@@ -166,6 +184,12 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
     section: string;
     text: string;
   } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "api-key" }
+    | { kind: "csv-profil"; id: string; name: string }
+    | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const timersRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -177,6 +201,18 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!auftrag || !hasLoaded || speichert) return;
+    setAktiveKategorie("datensicherung");
+    onHandled?.();
+    if (auftrag === "datenbank_sichern") void handleSicherung();
+    else requestAnimationFrame(() => document.getElementById("bestand-auswahl")?.focus());
+  }, [auftrag, hasLoaded, speichert, onHandled]);
+
+  useEffect(() => {
+    if (sicherungErgebnis) document.getElementById("sicherung-ergebnis")?.scrollIntoView?.({ block: "nearest" });
+  }, [sicherungErgebnis]);
 
   function markSaved(section: string, label = "Gespeichert") {
     setSectionError((prev) => (prev?.section === section ? null : prev));
@@ -194,26 +230,33 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
   }
 
   async function laden() {
-    const [res, objs, einhs] = await Promise.all([
-      einstellungen_laden(),
-      objekte_liste().catch(() => [] as Objekt[]),
-      einheiten_liste().catch(() => [] as Einheit[]),
-    ]);
-    setObjekte(objs);
-    setEinheiten(einhs);
-    setProfilScopes(loadAllProfilScopes());
-    const synced = syncAbsenderFromEinstellungen(res);
-    setAbsender(synced.absender);
-    if (synced.needsUpload) {
-      const migrated = await einstellungen_speichern({
-        ...res,
-        vermieter_absender: synced.absender,
-      });
-      setEinstellungen(migrated);
-    } else {
-      setEinstellungen(res);
-    }
-    setOrdnerInput(res.datenordner ?? status.datenordner ?? "");
+    await runLoad(async () => {
+      const [res, objs, einhs] = await Promise.all([
+        einstellungen_laden(),
+        objekte_liste().catch(() => [] as Objekt[]),
+        einheiten_liste().catch(() => [] as Einheit[]),
+      ]);
+      setObjekte(objs);
+      setEinheiten(einhs);
+      setProfilScopes(loadAllProfilScopes());
+      const synced = syncAbsenderFromEinstellungen(res);
+      setAbsender(synced.absender);
+      const finalEinstellungen = synced.needsUpload
+        ? await einstellungen_speichern({
+            ...res,
+            vermieter_absender: synced.absender,
+          })
+        : res;
+      setRuecklageSatzInput(
+        formatCentInput(
+          finalEinstellungen.instandhaltung_satz_cent_pro_qm ?? 1000,
+        ),
+      );
+      setOrdnerInput(
+        finalEinstellungen.datenordner ?? status.datenordner ?? "",
+      );
+      return finalEinstellungen;
+    }, "Einstellungen konnten nicht geladen werden.");
   }
 
   async function handleOrdnerDialog() {
@@ -223,103 +266,48 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
     }
   }
 
-  async function handleBestandWechseln(
-    zielPfad: string,
-    feedbackText = "Bestand gewechselt",
-  ) {
-    if (!zielPfad.trim()) return;
+  async function bestandOeffnen(oeffnen: () => Promise<DatenordnerStatus>) {
+    if (speichert) return;
     setSpeichert(true);
     setSectionError(null);
-    setPruefErgebnis(null);
-    setZipErgebnis(null);
-    setSicherungErgebnis(null);
     try {
-      const neu = await datenordner_waehlen_und_oeffnen(zielPfad.trim());
-      onStatusChanged(neu);
-      await laden();
-      if (neu.verbunden) {
-        markSaved("datenordner", feedbackText);
-      } else {
-        setSectionError({
-          section: "datenordner",
-          text: neu.fehler ?? "Datenordner konnte nicht geöffnet werden.",
-        });
+      const neu = await oeffnen();
+      if (!neu.verbunden && !neu.schreibgeschuetzt) {
+        throw new Error(neu.fehler ?? "Der Datenordner konnte nicht geöffnet werden.");
       }
+      await onStatusChanged(neu);
     } catch (err) {
-      setSectionError({
-        section: "datenordner",
-        text: err instanceof Error ? err.message : "Fehler beim Bestandwechsel",
-      });
+      const text = err instanceof Error ? err.message : "Der Bestand konnte nicht geöffnet werden.";
+      // Das Anlegen kann bereits den aktiven Ordner wechseln, bevor die Beispieldaten geladen sind.
+      const aktuell = await datenordner_status().catch(() => null);
+      if (!aktuell?.verbunden || aktuell.datenordner !== status.datenordner) {
+        onStatusUnknown(text + " Bitte prüfen Sie den aktiven Bestand vor der nächsten Eingabe.");
+      } else {
+        setSectionError({ section: "datenordner", text });
+      }
     } finally {
       setSpeichert(false);
     }
   }
 
-  async function handleOrdnerWechseln() {
-    await handleBestandWechseln(ordnerInput, "Ordner geöffnet");
+  function handleBestandWechseln(pfad: string) {
+    if (pfad.trim()) void bestandOeffnen(() => datenordner_waehlen_und_oeffnen(pfad.trim()));
   }
 
-  async function handleBeispielbestandAnsehen() {
-    if (!einstellungen) return;
-    setSpeichert(true);
-    setSectionError(null);
-    setPruefErgebnis(null);
-    setZipErgebnis(null);
-    setSicherungErgebnis(null);
-    try {
-      const bek = einstellungen.bekannte_bestaende ?? [];
-      const vorhandenesBeispiel = bek.find((b) =>
-        istBeispielBestandPfad(b.pfad, bek),
-      );
-      let neu: DatenordnerStatus;
-      if (vorhandenesBeispiel) {
-        neu = await datenordner_waehlen_und_oeffnen(vorhandenesBeispiel.pfad);
-      } else {
-        const leer = await bestand_neu_anlegen("Beispielbestand");
-        neu = await beispielbestand_laden(leer.datenordner);
-      }
-      onStatusChanged(neu);
-      await laden();
-      markSaved("datenordner", "Beispielbestand geöffnet");
-    } catch (err) {
-      setSectionError({
-        section: "datenordner",
-        text:
-          err instanceof Error
-            ? err.message
-            : "Beispielbestand konnte nicht geöffnet werden.",
-      });
-    } finally {
-      setSpeichert(false);
-    }
+  function handleBeispielbestandAnsehen() {
+    const bekannte = einstellungen?.bekannte_bestaende ?? [];
+    const beispiel = bekannte.find(b => istBeispielBestandPfad(b.pfad, bekannte));
+    if (beispiel) return handleBestandWechseln(beispiel.pfad);
+    void bestandOeffnen(async () => {
+      const leer = await bestand_neu_anlegen("Beispielbestand");
+      return beispielbestand_laden(leer.datenordner);
+    });
   }
 
-  async function handleNeuerBestandErstellen(e: React.FormEvent) {
+  function handleNeuerBestandErstellen(e: React.FormEvent) {
     e.preventDefault();
-    if (!neuerBestandName.trim()) return;
-    setSpeichert(true);
-    setSectionError(null);
-    setPruefErgebnis(null);
-    setZipErgebnis(null);
-    setSicherungErgebnis(null);
-    try {
-      const neu = await bestand_neu_anlegen(neuerBestandName.trim());
-      onStatusChanged(neu);
-      await laden();
-      setNeuerBestandName("");
-      setNeuerBestandOffen(false);
-      markSaved("datenordner", "Neuer Bestand angelegt");
-    } catch (err) {
-      setSectionError({
-        section: "datenordner",
-        text:
-          err instanceof Error
-            ? err.message
-            : "Neuer Bestand konnte nicht angelegt werden.",
-      });
-    } finally {
-      setSpeichert(false);
-    }
+    const name = neuerBestandName.trim();
+    if (name) void bestandOeffnen(() => bestand_neu_anlegen(name));
   }
 
   async function handleBestandPruefen() {
@@ -353,7 +341,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
       if (!ziel) return;
       const res = await bestand_zip_exportieren(ziel);
       setZipErgebnis(res);
-      markSaved("datenordner", "Komplett-Backup gespeichert");
+      markSaved("datenordner", isTauriRuntime() ? "Komplett-Backup gespeichert" : "Backup simuliert");
     } catch (err) {
       setSectionError({
         section: "datenordner",
@@ -368,13 +356,14 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
   }
 
   async function handleSicherung() {
+    setSicherungErgebnis(null);
     setSpeichert(true);
     setSectionError(null);
     try {
       const res = await sicherung_erstellen();
       setSicherungErgebnis(res);
       if (res.integritaet_ok) {
-        markSaved("datenordner", "Gesichert");
+        markSaved("datenordner", isTauriRuntime() ? "Gesichert" : "Sicherung simuliert");
       } else {
         setSectionError({
           section: "datenordner",
@@ -468,6 +457,21 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
     setEinstellungen(saved);
   }
 
+  async function executeDelete() {
+    if (!pendingDelete || deleteBusy) return;
+    setDeleteBusy(true);
+    try {
+      if (pendingDelete.kind === "api-key") {
+        await handleKeyLoeschen();
+      } else {
+        await handleProfilLoeschen(pendingDelete.id);
+      }
+      setPendingDelete(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
   async function handleAbsenderSpeichern(e: React.FormEvent) {
     e.preventDefault();
     if (!einstellungen) return;
@@ -489,6 +493,66 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
           err instanceof Error
             ? err.message
             : "Absenderdaten konnten nicht gespeichert werden.",
+      });
+    } finally {
+      setSpeichert(false);
+    }
+  }
+
+  async function handleRuecklageToggle(aktiv: boolean) {
+    if (!einstellungen || speichert) return;
+    setSpeichert(true);
+    setSectionError((prev) => (prev?.section === "ruecklage" ? null : prev));
+    try {
+      const saved = await einstellungen_speichern({
+        ...einstellungen,
+        instandhaltung_ruecklage_aktiv: aktiv,
+      });
+      setEinstellungen(saved);
+      markSaved("ruecklage", "Gespeichert");
+    } catch (err) {
+      setSectionError({
+        section: "ruecklage",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Rücklagen-Einstellung konnte nicht gespeichert werden.",
+      });
+    } finally {
+      setSpeichert(false);
+    }
+  }
+
+  async function handleRuecklageSatzSpeichern(e: React.FormEvent) {
+    e.preventDefault();
+    if (!einstellungen || speichert) return;
+    const parsedCent = parseEuroToCent(ruecklageSatzInput);
+    if (parsedCent === null || parsedCent < 0) {
+      setSectionError({
+        section: "ruecklage",
+        text: "Bitte einen gültigen Betrag ab 0,00 €/m² eingeben (z. B. 10,00).",
+      });
+      return;
+    }
+    setSpeichert(true);
+    setSectionError((prev) => (prev?.section === "ruecklage" ? null : prev));
+    try {
+      const saved = await einstellungen_speichern({
+        ...einstellungen,
+        instandhaltung_satz_cent_pro_qm: parsedCent,
+      });
+      setEinstellungen(saved);
+      setRuecklageSatzInput(
+        formatCentInput(saved.instandhaltung_satz_cent_pro_qm),
+      );
+      markSaved("ruecklage", "Gespeichert");
+    } catch (err) {
+      setSectionError({
+        section: "ruecklage",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Instandhaltungssatz konnte nicht gespeichert werden.",
       });
     } finally {
       setSpeichert(false);
@@ -523,19 +587,13 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
     }
   }
 
-  if (!einstellungen) {
-    return (
-      <div className="py-6 text-sm text-[var(--text-secondary)]">
-        Lade Einstellungen…
-      </div>
-    );
-  }
-
   const ibanPruefung = pruefeIban(absender.iban);
-  const aktuellerIstBeispiel = istBeispielBestandPfad(
-    status.datenordner,
-    einstellungen.bekannte_bestaende,
-  );
+  const aktuellerIstBeispiel = einstellungen
+    ? istBeispielBestandPfad(
+        status.datenordner,
+        einstellungen.bekannte_bestaende,
+      )
+    : false;
 
   return (
     <div className="w-full max-w-5xl space-y-6">
@@ -563,6 +621,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 key={kat.id}
                 type="button"
                 onClick={() => setAktiveKategorie(kat.id)}
+                aria-current={aktiv ? "page" : undefined}
                 className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm whitespace-nowrap transition-colors cursor-pointer ${
                   aktiv
                     ? "bg-[var(--bg-hover)] font-semibold text-[var(--text-primary)]"
@@ -583,10 +642,25 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
         </nav>
 
         {/* Rechter fokussierter Inhaltsbereich (ruhige Struktur mit Trennlinien statt Kasten-in-Kasten) */}
-        <div className="flex-1 min-w-0 max-w-2xl w-full">
+        <div className="@container flex-1 min-w-0 max-w-2xl w-full">
+          {!hasLoaded || !einstellungen ? (
+            loadError ? (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
+                {loadError}
+              </div>
+            ) : (
+              <div
+                className="py-6 text-sm text-[var(--text-secondary)]"
+                aria-busy={isLoading}
+              >
+                {showInitialLoading ? "Lade Einstellungen…" : "\u00A0"}
+              </div>
+            )
+          ) : (
+            <>
           {aktiveKategorie === "allgemein" && (
             <section className="space-y-6">
-              <div className="border-b border-[var(--border-hairline)] pb-3">
+              <div className="border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem] flex flex-col justify-center">
                 <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                   Allgemein
                 </h2>
@@ -596,7 +670,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               </div>
 
               <div className="divide-y divide-[var(--border-hairline)]">
-                <div className="pb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="pb-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                   <div>
                     <div className="text-sm font-medium text-[var(--text-primary)]">
                       Erscheinungsbild
@@ -611,36 +685,18 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                           : "Helles Design dauerhaft aktiv."}
                     </p>
                   </div>
-                  <div
-                    className="inline-flex flex-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
-                    role="radiogroup"
-                    aria-label="Erscheinungsbild wählen"
-                  >
-                    {THEME_OPTIONS.map((opt) => {
-                      const Icon = opt.icon;
-                      const aktiv = mode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={aktiv}
-                          onClick={() => setMode(opt.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                            aktiv
-                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          <Icon className="h-3.5 w-3.5" />
-                          <span>{opt.label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <SegmentedControl<ThemeMode>
+                    ariaLabel="Erscheinungsbild wählen"
+                    value={mode}
+                    onChange={setMode}
+                    options={THEME_OPTIONS.map((opt) => ({
+                      value: opt.id,
+                      label: opt.label,
+                    }))}
+                  />
                 </div>
 
-                <div className="py-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="py-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                   <div>
                     <div className="text-sm font-medium text-[var(--text-primary)]">
                       Textgröße
@@ -653,34 +709,18 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                           : "Normale Desktop-Textgröße."}
                     </p>
                   </div>
-                  <div
-                    className="inline-flex flex-wrap rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1 shrink-0"
-                    role="radiogroup"
-                    aria-label="Textgröße wählen"
-                  >
-                    {FONT_SIZE_OPTIONS.map((opt) => {
-                      const aktiv = fontSize === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={aktiv}
-                          onClick={() => setFontSize(opt.id)}
-                          className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                            aktiv
-                              ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <SegmentedControl<FontSizeMode>
+                    ariaLabel="Textgröße wählen"
+                    value={fontSize}
+                    onChange={setFontSize}
+                    options={FONT_SIZE_OPTIONS.map((opt) => ({
+                      value: opt.id,
+                      label: opt.label,
+                    }))}
+                  />
                 </div>
 
-                <div className="pt-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="pt-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                   <div>
                     <div className="text-sm font-medium text-[var(--text-primary)]">
                       E-Mail-Versand für Zahlungserinnerungen
@@ -698,13 +738,97 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                       setEmailClient(next);
                       saveEmailClientModus(next);
                     }}
-                    className="input-field sm:w-52 text-xs shrink-0"
+                    className="input-field @min-[32rem]:w-52 text-xs shrink-0"
                   >
                     <option value="system">E-Mail-App (Windows)</option>
                     <option value="gmail">Google Mail (Browser)</option>
                     <option value="outlook_web">Outlook Web (Browser)</option>
                   </select>
                 </div>
+              </div>
+
+              <div className="border-t border-[var(--border-hairline)] pt-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                      Kennzahlen &amp; Berechnung
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      Kalkulatorische Instandhaltungsrücklage für die
+                      Jahresauswertung auf der Übersicht.
+                    </p>
+                  </div>
+                  {savedBadge.ruecklage && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent-text)]">
+                      <Check className="h-3.5 w-3.5 animate-save-pop" />
+                      {savedBadge.ruecklage}
+                    </span>
+                  )}
+                </div>
+
+                <div className="divide-y divide-[var(--border-hairline)]">
+                  <div className="pb-5">
+                    <ToggleSwitch
+                      checked={einstellungen.instandhaltung_ruecklage_aktiv}
+                      disabled={speichert}
+                      onChange={(checked) =>
+                        void handleRuecklageToggle(checked)
+                      }
+                      label="Instandhaltungsrücklage im Netto-Überschuss berücksichtigen"
+                      description="Zieht die kalkulatorische Jahresrücklage auf der Übersicht vom Netto-Überschuss ab."
+                    />
+                  </div>
+
+                  <form
+                    onSubmit={(e) => void handleRuecklageSatzSpeichern(e)}
+                    className="pt-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between"
+                  >
+                    <div>
+                      <label
+                        htmlFor="instandhaltung-satz-input"
+                        className="block text-sm font-medium text-[var(--text-primary)]"
+                      >
+                        Instandhaltungssatz je Quadratmeter und Jahr
+                      </label>
+                      <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        Wird auf die Gesamtwohnfläche aller Einheiten
+                        hochgerechnet (Standard: 10,00 €/m²).
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div className="relative flex items-center">
+                        <input
+                          id="instandhaltung-satz-input"
+                          type="text"
+                          inputMode="decimal"
+                          value={ruecklageSatzInput}
+                          onChange={(e) =>
+                            setRuecklageSatzInput(e.target.value)
+                          }
+                          placeholder="10,00"
+                          className="input-field w-28 pr-12 text-right tabular-nums"
+                        />
+                        <span className="pointer-events-none absolute right-3 text-xs text-[var(--text-muted)]">
+                          €/m²
+                        </span>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={speichert}
+                        className="btn-secondary shrink-0 text-xs"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        <span>Übernehmen</span>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                {sectionError?.section === "ruecklage" && (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
+                    {sectionError.text}
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -714,7 +838,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               onSubmit={(e) => void handleAbsenderSpeichern(e)}
               className="space-y-6"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem]">
                 <div>
                   <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                     Vermieter &amp; Bank
@@ -747,7 +871,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               </div>
 
               <div className="space-y-5">
-                <div className="grid gap-4 sm:grid-cols-2">
+                <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       Vorname
@@ -778,7 +902,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                   </div>
                 </div>
 
-                <div className="grid gap-4 sm:grid-cols-2">
+                <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       Straße &amp; Hausnummer
@@ -825,7 +949,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                     />
                   </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                     <div>
                       <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                         Festnetz
@@ -927,7 +1051,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 <button
                   type="submit"
                   disabled={speichert}
-                  className={savedBadge.absender ? "btn-primary" : "btn-secondary"}
+                  className="btn-primary"
                 >
                   {savedBadge.absender ? (
                     <>
@@ -950,7 +1074,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               onSubmit={handleEinstellungenSpeichern}
               className="space-y-6"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem]">
                 <div>
                   <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                     KI &amp; Belege
@@ -974,8 +1098,8 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 </span>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="sm:col-span-2">
+              <div className="grid gap-4 @min-[28rem]:grid-cols-2">
+                <div className="@min-[28rem]:col-span-2">
                   <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     API-Endpunkt (Base URL)
                   </label>
@@ -1069,7 +1193,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                   Wird niemals im Klartext angezeigt und nie in JSON oder SQLite
                   abgelegt.
                 </p>
-                <div className="flex flex-col gap-2 sm:flex-row">
+                <div className="flex flex-col gap-2 @min-[32rem]:flex-row">
                   <input
                     type="password"
                     value={apiSchluesselInput}
@@ -1098,9 +1222,9 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                   {einstellungen.hat_api_schluessel && (
                     <button
                       type="button"
-                      onClick={handleKeyLoeschen}
+                      onClick={() => setPendingDelete({ kind: "api-key" })}
                       disabled={speichert}
-                      className="btn-secondary shrink-0 text-xs text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
+                      className="btn-destructive-outline shrink-0 text-xs"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       Entfernen
@@ -1113,7 +1237,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
 
           {aktiveKategorie === "csv" && (
             <section className="space-y-6">
-              <div className="border-b border-[var(--border-hairline)] pb-3">
+              <div className="border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem] flex flex-col justify-center">
                 <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                   Bank-Importprofile
                 </h2>
@@ -1164,8 +1288,14 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleProfilLoeschen(profil.id)}
-                          className="btn-secondary shrink-0 px-2.5 py-1.5 text-xs text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/50"
+                          onClick={() =>
+                            setPendingDelete({
+                              kind: "csv-profil",
+                              id: profil.id,
+                              name: profil.name,
+                            })
+                          }
+                          className="btn-destructive-outline shrink-0 px-2.5 py-1.5 text-xs"
                           title="Profil löschen"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1181,7 +1311,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
 
           {aktiveKategorie === "datensicherung" && (
             <section className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem]">
                 <div>
                   <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                     Konto &amp; Datensicherung
@@ -1250,7 +1380,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 {neuerBestandOffen && (
                   <form
                     onSubmit={(e) => void handleNeuerBestandErstellen(e)}
-                    className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 flex flex-col gap-3 sm:flex-row sm:items-end"
+                    className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-end"
                   >
                     <div className="flex-1">
                       <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
@@ -1279,7 +1409,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                       <button
                         type="submit"
                         disabled={speichert || !neuerBestandName.trim()}
-                        className="btn-primary"
+                        className="btn-secondary"
                       >
                         Anlegen &amp; öffnen
                       </button>
@@ -1289,7 +1419,8 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
 
                 {einstellungen.bekannte_bestaende &&
                   einstellungen.bekannte_bestaende.length > 0 && (
-                    <div className="divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
+                    <div id="bestand-auswahl" tabIndex={-1} role="group" aria-label="Bestand auswählen"
+                      className="divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
                       {einstellungen.bekannte_bestaende.map((profil) => {
                         const istAktiv =
                           (status.datenordner ?? "").trim().toLowerCase() ===
@@ -1317,9 +1448,8 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                             {!istAktiv && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  void handleBestandWechseln(profil.pfad)
-                                }
+                                aria-label={"Wechseln zu " + profil.name}
+                                onClick={() => handleBestandWechseln(profil.pfad)}
                                 disabled={speichert}
                                 className="btn-secondary shrink-0 px-3 py-1.5 text-xs"
                               >
@@ -1334,39 +1464,70 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               </div>
 
               {/* Sicherungs-Aktionen */}
-              <div className="space-y-3">
-                <span className="block text-sm font-medium text-[var(--text-primary)]">
-                  Backup &amp; Integritätsprüfung
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleZipBackupExport}
-                    disabled={speichert || !status.verbunden}
-                    className="btn-primary text-xs"
-                  >
-                    <Archive className="h-3.5 w-3.5" />
-                    Komplett-Backup als ZIP
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleBestandPruefen}
-                    disabled={speichert || !status.verbunden}
-                    className="btn-secondary text-xs"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    Bestand prüfen
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSicherung}
-                    disabled={speichert || !status.verbunden}
-                    className="btn-secondary text-xs"
-                  >
-                    <DatabaseBackup className="h-3.5 w-3.5" />
-                    Datenbank sichern
-                  </button>
+              <div className="border-t border-[var(--border-hairline)] pt-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Backup &amp; Integritätsprüfung
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Für einen Umzug auf einen anderen Computer wählen Sie das komplette ZIP-Archiv. Es enthält auch Belege und Fotos.
+                  </p>
                 </div>
+                <ActionDropdown
+                  variant="primary"
+                  label="Sichern & Prüfen"
+                  icon={<Archive className="h-4 w-4" />}
+                  disabled={speichert || !status.verbunden}
+                  items={[
+                    {
+                      id: "zip-backup",
+                      label: "Komplett-Backup als ZIP",
+                      description:
+                        "Datenbank inkl. aller verknüpften Belege & Akten-Medien exportieren",
+                      icon: <Archive className="h-4 w-4" />,
+                      onSelect: () => void handleZipBackupExport(),
+                    },
+                    {
+                      id: "db-sicherung",
+                      label: "Datenbank sichern",
+                      description:
+                        "Nur die Datenbank kopieren und prüfen, ohne Belege und Fotos",
+                      icon: <DatabaseBackup className="h-4 w-4" />,
+                      onSelect: () => void handleSicherung(),
+                    },
+                    {
+                      id: "bestand-pruefen",
+                      label: "Bestand prüfen",
+                      description:
+                        "Datenbank und SHA-256-Prüfsummen aller Dateien verifizieren",
+                      icon: <ShieldCheck className="h-4 w-4" />,
+                      onSelect: () => void handleBestandPruefen(),
+                    },
+                  ]}
+                />
+              </div>
+
+              {/* Notfallmappe (PDF) */}
+              <div className="border-t border-[var(--border-hairline)] pt-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Notfallmappe für Angehörige &amp; Verwalter
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                    Kompakte Bestandsübersicht mit Stammdaten, Objekten,
+                    Mietverträgen, Darlehen und Zählern zum Ausdrucken oder als
+                    PDF.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNotfallmappeOffen(true)}
+                  disabled={!status.verbunden}
+                  className="btn-secondary shrink-0 text-xs"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  Notfallmappe (PDF)
+                </button>
               </div>
 
               {/* Bestehenden Ordner manuell öffnen */}
@@ -1391,7 +1552,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={handleOrdnerWechseln}
+                    onClick={() => handleBestandWechseln(ordnerInput)}
                     disabled={speichert || !ordnerInput.trim()}
                     className="btn-secondary shrink-0 text-xs"
                   >
@@ -1472,7 +1633,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-900 space-y-1 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
                   <div className="flex items-center gap-1.5 font-semibold">
                     <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-                    Komplett-Backup (ZIP) erstellt ({zipErgebnis.anzahl_belege}{" "}
+                    {isTauriRuntime() ? "Komplett-Backup (ZIP) erstellt" : "Demo ohne gespeicherte ZIP-Datei"} ({zipErgebnis.anzahl_belege}{" "}
                     {zipErgebnis.anzahl_belege === 1 ? "Beleg" : "Belege"}
                     {typeof zipErgebnis.anzahl_medien === "number"
                       ? `, ${zipErgebnis.anzahl_medien} ${
@@ -1493,12 +1654,14 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               )}
 
               {sicherungErgebnis && (
-                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-900 space-y-1 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
-                  <div className="flex items-center gap-1.5 font-semibold">
-                    <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-                    Datenbank-Sicherung erfolgreich (PRAGMA integrity_check:{" "}
-                    {sicherungErgebnis.integritaet_ok ? "ok" : "Fehler"})
-                  </div>
+                <div id="sicherung-ergebnis" role="status" className={sicherungErgebnis.integritaet_ok
+                  ? "rounded-xl bg-[var(--accent-soft)] p-3.5 text-sm text-[var(--accent-text)]"
+                  : "rounded-xl bg-amber-50 p-3.5 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200"}>
+                  <p className="font-semibold">
+                    {sicherungErgebnis.integritaet_ok
+                      ? isTauriRuntime() ? "Datenbank gesichert und geprüft." : "Die Browser-Demo hat die Sicherung nur simuliert. Es wurde keine Datei erstellt."
+                      : "Prüfung fehlgeschlagen. Bitte die bisherige Sicherung aufbewahren."}
+                  </p>
                   <div className="font-mono break-all">
                     {sicherungErgebnis.dateipfad}
                   </div>
@@ -1517,7 +1680,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
 
           {aktiveKategorie === "updates" && (
             <section className="space-y-6">
-              <div className="border-b border-[var(--border-hairline)] pb-3">
+              <div className="border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem] flex flex-col justify-center">
                 <h2 className="text-lg font-semibold text-[var(--text-primary)]">
                   Updates &amp; Info
                 </h2>
@@ -1535,7 +1698,7 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
                 </div>
 
                 <div className="py-5 space-y-4">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                     <div>
                       <div className="text-sm font-medium text-[var(--text-primary)]">
                         Automatische Update-Prüfung
@@ -1608,8 +1771,39 @@ export function SettingsView({ status, onStatusChanged }: SettingsViewProps) {
               </div>
             </section>
           )}
+            </>
+          )}
         </div>
       </div>
+
+      <NotfallmappeModal
+        open={notfallmappeOffen}
+        onClose={() => setNotfallmappeOffen(false)}
+      />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete?.kind === "api-key"
+            ? "API-Schlüssel entfernen"
+            : "Bank-Importprofil löschen"
+        }
+        message={
+          pendingDelete?.kind === "api-key"
+            ? "Hinterlegten API-Schlüssel wirklich aus dem Windows-Schlüsselbund entfernen?"
+            : pendingDelete?.kind === "csv-profil"
+              ? `Bank-Importprofil „${pendingDelete.name}“ wirklich löschen?`
+              : ""
+        }
+        confirmLabel={
+          pendingDelete?.kind === "api-key" ? "Entfernen" : "Löschen"
+        }
+        busy={deleteBusy}
+        onCancel={() => {
+          if (!deleteBusy) setPendingDelete(null);
+        }}
+        onConfirm={() => void executeDelete()}
+      />
     </div>
   );
 }

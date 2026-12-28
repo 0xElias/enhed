@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -34,10 +34,11 @@ import {
 import {
   einheit_speichern,
   einheiten_liste,
+  einstellungen_laden,
   ki_vertrag_auslesen,
   mietkondition_loeschen,
   mietkondition_speichern,
-  mietkonditionen_liste,
+  mietkonditionen_nach_vertrag,
   objekte_liste,
   vertrag_loeschen,
   vertrag_speichern,
@@ -53,6 +54,71 @@ import { InseratModal } from "./InseratModal";
 import { findeNachfolgeVertrag } from "../lib/vertragsStatus";
 import { addDaysIso } from "../lib/absender";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { useAsyncData } from "../hooks/useAsyncState";
+import { SegmentedControl } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
+
+function optionalerBetrag(text: string) {
+  return text.trim() ? parseEuroToCent(text) : 0;
+}
+
+interface VertragsfeldProps {
+  label: string;
+  wert: string;
+  setzen: (wert: string) => void;
+  typ?: "date" | "text" | "geld" | "iban";
+  required?: boolean;
+  placeholder?: string;
+  hinweis?: string | null;
+}
+
+function Vertragsfeld({
+  label, wert, setzen, typ = "text", required, placeholder, hinweis,
+}: VertragsfeldProps) {
+  const id = useId();
+  return (
+    <div className="min-w-0">
+      <label htmlFor={id} className="block text-sm font-medium text-[var(--text-secondary)] mb-1">
+        {label}{required && " *"}
+      </label>
+      <input id={id} type={typ === "date" ? "date" : "text"}
+        required={required} placeholder={placeholder ?? (typ === "geld" ? "0,00" : undefined)}
+        min={typ === "date" ? "1900-01-01" : undefined}
+        max={typ === "date" ? "2200-12-31" : undefined}
+        value={wert} onChange={(e) => setzen(e.target.value)}
+        aria-describedby={hinweis ? id + "-hinweis" : undefined}
+        className={`input-field tabular-nums ${typ === "iban" ? "font-mono" : ""}`}
+      />
+      {hinweis && (
+        <p id={id + "-hinweis"} className={`mt-1 text-xs ${typ === "iban"
+          ? "text-amber-700 dark:text-amber-300" : "text-[var(--text-secondary)]"}`}>
+          {hinweis}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function Mietfelder({ ab, kalt, nk, setAb, setKalt, setNk, required = false }: {
+  ab: string; kalt: string; nk: string; required?: boolean;
+  setAb: (v: string) => void; setKalt: (v: string) => void; setNk: (v: string) => void;
+}) {
+  const kaltCent = optionalerBetrag(kalt);
+  const nkCent = optionalerBetrag(nk);
+  return (
+    <>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <Vertragsfeld label="Gültig ab" typ="date" wert={ab} setzen={setAb} required={required} />
+        <Vertragsfeld label="Kaltmiete (€)" typ="geld" wert={kalt} setzen={setKalt}
+          placeholder="z. B. 820,00" required={required} />
+        <Vertragsfeld label="Nebenkosten (€)" typ="geld" wert={nk} setzen={setNk} placeholder="z. B. 210,00" />
+      </div>
+      {(kalt.trim() || nk.trim()) && kaltCent !== null && nkCent !== null && kaltCent >= 0 && nkCent >= 0 && (
+        <p className="text-sm tabular-nums">Gesamt pro Monat <strong>{formatCent(kaltCent + nkCent)}</strong></p>
+      )}
+    </>
+  );
+}
 
 type WizardStep = 1 | 2 | 3;
 
@@ -61,6 +127,8 @@ interface VertraegeViewProps {
   onFocusVertragHandled?: () => void;
   prefillEinheitId?: number | null;
   onPrefillEinheitHandled?: () => void;
+  openNewVertragRequest?: boolean;
+  onOpenNewVertragHandled?: () => void;
   onOpenMietkonto?: (vertragId: number) => void;
 }
 
@@ -69,16 +137,26 @@ export function VertraegeView({
   onFocusVertragHandled,
   prefillEinheitId = null,
   onPrefillEinheitHandled,
+  openNewVertragRequest,
+  onOpenNewVertragHandled,
   onOpenMietkonto,
 }: VertraegeViewProps = {}) {
-  const [objekte, setObjekte] = useState<Objekt[]>([]);
-  const [einheiten, setEinheiten] = useState<Einheit[]>([]);
-  const [vertraege, setVertraege] = useState<Vertrag[]>([]);
-  const [konditionenMap, setKonditionenMap] = useState<
-    Record<number, Mietkondition[]>
-  >({});
-  const [loading, setLoading] = useState(true);
+  const {
+    data, error: ladeFehler, hasLoaded, isLoading: loading, showInitialLoading, reload: loadAll,
+  } = useAsyncData(async () => {
+    const [objekte, einheiten, vertraege, konditionenMap, einstellungen] = await Promise.all([
+      objekte_liste(), einheiten_liste(), vertraege_liste(), mietkonditionen_nach_vertrag(), einstellungen_laden(),
+    ]);
+    return { objekte, einheiten, vertraege, konditionenMap, stichtag: einstellungen.stichtag_standard.trim() };
+  }, [], { fallbackError: "Verträge konnten nicht geladen werden." });
+  const { objekte = [], einheiten = [], vertraege = [], konditionenMap = {} } = data ?? {};
   const [error, setError] = useState<string | null>(null);
+  const fehlermeldung = (error || ladeFehler) && (
+    <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+      {error || ladeFehler}
+      {ladeFehler && <button type="button" className="btn-secondary ml-3" onClick={() => void loadAll()}>Erneut versuchen</button>}
+    </div>
+  );
 
   // Vertrag-Modal (schrittweise, ohne Pflichtfeld-Wand)
   const [modalOpen, setModalOpen] = useState(false);
@@ -132,78 +210,31 @@ export function VertraegeView({
     bezugsfreiAb: string | null;
   } | null>(null);
   const cardRefs = useRef<Record<number, HTMLElement | null>>({});
-  const loadSeqRef = useRef(0);
+  const kiAuftrag = useRef(0);
+  const [kondAktion, setKondAktion] = useState<{
+    titel: string; text: string; bestaetigen: string; ausfuehren: () => void;
+  } | null>(null);
   const heuteIso = useMemo(() => getHeuteIso(), []);
 
-  const partnerLinks = useMemo(() => {
-    const nachfolgerById = new Map<number, Vertrag>();
-    const sortiert = [...vertraege].sort((a, b) => {
-      const d = a.vertragsbeginn.localeCompare(b.vertragsbeginn);
-      return d !== 0 ? d : a.id - b.id;
-    });
-    for (const v of sortiert) {
-      const nach = findeNachfolgeVertrag(v, sortiert);
-      if (nach) {
-        nachfolgerById.set(v.id, nach);
-      }
-    }
-    return { nachfolgerById };
-  }, [vertraege]);
-
-  useEscapeKey(modalOpen && !saving, () => setModalOpen(false));
-  useEscapeKey(kondVertrag !== null && !savingKondition, () =>
-    setKondVertrag(null),
-  );
-
-  const loadAll = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
+  function closeVertrag() {
+    if (saving) return;
+    kiAuftrag.current++;
+    setKiLoading(false);
+    setModalOpen(false);
     setError(null);
-    try {
-      const [objs, einhs, verts] = await Promise.all([
-        objekte_liste(),
-        einheiten_liste(),
-        vertraege_liste(),
-      ]);
-      if (seq !== loadSeqRef.current) return;
+  }
 
-      const kondEntries = await Promise.all(
-        verts.map(async (v) => {
-          const list = await mietkonditionen_liste(v.id);
-          return [v.id, list] as const;
-        }),
-      );
-      if (seq !== loadSeqRef.current) return;
+  function closeKonditionen() {
+    if (savingKondition || kondAktion) return;
+    setKondVertrag(null);
+    setError(null);
+  }
 
-      const map: Record<number, Mietkondition[]> = {};
-      for (const [vid, list] of kondEntries) {
-        map[vid] = list;
-      }
-
-      setObjekte(objs);
-      setEinheiten(einhs);
-      setVertraege(verts);
-      setKonditionenMap(map);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Verträge konnten nicht geladen werden.",
-      );
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
+  useEscapeKey(modalOpen && !saving, closeVertrag);
+  useEscapeKey(kondVertrag !== null && !savingKondition && !kondAktion, closeKonditionen);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
-
-  useEffect(() => {
-    if (focusVertragId === null || loading) return;
+    if (focusVertragId === null || loading || !hasLoaded) return;
     const target = vertraege.find((v) => v.id === focusVertragId);
     if (!target) {
       onFocusVertragHandled?.();
@@ -214,25 +245,20 @@ export function VertraegeView({
     }
     setExpandedFolgeIds((prev) => ({ ...prev, [focusVertragId]: true }));
     setHighlightedId(focusVertragId);
-    const timer = window.setTimeout(() => {
-      const el = cardRefs.current[focusVertragId];
-      if (el && typeof el.scrollIntoView === "function") {
-        el.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    }, 60);
+    setStatusFilter("alle");
     onFocusVertragHandled?.();
-    return () => window.clearTimeout(timer);
-  }, [focusVertragId, loading, vertraege, heuteIso, onFocusVertragHandled]);
+  }, [focusVertragId, loading, hasLoaded, vertraege, heuteIso, onFocusVertragHandled]);
 
   const openNewVertrag = useCallback(
     (targetEinheitId?: number) => {
-      const stichtag = getStandardStichtag();
+      const stichtag = data?.stichtag || getStandardStichtag();
       const defaultEinheit =
         (targetEinheitId
           ? einheiten.find((e) => e.id === targetEinheitId)
           : undefined) ??
         einheiten.find((e) => e.nutzungsart !== "eigengenutzt") ??
         einheiten[0];
+      setError(null);
       setEditingVertrag(null);
       setStep(1);
       setEinheitId(defaultEinheit?.id ?? 0);
@@ -253,17 +279,20 @@ export function VertraegeView({
       setKiError(null);
       setModalOpen(true);
     },
-    [einheiten],
+    [einheiten, data?.stichtag],
   );
 
   useEffect(() => {
-    if (prefillEinheitId === null || loading) return;
-    openNewVertrag(prefillEinheitId);
-    onPrefillEinheitHandled?.();
-  }, [prefillEinheitId, loading, openNewVertrag, onPrefillEinheitHandled]);
+    if ((!openNewVertragRequest && prefillEinheitId === null) || loading || !hasLoaded) return;
+    if (einheiten.length) openNewVertrag(prefillEinheitId ?? undefined);
+    if (prefillEinheitId !== null) onPrefillEinheitHandled?.();
+    if (openNewVertragRequest) onOpenNewVertragHandled?.();
+  }, [prefillEinheitId, openNewVertragRequest, loading, hasLoaded, einheiten, openNewVertrag,
+    onPrefillEinheitHandled, onOpenNewVertragHandled]);
 
   useEffect(() => {
     if (highlightedId === null) return;
+    cardRefs.current[highlightedId]?.scrollIntoView?.({ block: "center" });
     const timer = window.setTimeout(() => setHighlightedId(null), 2600);
     return () => window.clearTimeout(timer);
   }, [highlightedId]);
@@ -275,17 +304,18 @@ export function VertraegeView({
     return obj ? `${obj.bezeichnung} · ${einheit.bezeichnung}` : einheit.bezeichnung;
   }
 
-  function getAktuelleKondition(vertragId: number): Mietkondition | null {
-    const list = konditionenMap[vertragId] ?? [];
-    if (list.length === 0) return null;
-    const sorted = [...list].sort((a, b) =>
-      b.gueltig_ab.localeCompare(a.gueltig_ab),
-    );
-    return sorted[0];
+  function getAktuelleKondition(v: Vertrag): Mietkondition | null {
+    const stichtag = v.vertragsende && v.vertragsende < heuteIso
+      ? v.vertragsende : v.vertragsbeginn > heuteIso ? v.vertragsbeginn : heuteIso;
+    return (konditionenMap[v.id] ?? []).reduce<Mietkondition | null>((aktuell, k) =>
+      k.gueltig_ab <= stichtag && (!aktuell || k.gueltig_ab > aktuell.gueltig_ab) ? k : aktuell, null);
   }
 
   function openEditVertrag(v: Vertrag) {
+    setError(null);
     setEditingVertrag(v);
+    setInitialKaltText("");
+    setInitialNkText("");
     setStep(1);
     setEinheitId(v.einheit_id);
     setMietername(v.mietername);
@@ -304,6 +334,7 @@ export function VertraegeView({
   }
 
   async function handleKiVertragUpload(file: File) {
+    const auftrag = ++kiAuftrag.current;
     setKiLoading(true);
     setKiError(null);
     setKiHinweis(null);
@@ -337,6 +368,7 @@ export function VertraegeView({
         pdf_text: pdfText,
       });
 
+      if (auftrag !== kiAuftrag.current) return;
       if (vorschlag.mietername) setMietername(vorschlag.mietername);
       if (vorschlag.mitmieter) setMitmieter(vorschlag.mitmieter);
       if (vorschlag.kontaktdaten) setKontaktdaten(vorschlag.kontaktdaten);
@@ -360,13 +392,14 @@ export function VertraegeView({
           "Mietvertragsdaten per KI vorausgefüllt. Bitte kurz prüfen und bei Bedarf ergänzen.",
       );
     } catch (err) {
+      if (auftrag !== kiAuftrag.current) return;
       setKiError(
         err instanceof Error
           ? err.message
           : "KI-Auslesung fehlgeschlagen. Sie können alle Felder jederzeit manuell ausfüllen.",
       );
     } finally {
-      setKiLoading(false);
+      if (auftrag === kiAuftrag.current) setKiLoading(false);
     }
   }
 
@@ -406,27 +439,36 @@ export function VertraegeView({
     }
   }
 
+  function ungueltig(schritt: WizardStep, meldung: string) {
+    setStep(schritt);
+    setError(meldung);
+  }
+
   async function saveVertrag(e: React.FormEvent) {
     e.preventDefault();
-    if (saving) return;
+    if (saving || kiLoading) return;
     setError(null);
 
-    if (!einheitId) {
-      setError("Bitte eine Einheit auswählen.");
-      return;
+    if (!einheitId || !mietername.trim()) return ungueltig(1, "Bitte wählen Sie die Einheit und geben Sie den Mieternamen ein.");
+    if (step === 1) return setStep(2);
+    if (!vertragsbeginn || (vertragsende && vertragsende < vertragsbeginn)) {
+      return ungueltig(2, "Bitte prüfen Sie den Vertragsbeginn. Das Ende darf nicht davor liegen.");
     }
-    if (!mietername.trim()) {
-      setError("Bitte mindestens den Namen des Mieters angeben.");
-      return;
+    const kalt = optionalerBetrag(initialKaltText);
+    const nk = optionalerBetrag(initialNkText);
+    if (kalt === null || nk === null || kalt < 0 || nk < 0) {
+      return ungueltig(2, "Bitte geben Sie die Miete und Nebenkosten als positive Eurobeträge ein, zum Beispiel 850,00.");
     }
-    if (!vertragsbeginn || !mietkontoAb) {
-      setError("Bitte Vertragsbeginn und Mietkonto-Stichtag angeben.");
-      return;
-    }
+    if (step === 2) return setStep(3);
+    if (!mietkontoAb) return ungueltig(3, "Bitte geben Sie das Startdatum für das Mietkonto an.");
 
-    const startsaldo = parseEuroToCent(startsaldoText) ?? 0;
-    const kautionSoll = parseEuroToCent(kautionSollText) ?? 0;
-    const kautionErhalten = parseEuroToCent(kautionErhaltenText) ?? 0;
+    const startsaldo = optionalerBetrag(startsaldoText);
+    const kautionSoll = optionalerBetrag(kautionSollText);
+    const kautionErhalten = optionalerBetrag(kautionErhaltenText);
+    if (startsaldo === null || kautionSoll === null || kautionErhalten === null ||
+        kautionSoll < 0 || kautionErhalten < 0) {
+      return ungueltig(3, "Bitte prüfen Sie die Beträge. Nur der Anfangsstand darf negativ sein.");
+    }
 
     const input: VertragInput = {
       einheit_id: einheitId,
@@ -436,29 +478,22 @@ export function VertraegeView({
       mieter_iban: normalizeIban(mieterIban) || null,
       vertragsbeginn,
       vertragsende: vertragsende.trim() || null,
-      kaution_soll_cent: Math.max(0, kautionSoll),
+      kaution_soll_cent: kautionSoll,
       mietkonto_ab: mietkontoAb,
       startsaldo_cent: startsaldo,
-      kaution_erhalten_cent: Math.max(0, kautionErhalten),
+      kaution_erhalten_cent: kautionErhalten,
+      erste_miete: !editingVertrag && (initialKaltText.trim() || initialNkText.trim())
+        ? {
+            gueltig_ab: initialKondAb || vertragsbeginn,
+            kaltmiete_cent: kalt,
+            nk_vorauszahlung_cent: nk,
+          }
+        : undefined,
     };
 
     setSaving(true);
     try {
-      const saved = await vertrag_speichern(editingVertrag?.id ?? null, input);
-
-      // Bei Neuanlage optional direkt erste Mietkondition speichern
-      if (!editingVertrag) {
-        const kalt = parseEuroToCent(initialKaltText);
-        const nk = parseEuroToCent(initialNkText) ?? 0;
-        if (kalt !== null && (kalt > 0 || nk > 0)) {
-          await mietkondition_speichern({
-            vertrag_id: saved.id,
-            gueltig_ab: initialKondAb || vertragsbeginn,
-            kaltmiete_cent: kalt,
-            nk_vorauszahlung_cent: nk,
-          });
-        }
-      }
+      await vertrag_speichern(editingVertrag?.id ?? null, input);
 
       const affected = [einheitId];
       if (editingVertrag && editingVertrag.einheit_id !== einheitId) {
@@ -477,10 +512,6 @@ export function VertraegeView({
     } finally {
       setSaving(false);
     }
-  }
-
-  function deleteVertrag(v: Vertrag) {
-    setPendingDeleteVertrag(v);
   }
 
   async function executeDeleteVertrag() {
@@ -506,61 +537,52 @@ export function VertraegeView({
   }
 
   function openKonditionenModal(v: Vertrag) {
-    const akt = getAktuelleKondition(v.id);
+    const akt = getAktuelleKondition(v);
+    setError(null);
     setKondVertrag(v);
-    setNeueKondAb(getStandardStichtag());
+    setNeueKondAb(akt ? heuteIso : v.vertragsbeginn);
     setNeueKondKaltText(akt ? formatCentInput(akt.kaltmiete_cent) : "");
     setNeueKondNkText(akt ? formatCentInput(akt.nk_vorauszahlung_cent) : "");
   }
 
-  async function addKondition(e: React.FormEvent) {
-    e.preventDefault();
-    if (!kondVertrag || savingKondition) return;
-    const kalt = parseEuroToCent(neueKondKaltText);
-    const nk = parseEuroToCent(neueKondNkText) ?? 0;
-    if (!neueKondAb || kalt === null || kalt < 0 || nk < 0) {
-      setError("Bitte gültiges Datum sowie gültige Beträge für Kaltmiete und NK angeben.");
-      return;
-    }
-    setSavingKondition(true);
-    setError(null);
-    try {
-      await mietkondition_speichern({
-        vertrag_id: kondVertrag.id,
-        gueltig_ab: neueKondAb,
-        kaltmiete_cent: kalt,
-        nk_vorauszahlung_cent: nk,
-      });
-      const updated = await mietkonditionen_liste(kondVertrag.id);
-      setKonditionenMap((prev) => ({ ...prev, [kondVertrag.id]: updated }));
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Mietkondition konnte nicht gespeichert werden.",
-      );
-    } finally {
-      setSavingKondition(false);
-    }
-  }
-
-  async function deleteKondition(vertragId: number, kondId: number) {
+  async function aendereKondition(aktion: () => Promise<unknown>) {
     if (savingKondition) return;
     setSavingKondition(true);
     setError(null);
     try {
-      await mietkondition_loeschen(kondId);
-      const updated = await mietkonditionen_liste(vertragId);
-      setKonditionenMap((prev) => ({ ...prev, [vertragId]: updated }));
+      await aktion();
+      await loadAll();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Mietkondition konnte nicht gelöscht werden.",
-      );
+      setError(err instanceof Error ? err.message : "Die Änderung konnte nicht gespeichert werden.");
     } finally {
+      setKondAktion(null);
       setSavingKondition(false);
     }
+  }
+
+  function addKondition(e: React.FormEvent) {
+    e.preventDefault();
+    if (!kondVertrag || savingKondition) return;
+    const kalt = parseEuroToCent(neueKondKaltText);
+    const nk = optionalerBetrag(neueKondNkText);
+    if (!neueKondAb || kalt === null || kalt < 0 || nk === null || nk < 0) {
+      setError("Bitte prüfen Sie Datum, Kaltmiete und Nebenkosten.");
+      return;
+    }
+    const speichern = () => void aendereKondition(() => mietkondition_speichern({
+      vertrag_id: kondVertrag.id,
+      gueltig_ab: neueKondAb,
+      kaltmiete_cent: kalt,
+      nk_vorauszahlung_cent: nk,
+    }));
+    const alt = konditionenMap[kondVertrag.id]?.find((k) => k.gueltig_ab === neueKondAb);
+    if (!alt) return speichern();
+    setKondAktion({
+      titel: "Bestehende Miete ersetzen?",
+      text: `Ab ${formatDatum(neueKondAb)} sind bereits ${formatCent(alt.kaltmiete_cent + alt.nk_vorauszahlung_cent)} hinterlegt. Mit ${formatCent(kalt + nk)} wird das Mietkonto ab diesem Datum neu berechnet.`,
+      bestaetigen: "Miete ersetzen",
+      ausfuehren: speichern,
+    });
   }
 
   const ibanHint =
@@ -570,41 +592,41 @@ export function VertraegeView({
 
   return (
     <div className="w-full space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
         <div>
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Mietverträge
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Mietverhältnisse, Stichtags-Startwerte, Kautionen und zeitlich versionierte Mietkonditionen.
+            Hier ändern Sie Mieten, prüfen Vertragsenden und legen Nachfolgeverträge an.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => openNewVertrag()}
-          disabled={einheiten.length === 0}
-          className="btn-primary"
-          title={
-            einheiten.length === 0
-              ? "Bitte zuerst eine Einheit unter Objekte & Einheiten anlegen"
-              : undefined
-          }
-        >
-          <Plus className="h-4 w-4" />
-          Neuer Mietvertrag
-        </button>
+        {hasLoaded && (einheiten.length === 0 || vertraege.length > 0) && (
+          <button
+            type="button"
+            onClick={() => openNewVertrag()}
+            disabled={einheiten.length === 0}
+            className="btn-primary"
+            title={
+              einheiten.length === 0
+                ? "Bitte zuerst eine Einheit unter Objekte & Einheiten anlegen"
+                : undefined
+            }
+          >
+            <Plus className="h-4 w-4" />
+            Neuer Mietvertrag
+          </button>
+        )}
       </div>
 
-      {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
-          {error}
-        </div>
-      )}
+      {!modalOpen && !kondVertrag && fehlermeldung}
 
-      {loading ? (
-        <div className="surface-panel p-8 text-center text-sm text-[var(--text-muted)]">
-          Verträge werden geladen …
-        </div>
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-center text-sm text-[var(--text-muted)]">
+            Verträge werden geladen …
+          </div>
+        ) : null
       ) : einheiten.length === 0 ? (
         <div className="surface-panel p-10 text-center space-y-2">
           <FileSignature className="h-10 w-10 text-[var(--text-muted)] mx-auto" />
@@ -692,11 +714,17 @@ export function VertraegeView({
                 g.folgeVertraege.length === 0,
             ).length;
 
+            const effectiveStatusFilter =
+              (statusFilter === "uebergang" && uebergaengeCount === 0) ||
+              (statusFilter === "nachmieter" && nachmieterOffenCount === 0)
+                ? "alle"
+                : statusFilter;
+
             const sichtbareGruppen = alleGruppen.filter((g) => {
-              if (statusFilter === "uebergang") {
+              if (effectiveStatusFilter === "uebergang") {
                 return g.folgeVertraege.length > 0;
               }
-              if (statusFilter === "nachmieter") {
+              if (effectiveStatusFilter === "nachmieter") {
                 return (
                   Boolean(g.hauptVertrag.vertragsende) &&
                   g.folgeVertraege.length === 0
@@ -705,19 +733,39 @@ export function VertraegeView({
               return true;
             });
 
+            const aktionen = (v: Vertrag) => (
+              <>
+                {onOpenMietkonto && (
+                  <button type="button" onClick={() => onOpenMietkonto(v.id)} className="btn-ghost text-xs">
+                    <Wallet className="h-3.5 w-3.5" /> Mietkonto
+                  </button>
+                )}
+                <button type="button" onClick={() => openKonditionenModal(v)} className="btn-ghost text-xs">
+                  <History className="h-3.5 w-3.5" /> Miete ({konditionenMap[v.id]?.length ?? 0})
+                </button>
+                <button type="button" onClick={() => openEditVertrag(v)} className="btn-ghost text-xs">
+                  <Edit3 className="h-3.5 w-3.5" /> Bearbeiten
+                </button>
+                <button type="button" onClick={() => setPendingDeleteVertrag(v)}
+                  className="btn-destructive-outline text-xs px-2 py-1" title="Vertrag löschen"
+                  aria-label={`Vertrag von ${v.mietername} löschen`}>
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </>
+            );
+
             const renderVertragRow = (
               v: Vertrag,
               istBeendet = false,
               hatFolgevertrag = false,
             ) => {
-              const aktKond = getAktuelleKondition(v.id);
-              const kondCount = (konditionenMap[v.id] ?? []).length;
+              const aktKond = getAktuelleKondition(v);
               const einh = einheiten.find((e) => e.id === v.einheit_id);
               const nachfolgerOffen =
                 !istBeendet &&
                 Boolean(v.vertragsende) &&
                 !hatFolgevertrag &&
-                !partnerLinks.nachfolgerById.has(v.id);
+                !findeNachfolgeVertrag(v, vertraege);
 
               return (
                 <article
@@ -729,8 +777,42 @@ export function VertraegeView({
                     highlightedId === v.id ? "bg-[var(--accent-soft)]/65" : ""
                   }`}
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="space-y-1.5 min-w-0">
+                  <ListCardHeader
+                    stackBelow="3xl"
+                    actions={
+                      <>
+                        {nachfolgerOffen &&
+                          einh &&
+                          (() => {
+                            const obj = objekte.find(
+                              (o) => o.id === einh.objekt_id,
+                            );
+                            if (!obj) return null;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setInseratContext({
+                                    objekt: obj,
+                                    einheit: einh,
+                                    kondition: aktKond,
+                                    bezugsfreiAb: v.vertragsende
+                                      ? addDaysIso(v.vertragsende, 1)
+                                      : null,
+                                  })
+                                }
+                                className="btn-ghost text-xs text-[var(--accent-text)]"
+                              >
+                                <Megaphone className="h-3.5 w-3.5" />
+                                Inserat vorbereiten
+                              </button>
+                            );
+                          })()}
+                        {aktionen(v)}
+                      </>
+                    }
+                  >
+                    <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-semibold text-[var(--text-primary)]">
                           {v.mietername}
@@ -738,6 +820,10 @@ export function VertraegeView({
                         <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
                           {einh ? einh.bezeichnung : getEinheitLabel(v.einheit_id)}
                         </span>
+                        {!aktKond && !istBeendet && (
+                          <span className="text-sm font-medium text-amber-800 dark:text-amber-300">Keine gültige Miete hinterlegt</span>
+                        )}
+                        {v.vertragsbeginn > heuteIso && <span className="text-xs">Geplant</span>}
                         {v.vertragsende && (
                           <span
                             className={`rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums ${
@@ -778,71 +864,7 @@ export function VertraegeView({
                         {v.kontaktdaten && <span>{v.kontaktdaten}</span>}
                       </div>
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {nachfolgerOffen &&
-                        einh &&
-                        (() => {
-                          const obj = objekte.find(
-                            (o) => o.id === einh.objekt_id,
-                          );
-                          if (!obj) return null;
-                          return (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setInseratContext({
-                                  objekt: obj,
-                                  einheit: einh,
-                                  kondition: aktKond,
-                                  bezugsfreiAb: v.vertragsende
-                                    ? addDaysIso(v.vertragsende, 1)
-                                    : null,
-                                })
-                              }
-                              className="btn-secondary text-xs px-2.5 py-1.5 text-[var(--accent-text)]"
-                            >
-                              <Megaphone className="h-3.5 w-3.5" />
-                              Inserat vorbereiten
-                            </button>
-                          );
-                        })()}
-                      {onOpenMietkonto && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenMietkonto(v.id)}
-                          className="btn-secondary text-xs px-2.5 py-1.5"
-                        >
-                          <Wallet className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                          Mietkonto
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => openKonditionenModal(v)}
-                        className="btn-secondary text-xs px-2.5 py-1.5"
-                      >
-                        <History className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        Konditionen ({kondCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditVertrag(v)}
-                        className="btn-secondary text-xs px-2.5 py-1.5"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                        Bearbeiten
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void deleteVertrag(v)}
-                        className="btn-secondary text-xs px-2 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                        title="Vertrag löschen"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                  </ListCardHeader>
 
                   <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1.5 pt-2.5 border-t border-[var(--border-hairline)] text-xs tabular-nums">
                     <div>
@@ -852,7 +874,7 @@ export function VertraegeView({
                       </span>
                     </div>
                     <div>
-                      <span className="text-[var(--text-muted)]">NK </span>
+                      <span className="text-[var(--text-muted)]">Nebenkosten </span>
                       <span className="font-semibold text-[var(--text-primary)]">
                         {aktKond
                           ? formatCent(aktKond.nk_vorauszahlung_cent)
@@ -872,7 +894,7 @@ export function VertraegeView({
                     </div>
                     <div>
                       <span className="text-[var(--text-muted)]">
-                        Kaution Soll / Vor Stichtag{" "}
+                        Kaution vereinbart / vorab erhalten{" "}
                       </span>
                       <span className="font-medium text-[var(--text-primary)]">
                         {formatCent(v.kaution_soll_cent)} /{" "}
@@ -887,8 +909,7 @@ export function VertraegeView({
             };
 
             const renderFolgeStrip = (f: Vertrag) => {
-              const aktKond = getAktuelleKondition(f.id);
-              const kondCount = (konditionenMap[f.id] ?? []).length;
+              const aktKond = getAktuelleKondition(f);
               const isExpanded = Boolean(expandedFolgeIds[f.id]);
 
               return (
@@ -903,8 +924,34 @@ export function VertraegeView({
                       : "bg-[var(--bg-subtle)]/75"
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <ListCardHeader
+                    stackBelow="3xl"
+                    className="items-center"
+                    actions={
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedFolgeIds((prev) => ({
+                              ...prev,
+                              [f.id]: !prev[f.id],
+                            }))
+                          }
+                          aria-expanded={isExpanded}
+                          className="btn-ghost text-xs px-2 py-1 text-[var(--text-secondary)]"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          Details
+                        </button>
+                        {aktionen(f)}
+                      </>
+                    }
+                  >
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                       <span className="text-xs font-medium text-[var(--accent-text)] tabular-nums">
                         ↳ Folgevertrag ab {formatDatum(f.vertragsbeginn)}
                       </span>
@@ -926,61 +973,7 @@ export function VertraegeView({
                         </span>
                       )}
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedFolgeIds((prev) => ({
-                            ...prev,
-                            [f.id]: !prev[f.id],
-                          }))
-                        }
-                        className="btn-ghost text-xs px-2 py-1 text-[var(--text-secondary)]"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5" />
-                        )}
-                        Details
-                      </button>
-                      {onOpenMietkonto && (
-                        <button
-                          type="button"
-                          onClick={() => onOpenMietkonto(f.id)}
-                          className="btn-secondary text-xs px-2 py-1"
-                        >
-                          <Wallet className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                          Mietkonto
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => openKonditionenModal(f)}
-                        className="btn-secondary text-xs px-2 py-1"
-                      >
-                        <History className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        Konditionen ({kondCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditVertrag(f)}
-                        className="btn-secondary text-xs px-2 py-1"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                        Bearbeiten
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void deleteVertrag(f)}
-                        className="btn-secondary text-xs px-2 py-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                        title="Vertrag löschen"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                  </ListCardHeader>
 
                   {isExpanded && (
                     <div className="mt-2.5 pt-2.5 border-t border-[var(--border-hairline)] flex flex-wrap gap-x-5 gap-y-1 text-xs tabular-nums text-[var(--text-secondary)]">
@@ -1021,13 +1014,13 @@ export function VertraegeView({
             return (
               <>
                 {/* Schlanke Inline-Übersichts- und Filterzeile unterhalb des Seitenkopfs */}
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3 min-h-[2.5rem] text-xs">
                   <div className="flex flex-wrap items-center gap-3 tabular-nums text-[var(--text-secondary)]">
                     <span>
                       <strong className="text-[var(--text-primary)]">
                         {laufende.length}
                       </strong>{" "}
-                      laufend
+                      laufend oder geplant
                     </span>
                     {beendete.length > 0 && (
                       <span>
@@ -1039,56 +1032,36 @@ export function VertraegeView({
                       </span>
                     )}
                     {(uebergaengeCount > 0 || nachmieterOffenCount > 0) && (
-                      <div className="flex flex-wrap items-center gap-1.5 pl-1">
-                        <button
-                          type="button"
-                          onClick={() => setStatusFilter("alle")}
-                          className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
-                            statusFilter === "alle"
-                              ? "bg-[var(--bg-hover)] text-[var(--text-primary)]"
-                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                          }`}
-                        >
-                          Alle
-                        </button>
-                        {uebergaengeCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setStatusFilter((prev) =>
-                                prev === "uebergang" ? "alle" : "uebergang",
-                              )
-                            }
-                            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
-                              statusFilter === "uebergang"
-                                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                                : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-                            }`}
-                          >
-                            {uebergaengeCount}{" "}
-                            {uebergaengeCount === 1
-                              ? "Übergang geplant"
-                              : "Übergänge geplant"}
-                          </button>
-                        )}
-                        {nachmieterOffenCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setStatusFilter((prev) =>
-                                prev === "nachmieter" ? "alle" : "nachmieter",
-                              )
-                            }
-                            className={`rounded-full px-2.5 py-0.5 font-medium transition-colors ${
-                              statusFilter === "nachmieter"
-                                ? "bg-amber-100 text-amber-900 dark:bg-amber-950/75 dark:text-amber-200"
-                                : "text-amber-800 dark:text-amber-300 hover:bg-[var(--bg-subtle)]"
-                            }`}
-                          >
-                            {nachmieterOffenCount} Nachmieter offen
-                          </button>
-                        )}
-                      </div>
+                      <SegmentedControl
+                        size="sm"
+                        ariaLabel="Vertragsstatus filtern"
+                        options={[
+                          { value: "alle", label: "Alle" },
+                          ...(uebergaengeCount > 0
+                            ? [
+                                {
+                                  value: "uebergang" as const,
+                                  label:
+                                    uebergaengeCount === 1
+                                      ? "Übergang geplant"
+                                      : "Übergänge geplant",
+                                  badge: uebergaengeCount,
+                                },
+                              ]
+                            : []),
+                          ...(nachmieterOffenCount > 0
+                            ? [
+                                {
+                                  value: "nachmieter" as const,
+                                  label: "Nachmieter offen",
+                                  badge: nachmieterOffenCount,
+                                },
+                              ]
+                            : []),
+                        ]}
+                        value={effectiveStatusFilter}
+                        onChange={setStatusFilter}
+                      />
                     )}
                   </div>
                 </div>
@@ -1106,18 +1079,23 @@ export function VertraegeView({
                     if (objGruppen.length === 0) return null;
                     return (
                       <section key={obj.id} className="space-y-2.5">
-                        <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <ListCardHeader
+                          stackBelow="md"
+                          className="items-baseline"
+                          actions={
+                            <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                              {obj.strasse ? `${obj.strasse}, ` : ""}
+                              {obj.plz} {obj.ort} · {objGruppen.length}{" "}
+                              {objGruppen.length === 1
+                                ? "Einheit"
+                                : "Einheiten"}
+                            </span>
+                          }
+                        >
                           <h2 className="section-heading">
                             {obj.bezeichnung}
                           </h2>
-                          <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                            {obj.strasse ? `${obj.strasse}, ` : ""}
-                            {obj.plz} {obj.ort} · {objGruppen.length}{" "}
-                            {objGruppen.length === 1
-                              ? "Einheit"
-                              : "Einheiten"}
-                          </span>
-                        </div>
+                        </ListCardHeader>
                         <div className="surface-panel divide-y divide-[var(--border-strong)]/70 overflow-hidden">
                           {objGruppen.map((gruppe) => (
                             <div key={gruppe.einheitId}>
@@ -1141,6 +1119,7 @@ export function VertraegeView({
                   <section className="pt-2 space-y-2.5">
                     <button
                       type="button"
+                      aria-expanded={archivOffen}
                       onClick={() => setArchivOffen((prev) => !prev)}
                       className="flex w-full items-center justify-between border-b border-[var(--border-hairline)] pb-2.5 text-left text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-text)] transition-colors cursor-pointer"
                     >
@@ -1178,12 +1157,10 @@ export function VertraegeView({
           aria-modal="true"
           aria-labelledby="vertrag-modal-title"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !saving) {
-              setModalOpen(false);
-            }
+            if (e.target === e.currentTarget) closeVertrag();
           }}
         >
-          <div className="card w-full max-w-2xl my-auto">
+          <div className="card w-full max-w-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
               <div>
                 <h3
@@ -1195,14 +1172,12 @@ export function VertraegeView({
                     : "Neuen Mietvertrag anlegen"}
                 </h3>
                 <p className="text-xs text-[var(--text-muted)]">
-                  Schrittweise Erfassung – nur wenige Eckdaten nötig, alles andere optional.
+                  Schritt {step} von 3. Felder mit * sind erforderlich.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (!saving) setModalOpen(false);
-                }}
+                onClick={closeVertrag}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
                 aria-label="Schließen"
               >
@@ -1218,17 +1193,17 @@ export function VertraegeView({
                     <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
                       <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
                       <span>
-                        Einstiegshilfe: Mietvertrag (PDF/Foto) per KI vorausfüllen
+                        Optional mit KI aus PDF oder Foto übernehmen
                       </span>
                     </div>
-                    <label className="btn-secondary text-xs px-3 py-1.5 cursor-pointer">
+                    <label className="btn-secondary text-xs px-3 py-1.5 cursor-pointer focus-within:ring-2 focus-within:ring-[var(--accent)]">
                       <Upload className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       {kiLoading ? "Liest Vertrag aus …" : "Datei wählen & auslesen"}
                       <input
                         type="file"
                         accept=".pdf,image/*"
-                        className="hidden"
-                        disabled={kiLoading}
+                        className="sr-only"
+                        disabled={kiLoading || saving}
                         onChange={(e) => {
                           const file = e.target.files?.[0];
                           if (file) void handleKiVertragUpload(file);
@@ -1250,50 +1225,27 @@ export function VertraegeView({
                 </div>
               )}
 
-              {/* Frei wählbare Schritte */}
-              <div className="flex border-b border-[var(--border-hairline)] text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setStep(1)}
-                  className={`px-3 py-2 border-b-2 transition-colors ${
-                    step === 1
+              <div className="flex flex-wrap border-b border-[var(--border-hairline)] text-sm font-medium">
+                {["Einheit & Mieter", "Laufzeit & Miete", "Mietkonto & Kaution"].map((titel, index) => (
+                  <button key={titel} type="button" aria-current={step === index + 1 ? "step" : undefined}
+                    onClick={() => { setError(null); setStep((index + 1) as WizardStep); }}
+                    className={`px-3 py-2 border-b-2 ${step === index + 1
                       ? "border-[var(--accent)] text-[var(--accent-text)]"
-                      : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  1. Einheit &amp; Mieter
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStep(2)}
-                  className={`px-3 py-2 border-b-2 transition-colors ${
-                    step === 2
-                      ? "border-[var(--accent)] text-[var(--accent-text)]"
-                      : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  2. Laufzeit &amp; Miete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStep(3)}
-                  className={`px-3 py-2 border-b-2 transition-colors ${
-                    step === 3
-                      ? "border-[var(--accent)] text-[var(--accent-text)]"
-                      : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  3. Stichtag &amp; Kaution
-                </button>
+                      : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}>
+                    {index + 1}. {titel}
+                  </button>
+                ))}
               </div>
+
+              {fehlermeldung}
 
               {step === 1 && (
                 <div className="space-y-4">
                   <div>
-                    <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                    <label htmlFor="vertrag-einheitId" className="block text-sm font-medium text-[var(--text-secondary)] mb-1">
                       Einheit *
                     </label>
-                    <select
+                    <select id="vertrag-einheitId"
                       value={einheitId}
                       onChange={(e) => setEinheitId(Number(e.target.value))}
                       className="input-field"
@@ -1307,60 +1259,13 @@ export function VertraegeView({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Mietername *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="z. B. Hannah & Lukas Weber"
-                        value={mietername}
-                        onChange={(e) => setMietername(e.target.value)}
-                        className="input-field"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Mitmieter (optional)
-                      </label>
-                      <input
-                        type="text"
-                        value={mitmieter}
-                        onChange={(e) => setMitmieter(e.target.value)}
-                        className="input-field"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Mieter-IBAN (für CSV-Abgleich, optional)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="DE44 5001 0517 …"
-                        value={mieterIban}
-                        onChange={(e) => setMieterIban(e.target.value)}
-                        className="input-field font-mono"
-                      />
-                      {ibanHint && (
-                        <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">{ibanHint}</p>
-                      )}
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Kontaktdaten (optional)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="E-Mail, Telefon"
-                        value={kontaktdaten}
-                        onChange={(e) => setKontaktdaten(e.target.value)}
-                        className="input-field"
-                      />
-                    </div>
+                    <Vertragsfeld label="Mietername" wert={mietername} setzen={setMietername}
+                      required placeholder="z. B. Hannah & Lukas Weber" />
+                    <Vertragsfeld label="Mitmieter (optional)" wert={mitmieter} setzen={setMitmieter} />
+                    <Vertragsfeld label="Mieter-IBAN (optional)" wert={mieterIban} setzen={setMieterIban}
+                      typ="iban" placeholder="DE44 5001 0517 …" hinweis={ibanHint} />
+                    <Vertragsfeld label="Kontaktdaten (optional)" wert={kontaktdaten}
+                      setzen={setKontaktdaten} placeholder="E-Mail, Telefon" />
                   </div>
                 </div>
               )}
@@ -1368,146 +1273,36 @@ export function VertraegeView({
               {step === 2 && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Echter Vertragsbeginn *
-                      </label>
-                      <input
-                        type="date"
-                        required
-                        value={vertragsbeginn}
-                        onChange={(e) => setVertragsbeginn(e.target.value)}
-                        className="input-field"
-                      />
-                      <p className="mt-1 text-xs text-[var(--text-muted)]">
-                        Bleibt unverändert als historisches Einzugsdatum erhalten.
-                      </p>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Vertragsende (optional)
-                      </label>
-                      <input
-                        type="date"
-                        value={vertragsende}
-                        onChange={(e) => setVertragsende(e.target.value)}
-                        className="input-field"
-                      />
-                    </div>
+                    <Vertragsfeld label="Vertragsbeginn" required typ="date" wert={vertragsbeginn}
+                      setzen={(wert) => {
+                        if (initialKondAb === vertragsbeginn) setInitialKondAb(wert);
+                        setVertragsbeginn(wert);
+                      }} />
+                    <Vertragsfeld label="Vertragsende (optional)" typ="date" wert={vertragsende} setzen={setVertragsende} />
                   </div>
-
                   {!editingVertrag ? (
-                    <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3">
-                      <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                        Aktuelle Mietkondition (optional direkt anlegen)
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                        <div>
-                          <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                            Gültig ab
-                          </label>
-                          <input
-                            type="date"
-                            value={initialKondAb}
-                            onChange={(e) => setInitialKondAb(e.target.value)}
-                            className="input-field"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                            Kaltmiete (€)
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="z. B. 820,00"
-                            value={initialKaltText}
-                            onChange={(e) => setInitialKaltText(e.target.value)}
-                            className="input-field tabular-nums"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                            NK-Vorauszahlung (€)
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="z. B. 210,00"
-                            value={initialNkText}
-                            onChange={(e) => setInitialNkText(e.target.value)}
-                            className="input-field tabular-nums"
-                          />
-                        </div>
-                      </div>
+                    <div className="border-t border-[var(--border-hairline)] pt-4 space-y-3">
+                      <h4 className="text-sm font-semibold">Monatliche Miete (optional)</h4>
+                      <Mietfelder ab={initialKondAb} kalt={initialKaltText} nk={initialNkText}
+                        setAb={setInitialKondAb} setKalt={setInitialKaltText} setNk={setInitialNkText} />
                     </div>
                   ) : (
-                    <p className="rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-hairline)] p-3 text-xs text-[var(--text-secondary)]">
-                      Mietanpassungen verwalten Sie bei bestehenden Verträgen über den Button „Mietkonditionen“ direkt am Vertrag, damit die Vergangenheit nicht überschrieben wird.
+                    <p className="text-sm text-[var(--text-secondary)]">
+                      Ändern Sie die Miete über „Miete“ direkt am Vertrag. Dort sehen Sie auch frühere Beträge.
                     </p>
                   )}
                 </div>
               )}
 
               {step === 3 && (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Mietkonto-Stichtag (`mietkonto_ab`) *
-                      </label>
-                      <input
-                        type="date"
-                        required
-                        value={mietkontoAb}
-                        onChange={(e) => setMietkontoAb(e.target.value)}
-                        className="input-field"
-                      />
-                      <p className="mt-1 text-xs text-[var(--text-muted)]">
-                        Ab diesem Datum läuft das Soll-Mietkonto (Standard: 01.01. laufendes Jahr).
-                      </p>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Startsaldo zum Stichtag (€)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="0,00"
-                        value={startsaldoText}
-                        onChange={(e) => setStartsaldoText(e.target.value)}
-                        className="input-field tabular-nums"
-                      />
-                      <p className="mt-1 text-xs text-[var(--text-muted)]">
-                        Negativ = offener Rückstand, positiv = Guthaben vor Stichtag.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Vereinbarte Kaution Soll (€)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="0,00"
-                        value={kautionSollText}
-                        onChange={(e) => setKautionSollText(e.target.value)}
-                        className="input-field tabular-nums"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                        Kaution bereits vor Stichtag erhalten (€)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="0,00"
-                        value={kautionErhaltenText}
-                        onChange={(e) => setKautionErhaltenText(e.target.value)}
-                        className="input-field tabular-nums"
-                      />
-                    </div>
-                  </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <Vertragsfeld label="Mietkonto führen ab" typ="date" required wert={mietkontoAb} setzen={setMietkontoAb}
+                    hinweis="Ab hier berücksichtigt Enhed die Mietzahlungen." />
+                  <Vertragsfeld label="Anfangsstand (€)" typ="geld" wert={startsaldoText} setzen={setStartsaldoText}
+                    hinweis="Für 50 € Rückstand geben Sie -50 ein, für 50 € Guthaben 50." />
+                  <Vertragsfeld label="Vereinbarte Kaution (€)" typ="geld" wert={kautionSollText} setzen={setKautionSollText} />
+                  <Vertragsfeld label="Davon vorab erhalten (€)" typ="geld" wert={kautionErhaltenText}
+                    setzen={setKautionErhaltenText} hinweis="Nur Zahlungen vor dem Start des Mietkontos." />
                 </div>
               )}
 
@@ -1516,19 +1311,10 @@ export function VertraegeView({
                   {step > 1 && (
                     <button
                       type="button"
-                      onClick={() => setStep((s) => (s - 1) as WizardStep)}
+                      onClick={() => { setError(null); setStep((s) => (s - 1) as WizardStep); }}
                       className="btn-secondary"
                     >
                       Zurück
-                    </button>
-                  )}
-                  {step < 3 && (
-                    <button
-                      type="button"
-                      onClick={() => setStep((s) => (s + 1) as WizardStep)}
-                      className="btn-secondary"
-                    >
-                      Weiter
                     </button>
                   )}
                 </div>
@@ -1536,17 +1322,17 @@ export function VertraegeView({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => setModalOpen(false)}
+                    onClick={closeVertrag}
                     className="btn-secondary"
                   >
                     Abbrechen
                   </button>
                   <button
                     type="submit"
-                    disabled={saving}
+                    disabled={saving || kiLoading}
                     className="btn-primary"
                   >
-                    {saving ? "Speichert …" : "Vertrag speichern"}
+                    {step < 3 ? "Weiter" : saving ? "Speichert …" : "Vertrag speichern"}
                   </button>
                 </div>
               </div>
@@ -1563,12 +1349,10 @@ export function VertraegeView({
           aria-modal="true"
           aria-labelledby="konditionen-modal-title"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget && !savingKondition) {
-              setKondVertrag(null);
-            }
+            if (e.target === e.currentTarget) closeKonditionen();
           }}
         >
-          <div className="card w-full max-w-xl">
+          <div className="card w-full max-w-xl max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-4">
               <div>
                 <h3
@@ -1578,14 +1362,12 @@ export function VertraegeView({
                   Mietkonditionen: {kondVertrag.mietername}
                 </h3>
                 <p className="text-xs text-[var(--text-muted)]">
-                  Jede Anpassung gilt ab ihrem Stichtag – bestehende Monate bleiben unverfälscht.
+                  Eine Änderung berechnet das Mietkonto ab dem gewählten Datum neu.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (!savingKondition) setKondVertrag(null);
-                }}
+                onClick={closeKonditionen}
                 className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
                 aria-label="Schließen"
               >
@@ -1594,52 +1376,16 @@ export function VertraegeView({
             </div>
 
             <div className="p-5 space-y-5">
+              {fehlermeldung}
               <form
-                onSubmit={(e) => void addKondition(e)}
+                onSubmit={addKondition}
                 className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 space-y-3"
               >
                 <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
                   Neue Mietanpassung hinzufügen
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                      Gültig ab *
-                    </label>
-                    <input
-                      type="date"
-                      required
-                      value={neueKondAb}
-                      onChange={(e) => setNeueKondAb(e.target.value)}
-                      className="input-field"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                      Kaltmiete (€) *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="860,00"
-                      value={neueKondKaltText}
-                      onChange={(e) => setNeueKondKaltText(e.target.value)}
-                      className="input-field tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                      NK-Vorauszahlung (€)
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="230,00"
-                      value={neueKondNkText}
-                      onChange={(e) => setNeueKondNkText(e.target.value)}
-                      className="input-field tabular-nums"
-                    />
-                  </div>
-                </div>
+                <Mietfelder required ab={neueKondAb} kalt={neueKondKaltText} nk={neueKondNkText}
+                  setAb={setNeueKondAb} setKalt={setNeueKondKaltText} setNk={setNeueKondNkText} />
                 <div className="flex justify-end">
                   <button
                     type="submit"
@@ -1682,11 +1428,17 @@ export function VertraegeView({
                         <button
                           type="button"
                           disabled={savingKondition}
-                          onClick={() => void deleteKondition(kondVertrag.id, k.id)}
-                          className="rounded p-1.5 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 disabled:opacity-50"
+                          onClick={() => setKondAktion({
+                            titel: "Mietkondition löschen?",
+                            text: `Die Miete für ${kondVertrag.mietername} ab ${formatDatum(k.gueltig_ab)} wird entfernt. Das Mietkonto wird neu berechnet.`,
+                            bestaetigen: "Löschen",
+                            ausfuehren: () => void aendereKondition(() => mietkondition_loeschen(k.id)),
+                          })}
+                          className="btn-destructive-outline text-xs px-2 py-1"
                           title="Kondition löschen"
+                          aria-label="Mietkondition löschen"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     ))
@@ -1696,7 +1448,7 @@ export function VertraegeView({
               <div className="flex justify-end">
                 <button
                   type="button"
-                  onClick={() => setKondVertrag(null)}
+                  onClick={closeKonditionen}
                   className="btn-secondary"
                 >
                   Schließen
@@ -1716,6 +1468,12 @@ export function VertraegeView({
           bezugsfreiAb={inseratContext.bezugsfreiAb}
           onClose={() => setInseratContext(null)}
         />
+      )}
+
+      {kondAktion && (
+        <ConfirmDialog open title={kondAktion.titel} message={kondAktion.text}
+          confirmLabel={kondAktion.bestaetigen} busy={savingKondition}
+          onCancel={() => setKondAktion(null)} onConfirm={kondAktion.ausfuehren} />
       )}
 
       <ConfirmDialog

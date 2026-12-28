@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, Local};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use tauri::State;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -30,7 +30,7 @@ use crate::models::{
 };
 use crate::settings::{
     api_schluessel_loeschen, api_schluessel_speichern, bestand_in_liste_registrieren,
-    bestaende_basis_ordner, hat_api_schluessel, Einstellungen,
+    bestaende_basis_ordner, hat_api_schluessel, validiere_instandhaltung_satz, Einstellungen,
 };
 
 // ============================================================================
@@ -49,6 +49,7 @@ pub fn einstellungen_speichern(
     state: State<'_, AppState>,
     einstellungen: Einstellungen,
 ) -> AppResult<Einstellungen> {
+    validiere_instandhaltung_satz(einstellungen.instandhaltung_satz_cent_pro_qm)?;
     let mut gespeichert = state.einstellungen_aktualisieren(|akt| {
         akt.datenordner = einstellungen.datenordner.clone();
         akt.bekannte_bestaende = einstellungen.bekannte_bestaende.clone();
@@ -56,6 +57,8 @@ pub fn einstellungen_speichern(
         akt.csv_profile = einstellungen.csv_profile.clone();
         akt.stichtag_standard = einstellungen.stichtag_standard.clone();
         akt.vermieter_absender = einstellungen.vermieter_absender.clone();
+        akt.instandhaltung_ruecklage_aktiv = einstellungen.instandhaltung_ruecklage_aktiv;
+        akt.instandhaltung_satz_cent_pro_qm = einstellungen.instandhaltung_satz_cent_pro_qm;
     })?;
     gespeichert.hat_api_schluessel = hat_api_schluessel();
     Ok(gespeichert)
@@ -154,7 +157,7 @@ pub fn beispielbestand_laden(
     };
 
     let version = state.oeffne_datenordner(&ziel_pfad)?;
-    state.with_conn_mut(|conn| demo_data::beispielbestand_laden(conn))?;
+    state.with_conn_mut(|conn| demo_data::beispielbestand_laden(conn, &ziel_pfad))?;
 
     let pfad_str = ziel_pfad.to_string_lossy().to_string();
     state.einstellungen_aktualisieren(|e| {
@@ -872,6 +875,23 @@ pub fn einheit_person_loeschen(state: State<'_, AppState>, id: i64) -> AppResult
 // Verträge & versionierte Mietkonditionen
 // ============================================================================
 
+fn vertrag_aus_zeile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Vertrag> {
+    Ok(Vertrag {
+        id: r.get(0)?,
+        einheit_id: r.get(1)?,
+        mietername: r.get(2)?,
+        mitmieter: r.get(3)?,
+        kontaktdaten: r.get(4)?,
+        mieter_iban: r.get(5)?,
+        vertragsbeginn: r.get(6)?,
+        vertragsende: r.get(7)?,
+        kaution_soll_cent: r.get(8)?,
+        mietkonto_ab: r.get(9)?,
+        startsaldo_cent: r.get(10)?,
+        kaution_erhalten_cent: r.get(11)?,
+    })
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn vertraege_liste(state: State<'_, AppState>) -> AppResult<Vec<Vertrag>> {
     state.with_conn(|conn| {
@@ -882,22 +902,7 @@ pub fn vertraege_liste(state: State<'_, AppState>) -> AppResult<Vec<Vertrag>> {
              FROM vertraege ORDER BY mietername, id",
         )?;
         let liste = stmt
-            .query_map([], |r| {
-                Ok(Vertrag {
-                    id: r.get(0)?,
-                    einheit_id: r.get(1)?,
-                    mietername: r.get(2)?,
-                    mitmieter: r.get(3)?,
-                    kontaktdaten: r.get(4)?,
-                    mieter_iban: r.get(5)?,
-                    vertragsbeginn: r.get(6)?,
-                    vertragsende: r.get(7)?,
-                    kaution_soll_cent: r.get(8)?,
-                    mietkonto_ab: r.get(9)?,
-                    startsaldo_cent: r.get(10)?,
-                    kaution_erhalten_cent: r.get(11)?,
-                })
-            })?
+            .query_map([], vertrag_aus_zeile)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(liste)
     })
@@ -909,6 +914,19 @@ pub fn vertrag_speichern(
     id: Option<i64>,
     input: VertragInput,
 ) -> AppResult<Vertrag> {
+    state.with_conn_mut(|conn| vertrag_speichern_db(conn, id, input))
+}
+
+fn vertrag_speichern_db(
+    conn: &mut Connection,
+    id: Option<i64>,
+    input: VertragInput,
+) -> AppResult<Vertrag> {
+    if id.is_some() && input.erste_miete.is_some() {
+        return Err(AppError::Validierung(
+            "Die erste Miete kann nur bei einem neuen Vertrag angegeben werden.".into(),
+        ));
+    }
     let mieter = input.mietername.trim();
     if mieter.is_empty() {
         return Err(AppError::Validierung(
@@ -936,72 +954,84 @@ pub fn vertrag_speichern(
             .collect::<String>()
     });
 
-    state.with_conn(|conn| {
-        let vertrag_id = if let Some(existing_id) = id {
-            let geaendert = conn.execute(
-                "UPDATE vertraege SET
-                    einheit_id = ?1, mietername = ?2, mitmieter = ?3, kontaktdaten = ?4,
-                    mieter_iban = ?5, vertragsbeginn = ?6, vertragsende = ?7,
-                    kaution_soll_cent = ?8, mietkonto_ab = ?9, startsaldo_cent = ?10,
-                    kaution_erhalten_cent = ?11
-                 WHERE id = ?12",
-                params![
-                    input.einheit_id,
-                    mieter,
-                    mitmieter,
-                    kontaktdaten,
-                    mieter_iban,
-                    input.vertragsbeginn.trim(),
-                    vertragsende,
-                    input.kaution_soll_cent,
-                    input.mietkonto_ab.trim(),
-                    input.startsaldo_cent,
-                    input.kaution_erhalten_cent,
-                    existing_id
-                ],
-            )?;
-            if geaendert == 0 {
-                return Err(AppError::NichtGefunden(format!("Vertrag ID {}", existing_id)));
-            }
-            existing_id
-        } else {
-            conn.execute(
-                "INSERT INTO vertraege (
-                    einheit_id, mietername, mitmieter, kontaktdaten, mieter_iban,
-                    vertragsbeginn, vertragsende, kaution_soll_cent,
-                    mietkonto_ab, startsaldo_cent, kaution_erhalten_cent
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    input.einheit_id,
-                    mieter,
-                    mitmieter,
-                    kontaktdaten,
-                    mieter_iban,
-                    input.vertragsbeginn.trim(),
-                    vertragsende,
-                    input.kaution_soll_cent,
-                    input.mietkonto_ab.trim(),
-                    input.startsaldo_cent,
-                    input.kaution_erhalten_cent,
-                ],
-            )?;
-            conn.last_insert_rowid()
-        };
+    let tx = conn.transaction()?;
+    let vertrag_id = if let Some(existing_id) = id {
+        let geaendert = tx.execute(
+            "UPDATE vertraege SET
+                einheit_id = ?1, mietername = ?2, mitmieter = ?3, kontaktdaten = ?4,
+                mieter_iban = ?5, vertragsbeginn = ?6, vertragsende = ?7,
+                kaution_soll_cent = ?8, mietkonto_ab = ?9, startsaldo_cent = ?10,
+                kaution_erhalten_cent = ?11
+             WHERE id = ?12",
+            params![
+                input.einheit_id,
+                mieter,
+                mitmieter,
+                kontaktdaten,
+                mieter_iban,
+                input.vertragsbeginn.trim(),
+                vertragsende,
+                input.kaution_soll_cent,
+                input.mietkonto_ab.trim(),
+                input.startsaldo_cent,
+                input.kaution_erhalten_cent,
+                existing_id
+            ],
+        )?;
+        if geaendert == 0 {
+            return Err(AppError::NichtGefunden(format!("Vertrag ID {}", existing_id)));
+        }
+        existing_id
+    } else {
+        tx.execute(
+            "INSERT INTO vertraege (
+                einheit_id, mietername, mitmieter, kontaktdaten, mieter_iban,
+                vertragsbeginn, vertragsende, kaution_soll_cent,
+                mietkonto_ab, startsaldo_cent, kaution_erhalten_cent
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                input.einheit_id,
+                mieter,
+                mitmieter,
+                kontaktdaten,
+                mieter_iban,
+                input.vertragsbeginn.trim(),
+                vertragsende,
+                input.kaution_soll_cent,
+                input.mietkonto_ab.trim(),
+                input.startsaldo_cent,
+                input.kaution_erhalten_cent,
+            ],
+        )?;
+        tx.last_insert_rowid()
+    };
 
-        Ok(Vertrag {
-            id: vertrag_id,
-            einheit_id: input.einheit_id,
-            mietername: mieter.to_string(),
-            mitmieter,
-            kontaktdaten,
-            mieter_iban,
-            vertragsbeginn: input.vertragsbeginn.trim().to_string(),
-            vertragsende,
-            kaution_soll_cent: input.kaution_soll_cent,
-            mietkonto_ab: input.mietkonto_ab.trim().to_string(),
-            startsaldo_cent: input.startsaldo_cent,
-            kaution_erhalten_cent: input.kaution_erhalten_cent,
-        })
+    if let Some(miete) = input.erste_miete {
+        mietkondition_speichern_db(
+            &tx,
+            MietkonditionInput {
+                vertrag_id,
+                gueltig_ab: miete.gueltig_ab,
+                kaltmiete_cent: miete.kaltmiete_cent,
+                nk_vorauszahlung_cent: miete.nk_vorauszahlung_cent,
+            },
+        )?;
+    }
+    tx.commit()?;
+
+    Ok(Vertrag {
+        id: vertrag_id,
+        einheit_id: input.einheit_id,
+        mietername: mieter.to_string(),
+        mitmieter,
+        kontaktdaten,
+        mieter_iban,
+        vertragsbeginn: input.vertragsbeginn.trim().to_string(),
+        vertragsende,
+        kaution_soll_cent: input.kaution_soll_cent,
+        mietkonto_ab: input.mietkonto_ab.trim().to_string(),
+        startsaldo_cent: input.startsaldo_cent,
+        kaution_erhalten_cent: input.kaution_erhalten_cent,
     })
 }
 
@@ -1016,31 +1046,40 @@ pub fn vertrag_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
 #[tauri::command(rename_all = "snake_case")]
 pub fn mietkonditionen_liste(
     state: State<'_, AppState>,
-    vertrag_id: i64,
+    vertrag_id: Option<i64>,
 ) -> AppResult<Vec<Mietkondition>> {
-    state.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
-             FROM mietkonditionen WHERE vertrag_id = ?1 ORDER BY gueltig_ab ASC",
-        )?;
-        let liste = stmt
-            .query_map(params![vertrag_id], |r| {
-                Ok(Mietkondition {
-                    id: r.get(0)?,
-                    vertrag_id: r.get(1)?,
-                    gueltig_ab: r.get(2)?,
-                    kaltmiete_cent: r.get(3)?,
-                    nk_vorauszahlung_cent: r.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(liste)
+    state.with_conn(|conn| konditionen_laden(conn, vertrag_id))
+}
+
+fn kondition_aus_zeile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mietkondition> {
+    Ok(Mietkondition {
+        id: r.get(0)?,
+        vertrag_id: r.get(1)?,
+        gueltig_ab: r.get(2)?,
+        kaltmiete_cent: r.get(3)?,
+        nk_vorauszahlung_cent: r.get(4)?,
     })
+}
+
+fn konditionen_laden(conn: &Connection, id: Option<i64>) -> AppResult<Vec<Mietkondition>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
+         FROM mietkonditionen WHERE ?1 IS NULL OR vertrag_id = ?1 ORDER BY vertrag_id, gueltig_ab",
+    )?;
+    let rows = stmt.query_map([id], kondition_aus_zeile)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn mietkondition_speichern(
     state: State<'_, AppState>,
+    input: MietkonditionInput,
+) -> AppResult<Mietkondition> {
+    state.with_conn(|conn| mietkondition_speichern_db(conn, input))
+}
+
+fn mietkondition_speichern_db(
+    conn: &Connection,
     input: MietkonditionInput,
 ) -> AppResult<Mietkondition> {
     parse_datum(&input.gueltig_ab)?;
@@ -1049,36 +1088,26 @@ pub fn mietkondition_speichern(
             "Kaltmiete und NK-Vorauszahlung dürfen nicht negativ sein.".into(),
         ));
     }
-    state.with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO mietkonditionen (vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(vertrag_id, gueltig_ab) DO UPDATE SET
-                kaltmiete_cent = excluded.kaltmiete_cent,
-                nk_vorauszahlung_cent = excluded.nk_vorauszahlung_cent",
-            params![
-                input.vertrag_id,
-                input.gueltig_ab.trim(),
-                input.kaltmiete_cent,
-                input.nk_vorauszahlung_cent
-            ],
-        )?;
-        let eintrag = conn.query_row(
-            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
-             FROM mietkonditionen WHERE vertrag_id = ?1 AND gueltig_ab = ?2",
-            params![input.vertrag_id, input.gueltig_ab.trim()],
-            |r| {
-                Ok(Mietkondition {
-                    id: r.get(0)?,
-                    vertrag_id: r.get(1)?,
-                    gueltig_ab: r.get(2)?,
-                    kaltmiete_cent: r.get(3)?,
-                    nk_vorauszahlung_cent: r.get(4)?,
-                })
-            },
-        )?;
-        Ok(eintrag)
-    })
+    conn.execute(
+        "INSERT INTO mietkonditionen (vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(vertrag_id, gueltig_ab) DO UPDATE SET
+            kaltmiete_cent = excluded.kaltmiete_cent,
+            nk_vorauszahlung_cent = excluded.nk_vorauszahlung_cent",
+        params![
+            input.vertrag_id,
+            input.gueltig_ab.trim(),
+            input.kaltmiete_cent,
+            input.nk_vorauszahlung_cent
+        ],
+    )?;
+    let eintrag = conn.query_row(
+        "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
+         FROM mietkonditionen WHERE vertrag_id = ?1 AND gueltig_ab = ?2",
+        params![input.vertrag_id, input.gueltig_ab.trim()],
+        kondition_aus_zeile,
+    )?;
+    Ok(eintrag)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1099,82 +1128,77 @@ pub fn mietkonto_berechnen(
     vertrag_id: i64,
     bis_datum: Option<String>,
 ) -> AppResult<MietkontoUebersicht> {
+    state.with_conn(|conn| {
+        mietkonten_laden(conn, Some(vertrag_id), bis_datum)?
+            .pop()
+            .ok_or_else(|| AppError::NichtGefunden(format!("Vertrag ID {}", vertrag_id)))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn mietkonten_alle_berechnen(
+    state: State<'_, AppState>,
+    bis_datum: Option<String>,
+) -> AppResult<Vec<MietkontoUebersicht>> {
+    state.with_conn(|conn| mietkonten_laden(conn, None, bis_datum))
+}
+
+// Drei Abfragen pro Bestand, unabhängig von der Anzahl der Verträge.
+pub(crate) fn mietkonten_laden(
+    conn: &Connection,
+    id: Option<i64>,
+    bis_datum: Option<String>,
+) -> AppResult<Vec<MietkontoUebersicht>> {
+    use std::collections::HashMap;
     let bis = match opt_text_trim(&bis_datum) {
         Some(d) => parse_datum(&d)?,
         None => {
             let heute = Local::now().date_naive();
             let t = crate::mietkonto::tage_im_monat(heute.year(), heute.month());
-            chrono::NaiveDate::from_ymd_opt(heute.year(), heute.month(), t).unwrap_or(heute)
+            heute.with_day(t).unwrap_or(heute)
         }
     };
-
-    state.with_conn(|conn| {
-        let (vertrag, einheit_bez, objekt_bez) = conn
-            .query_row(
-                "SELECT v.id, v.einheit_id, v.mietername, v.mitmieter, v.kontaktdaten, v.mieter_iban,
-                        v.vertragsbeginn, v.vertragsende, v.kaution_soll_cent,
-                        v.mietkonto_ab, v.startsaldo_cent, v.kaution_erhalten_cent,
-                        e.bezeichnung, o.bezeichnung
-                 FROM vertraege v
-                 JOIN einheiten e ON e.id = v.einheit_id
-                 JOIN objekte o ON o.id = e.objekt_id
-                 WHERE v.id = ?1",
-                params![vertrag_id],
-                |r| {
-                    Ok((
-                        Vertrag {
-                            id: r.get(0)?,
-                            einheit_id: r.get(1)?,
-                            mietername: r.get(2)?,
-                            mitmieter: r.get(3)?,
-                            kontaktdaten: r.get(4)?,
-                            mieter_iban: r.get(5)?,
-                            vertragsbeginn: r.get(6)?,
-                            vertragsende: r.get(7)?,
-                            kaution_soll_cent: r.get(8)?,
-                            mietkonto_ab: r.get(9)?,
-                            startsaldo_cent: r.get(10)?,
-                            kaution_erhalten_cent: r.get(11)?,
-                        },
-                        r.get::<_, String>(12)?,
-                        r.get::<_, String>(13)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| AppError::NichtGefunden(format!("Vertrag ID {}", vertrag_id)))?;
-
-        let mut stmt_k = conn.prepare(
-            "SELECT id, vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent
-             FROM mietkonditionen WHERE vertrag_id = ?1 ORDER BY gueltig_ab ASC",
-        )?;
-        let konditionen = stmt_k
-            .query_map(params![vertrag_id], |r| {
-                Ok(Mietkondition {
-                    id: r.get(0)?,
-                    vertrag_id: r.get(1)?,
-                    gueltig_ab: r.get(2)?,
-                    kaltmiete_cent: r.get(3)?,
-                    nk_vorauszahlung_cent: r.get(4)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut stmt_b = conn.prepare(
-            "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
-                    buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
-                    verwendungszweck, beschreibung, zahlungsdatum,
-                    leistungszeitraum_von, leistungszeitraum_bis,
-                    betrag_brutto_cent, lohnanteil_35a_cent
-             FROM buchungen WHERE vertrag_id = ?1
-             ORDER BY COALESCE(zahlungsdatum, erstellt_am) ASC, id ASC",
-        )?;
-        let buchungen = stmt_b
-            .query_map(params![vertrag_id], buchung_aus_zeile)?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        rechne_mietkonto(&vertrag, einheit_bez, objekt_bez, &konditionen, &buchungen, bis)
+    let mut konditionen = HashMap::<_, Vec<_>>::new();
+    for k in konditionen_laden(conn, id)? {
+        konditionen.entry(k.vertrag_id).or_default().push(k);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
+                buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
+                verwendungszweck, beschreibung, zahlungsdatum,
+                leistungszeitraum_von, leistungszeitraum_bis,
+                betrag_brutto_cent, lohnanteil_35a_cent
+         FROM buchungen WHERE vertrag_id IS NOT NULL AND (?1 IS NULL OR vertrag_id = ?1)
+         ORDER BY COALESCE(zahlungsdatum, erstellt_am), id",
+    )?;
+    let mut buchungen = HashMap::<_, Vec<_>>::new();
+    for row in stmt.query_map([id], buchung_aus_zeile)? {
+        let b = row?;
+        if let Some(vertrag_id) = b.vertrag_id {
+            buchungen.entry(vertrag_id).or_default().push(b);
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT v.id, v.einheit_id, v.mietername, v.mitmieter, v.kontaktdaten, v.mieter_iban,
+                v.vertragsbeginn, v.vertragsende, v.kaution_soll_cent,
+                v.mietkonto_ab, v.startsaldo_cent, v.kaution_erhalten_cent,
+                e.bezeichnung, o.bezeichnung
+         FROM vertraege v
+         JOIN einheiten e ON e.id = v.einheit_id
+         JOIN objekte o ON o.id = e.objekt_id
+         WHERE ?1 IS NULL OR v.id = ?1 ORDER BY v.mietername, v.id",
+    )?;
+    let rows = stmt.query_map([id], |r| Ok((vertrag_aus_zeile(r)?, r.get(12)?, r.get(13)?)))?;
+    rows.map(|row| {
+        let (v, einheit, objekt) = row?;
+        rechne_mietkonto(
+            &v, einheit, objekt,
+            konditionen.get(&v.id).map_or(&[], Vec::as_slice),
+            buchungen.get(&v.id).map_or(&[], Vec::as_slice),
+            bis,
+        )
     })
+    .collect()
 }
 
 // ============================================================================
@@ -1587,6 +1611,43 @@ mod tests {
     use crate::models::{BelegArchivBuchungInput, BelegUndBuchungenSpeichernInput};
     use tempfile::tempdir;
     use zip::ZipArchive;
+
+    #[test]
+    fn vertrag_und_erste_miete_werden_gemeinsam_gespeichert() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO objekte (id, bezeichnung) VALUES (1, 'Hof');
+             INSERT INTO einheiten (id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (1, 1, 'EG', 'vermietet', 8000);
+             CREATE TEMP TRIGGER fehler BEFORE INSERT ON mietkonditionen
+             BEGIN SELECT RAISE(ABORT, 'Testfehler'); END;",
+        )
+        .unwrap();
+        let mut input: VertragInput = serde_json::from_value(serde_json::json!({
+            "einheit_id": 1, "mietername": "Anna",
+            "vertragsbeginn": "2022-10-01", "mietkonto_ab": "2025-01-01",
+            "erste_miete": {
+                "gueltig_ab": "2022-10-01", "kaltmiete_cent": 82000, "nk_vorauszahlung_cent": 9500
+            }
+        }))
+        .unwrap();
+        assert!(vertrag_speichern_db(&mut conn, None, input.clone()).is_err());
+        let anzahl: i64 = conn.query_row("SELECT COUNT(*) FROM vertraege", [], |r| r.get(0)).unwrap();
+        assert_eq!(anzahl, 0);
+
+        conn.execute_batch("DROP TRIGGER fehler").unwrap();
+        let v = vertrag_speichern_db(&mut conn, None, input.clone()).unwrap();
+        assert!(vertrag_speichern_db(&mut conn, Some(v.id), input.clone()).is_err());
+        input.erste_miete = None;
+        input.mietername = "Anna Weber".into();
+        vertrag_speichern_db(&mut conn, Some(v.id), input).unwrap();
+        let mieten = konditionen_laden(&conn, Some(v.id)).unwrap();
+        assert_eq!(mieten.len(), 1);
+        assert_eq!(mieten[0].kaltmiete_cent, 82000);
+        assert_eq!(mieten[0].nk_vorauszahlung_cent, 9500);
+        assert_eq!(mieten[0].gueltig_ab, "2022-10-01");
+    }
 
     #[test]
     fn bestand_pruefen_und_zip_export_erkennen_integritaet_und_manipulation() {

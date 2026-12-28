@@ -365,7 +365,7 @@ export function PdfPreview({
       </div>
 
       {/* Vorschaufläche */}
-      <div className="flex-1 overflow-auto p-4 flex items-start justify-center min-h-[380px]">
+      <div className="flex-1 overflow-auto p-4 flex items-start justify-center min-h-[24rem]">
         {loading && (
           <div className="self-center text-sm text-[var(--text-secondary)]">
             Dokument wird geladen …

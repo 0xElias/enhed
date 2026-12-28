@@ -1,6 +1,7 @@
+import { normalizeBestandScopeKey } from "./bestandScope";
 import { invoke } from "@tauri-apps/api/core";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
-import { diffDaysInclusive } from "./belegung";
+import { addDaysIso, diffDaysInclusive, parseIsoParts } from "./belegung";
 import {
   formatDatum,
   formatWohnflaeche,
@@ -13,6 +14,7 @@ import { getKostenartInfo, KOSTENARTEN_KATALOG } from "./kostenarten";
 import type {
   AnlageVAuswertung,
   AnlageVBuchungPosten,
+  AnlageVKofferErgebnis,
   AnlageVObjektAuswertung,
   AnlageVParagraph35aEintrag,
   AnlageVPosition,
@@ -39,6 +41,13 @@ import type {
   DarlehenObjektAnteil,
   DarlehenStand,
   DarlehenStandInput,
+  DashboardAbschlussStatus,
+  DashboardDaten,
+  DashboardFinanzierungSnapshot,
+  DashboardJahresPunkt,
+  DashboardMonatsPunkt,
+  DashboardNaechsteZinsbindung,
+  DashboardObjektErtrag,
   DatenordnerStatus,
   Einheit,
   EinheitInput,
@@ -47,10 +56,14 @@ import type {
   Einstellungen,
   FinanzierungenUebersicht,
   GiroCodeErgebnis,
+  GrundrissInseratSpeichernInput,
+  GrundrissPlan,
+  GrundrissRenderErgebnis,
   InseratExportErgebnis,
   InseratExportInput,
   KiBelegVorschlag,
   KiDateiInput,
+  KiGrundrissPlanInput,
   KiVertragVorschlag,
   Medium,
   MediumAktualisierenInput,
@@ -128,6 +141,8 @@ interface DemoStore {
   nkAbrechnungen: Record<string, NkAbrechnungStatusInfo>;
 }
 
+const STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM = 1000;
+
 function createEmptyStore(): DemoStore {
   return {
     einstellungen: {
@@ -147,6 +162,8 @@ function createEmptyStore(): DemoStore {
         iban: "",
         kontakt: "",
       },
+      instandhaltung_ruecklage_aktiv: false,
+      instandhaltung_satz_cent_pro_qm: STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
     },
     hatApiSchluessel: false,
     verbunden: false,
@@ -172,6 +189,32 @@ function createEmptyStore(): DemoStore {
 }
 
 let demoStore: DemoStore = createEmptyStore();
+const demoBestaende = new Map<string, DemoStore>();
+
+function aktiviereDemoOrdner(pfad: string, name: string, neu = false) {
+  const key = normalizeBestandScopeKey(pfad);
+  if (!key) throw new Error("Bitte einen Datenordner auswählen.");
+  const aktuell = normalizeBestandScopeKey(demoStore.einstellungen.datenordner);
+  if (aktuell) demoBestaende.set(aktuell, demoStore);
+  if (neu && demoBestaende.has(key)) throw new Error("In diesem Ordner existiert bereits ein Bestand.");
+
+  const bekannte = demoStore.einstellungen.bekannte_bestaende ?? [];
+  const ziel = demoBestaende.get(key) ?? createEmptyStore();
+  ziel.verbunden = true;
+  ziel.hatApiSchluessel = demoStore.hatApiSchluessel;
+  ziel.einstellungen = {
+    ...demoStore.einstellungen,
+    // Die Beispieldaten liefern eigene CSV-Profile und ein eigenes Startdatum.
+    csv_profile: ziel.einstellungen.csv_profile,
+    stichtag_standard: ziel.einstellungen.stichtag_standard,
+    datenordner: pfad,
+    bekannte_bestaende: bekannte.some(b => normalizeBestandScopeKey(b.pfad) === key)
+      ? bekannte : [...bekannte, { name, pfad }],
+  };
+  demoStore = ziel;
+  demoBestaende.set(key, ziel);
+  return datenordner_status();
+}
 
 function nextDemoId(): number {
   demoStore.nextId += 1;
@@ -180,18 +223,20 @@ function nextDemoId(): number {
 
 function seedDemoBestand(ordner?: string): void {
   const jahr = new Date().getFullYear();
+  const vorjahr = jahr - 1;
   const stichtag = `${jahr}-01-01`;
+  const heuteIso = getHeuteIso();
+  const nachmieterEndeIso = addDaysIso(heuteIso, 45);
   const targetOrdner =
     ordner ??
-    demoStore.einstellungen.datenordner ??
     "C:\\Users\\Vermieter\\AppData\\Local\\Enhed\\bestaende\\beispiel";
 
+  const pfadKey = normalizeBestandScopeKey(targetOrdner)!;
+  const aktuell = normalizeBestandScopeKey(demoStore.einstellungen.datenordner);
+  if (aktuell && aktuell !== pfadKey) demoBestaende.set(aktuell, demoStore);
   const bekannte = demoStore.einstellungen.bekannte_bestaende ?? [];
-  if (!bekannte.some((b) => b.pfad.toLowerCase() === targetOrdner.toLowerCase())) {
-    demoStore.einstellungen.bekannte_bestaende = [
-      ...bekannte,
-      { name: "Beispielbestand", pfad: targetOrdner },
-    ];
+  if (!bekannte.some(b => normalizeBestandScopeKey(b.pfad) === pfadKey)) {
+    demoStore.einstellungen.bekannte_bestaende = [...bekannte, { name: "Beispielbestand", pfad: targetOrdner }];
   }
 
   const sampleSvg = btoa(
@@ -202,7 +247,7 @@ function seedDemoBestand(ordner?: string): void {
           <text x="40" y="60" font-family="sans-serif" font-size="22" font-weight="bold" fill="#0f172a">Meisterbetrieb Sanitär Becker GmbH</text>
           <text x="40" y="95" font-family="sans-serif" font-size="14" fill="#475569">Rechnung RE-${jahr}-0412 · Datum: 14.03.${jahr}</text>
           <line x1="40" y1="115" x2="560" y2="115" stroke="#e2e8f0"/>
-          <text x="40" y="155" font-family="sans-serif" font-size="15" fill="#0f172a">Reparatur Eckventil &amp; Armatur Küche (EG links)</text>
+          <text x="40" y="155" font-family="sans-serif" font-size="15" fill="#0f172a">Reparatur Eckventil &amp; Armatur Küche (OG links)</text>
           <text x="40" y="190" font-family="sans-serif" font-size="14" fill="#334155">Arbeits- und Fahrtkosten (§ 35a EStG): 185,00 €</text>
           <text x="40" y="218" font-family="sans-serif" font-size="14" fill="#334155">Materialkosten: 64,00 €</text>
           <text x="40" y="265" font-family="sans-serif" font-size="18" font-weight="bold" fill="#0f172a">Gesamtbetrag brutto: 249,00 €</text>
@@ -213,9 +258,142 @@ function seedDemoBestand(ordner?: string): void {
     ),
   );
 
+  // Deterministischer schematischer Original-Grundriss (120x90 PNG)
+  const sampleFloorplanPng =
+    "iVBORw0KGgoAAAANSUhEUgAAAHgAAABaCAIAAAD8YgW4AAAA+UlEQVR4nO3QMQrCUBRE0exEBPe/MLGQKFhqK0KQSJwMyRlu+Yv3z/C0yIa1D9jLQIcGOjTQoYEODXRooEObhD6cjvoh0KC31e/QUw/sfctA38dLeR8Hn69jMtCgQYMGDbog0KBBgwbdG2jQoEGD7g00aNCgQfcGGjRo0KB7Aw0aNGjQvYEGDRo06N5AgwYNGnRvoNeBzm+P0PlAgwa9AeipH/11O4V+3M7JQIMGDRo06IJAgwYNGnRvoEGDBg26N9CgQYMG3Rto0KBBg+4NNGjQoEH3Bhr0HGj7ugWgNSvQoLfVbGhbdqBDAx0a6NBAhwY6NNChgQ7tBbbgjRghyOTkAAAAAElFTkSuQmCC";
+  // Deterministisches Architektur-Beispielfoto (120x90 PNG)
+  const sampleFacadePng =
+    "iVBORw0KGgoAAAANSUhEUgAAAHgAAABaCAIAAAD8YgW4AAABPUlEQVR4nO3QsU1DYQyF0TdHZkAMQMEGKMzFlNARCSUSE9BSBvJ+X2OO9NWW79le388qaIt/8E8CDXpWoEHPCjToWYEGPSvQoGcFGvSsQIOeFWjQswINelagQc8KNOhZgQY9K9CgZwUa9KxAg54VaNCz2j5Ob616OT7sVXzL93pB76jczboR9O7Kray7QC9S7mPdAnqpchPrPHSBcgfrMHSZctw6CV2snLWOQUeUg9YZ6KByyjoAHVeOWFdDx31T1qXQcdmgdR103DRrXQQd14xbV0DHHTtYL4eOCzaxXgsdt+tjvRD683L6i4EGDRo06L6BBv1D6LvH52v6tdSN90GDBg0aNGjQoEGDBg0aNGjQoEGDBg16NXTzQIMGDRp030CDBn0N9OHpXgWBBj0r0KBnBRr0rECDnhXoor4AN6T0xbNoOl8AAAAASUVORK5CYII=";
+
+  const weberVorjahrBuchungen: Buchung[] = Array.from({ length: 12 }, (_, idx) => {
+    const m = String(idx + 1).padStart(2, "0");
+    const lastDay = String(getDaysInMonth(vorjahr, idx)).padStart(2, "0");
+    return {
+      id: 200 + idx,
+      objekt_id: 1,
+      einheit_id: 11,
+      vertrag_id: 30,
+      beleg_id: null,
+      bankumsatz_id: null,
+      buchungsart: "miete_ist",
+      zahlungsstatus: "bezahlt",
+      kostenart: null,
+      aussteller: "Hannah & Lukas Weber",
+      empfaenger_iban: null,
+      verwendungszweck: `Miete ${m}/${vorjahr}`,
+      beschreibung: `Miete ${m}/${vorjahr}`,
+      zahlungsdatum: `${vorjahr}-${m}-03`,
+      leistungszeitraum_von: `${vorjahr}-${m}-01`,
+      leistungszeitraum_bis: `${vorjahr}-${m}-${lastDay}`,
+      betrag_brutto_cent: 103000,
+      lohnanteil_35a_cent: 0,
+    };
+  });
+
+  const koenigVorjahrBuchungen: Buchung[] = Array.from({ length: 12 }, (_, idx) => {
+    const m = String(idx + 1).padStart(2, "0");
+    const lastDay = String(getDaysInMonth(vorjahr, idx)).padStart(2, "0");
+    return {
+      id: 220 + idx,
+      objekt_id: 2,
+      einheit_id: 13,
+      vertrag_id: 32,
+      beleg_id: null,
+      bankumsatz_id: null,
+      buchungsart: "miete_ist",
+      zahlungsstatus: "bezahlt",
+      kostenart: null,
+      aussteller: "Miriam & Daniel König",
+      empfaenger_iban: null,
+      verwendungszweck: `Miete ${m}/${vorjahr}`,
+      beschreibung: `Miete ${m}/${vorjahr}`,
+      zahlungsdatum: `${vorjahr}-${m}-03`,
+      leistungszeitraum_von: `${vorjahr}-${m}-01`,
+      leistungszeitraum_bis: `${vorjahr}-${m}-${lastDay}`,
+      betrag_brutto_cent: 116000,
+      lohnanteil_35a_cent: 0,
+    };
+  });
+
+  const kramerVorjahrBuchungen: Buchung[] = Array.from({ length: 12 }, (_, idx) => {
+    const m = String(idx + 1).padStart(2, "0");
+    const lastDay = String(getDaysInMonth(vorjahr, idx)).padStart(2, "0");
+    return {
+      id: 240 + idx,
+      objekt_id: 2,
+      einheit_id: 14,
+      vertrag_id: 33,
+      beleg_id: null,
+      bankumsatz_id: null,
+      buchungsart: "miete_ist",
+      zahlungsstatus: "bezahlt",
+      kostenart: null,
+      aussteller: "Sophie Kramer",
+      empfaenger_iban: null,
+      verwendungszweck: `Miete ${m}/${vorjahr}`,
+      beschreibung: `Miete ${m}/${vorjahr}`,
+      zahlungsdatum: `${vorjahr}-${m}-03`,
+      leistungszeitraum_von: `${vorjahr}-${m}-01`,
+      leistungszeitraum_bis: `${vorjahr}-${m}-${lastDay}`,
+      betrag_brutto_cent: 85000,
+      lohnanteil_35a_cent: 0,
+    };
+  });
+
+  const maierVorjahrBuchungen: Buchung[] = Array.from({ length: 12 }, (_, idx) => {
+    const m = String(idx + 1).padStart(2, "0");
+    const lastDay = String(getDaysInMonth(vorjahr, idx)).padStart(2, "0");
+    return {
+      id: 260 + idx,
+      objekt_id: 3,
+      einheit_id: 15,
+      vertrag_id: 34,
+      beleg_id: null,
+      bankumsatz_id: null,
+      buchungsart: "miete_ist",
+      zahlungsstatus: "bezahlt",
+      kostenart: null,
+      aussteller: "Thomas & Katrin Maier",
+      empfaenger_iban: null,
+      verwendungszweck: `Miete ${m}/${vorjahr}`,
+      beschreibung: `Miete ${m}/${vorjahr}`,
+      zahlungsdatum: `${vorjahr}-${m}-03`,
+      leistungszeitraum_von: `${vorjahr}-${m}-01`,
+      leistungszeitraum_bis: `${vorjahr}-${m}-${lastDay}`,
+      betrag_brutto_cent: 138000,
+      lohnanteil_35a_cent: 0,
+    };
+  });
+
+  const hofmannVorjahrBuchungen: Buchung[] = Array.from({ length: 12 }, (_, idx) => {
+    const m = String(idx + 1).padStart(2, "0");
+    const lastDay = String(getDaysInMonth(vorjahr, idx)).padStart(2, "0");
+    return {
+      id: 280 + idx,
+      objekt_id: 4,
+      einheit_id: 17,
+      vertrag_id: 35,
+      beleg_id: null,
+      bankumsatz_id: null,
+      buchungsart: "miete_ist",
+      zahlungsstatus: "bezahlt",
+      kostenart: null,
+      aussteller: "Dr. Sabine Hofmann",
+      empfaenger_iban: null,
+      verwendungszweck: `Miete ${m}/${vorjahr}`,
+      beschreibung: `Miete ${m}/${vorjahr}`,
+      zahlungsdatum: `${vorjahr}-${m}-03`,
+      leistungszeitraum_von: `${vorjahr}-${m}-01`,
+      leistungszeitraum_bis: `${vorjahr}-${m}-${lastDay}`,
+      betrag_brutto_cent: 154000,
+      lohnanteil_35a_cent: 0,
+    };
+  });
+
   demoStore = {
     einstellungen: {
       datenordner: targetOrdner,
+      bekannte_bestaende: demoStore.einstellungen.bekannte_bestaende,
       ki_konfiguration: demoStore.einstellungen.ki_konfiguration,
       hat_api_schluessel: demoStore.hatApiSchluessel,
       csv_profile: [
@@ -233,77 +411,186 @@ function seedDemoBestand(ordner?: string): void {
         },
       ],
       stichtag_standard: stichtag,
+      vermieter_absender: demoStore.einstellungen.vermieter_absender,
+      instandhaltung_ruecklage_aktiv:
+        demoStore.einstellungen.instandhaltung_ruecklage_aktiv,
+      instandhaltung_satz_cent_pro_qm:
+        demoStore.einstellungen.instandhaltung_satz_cent_pro_qm,
     },
     hatApiSchluessel: demoStore.hatApiSchluessel,
     verbunden: true,
-    nextId: 200,
+    nextId: 5000,
     objekte: [
       {
         id: 1,
         bezeichnung: "Lindenstraße 14",
         strasse: "Lindenstraße 14",
-        plz: "48143",
-        ort: "Münster",
-        notizen: "Zweifamilienhaus Baujahr 1998, Gas-Zentralheizung",
+        plz: "80331",
+        ort: "München",
+        notizen: "Dreifamilienhaus — EG eigengenutzt, OG und DG vermietet (Beispielbestand)",
         baujahr: 1998,
         heizungsart: "Gas",
         energieausweis_typ: "bedarf",
         energiekennwert: 112,
         energie_gueltig_bis: `${jahr + 4}-05-31`,
       },
+      {
+        id: 2,
+        bezeichnung: "Sonnenhang 5",
+        strasse: "Sonnenhang 5",
+        plz: "87435",
+        ort: "Kempten",
+        notizen: "Zweifamilienhaus mit Fernwärmeanschluss (1 Vertrag endet in ca. 45 Tagen)",
+        baujahr: 2012,
+        heizungsart: "Fernwärme",
+        energieausweis_typ: "verbrauch",
+        energiekennwert: 78,
+        energie_gueltig_bis: `${jahr + 3}-09-30`,
+      },
+      {
+        id: 3,
+        bezeichnung: "Alpenweg 9",
+        strasse: "Alpenweg 9",
+        plz: "87656",
+        ort: "Germaringen",
+        notizen: "Effizienzhaus mit Wärmepumpe — EG vermietet, DG Studio Leerstand",
+        baujahr: 2019,
+        heizungsart: "Wärmepumpe",
+        energieausweis_typ: "bedarf",
+        energiekennwert: 34,
+        energie_gueltig_bis: `${jahr + 6}-04-30`,
+      },
+      {
+        id: 4,
+        bezeichnung: "Gartenweg 8",
+        strasse: "Gartenweg 8",
+        plz: "86150",
+        ort: "Augsburg",
+        notizen: "Modernisiertes Bestandshaus mit Pelletheizung",
+        baujahr: 1986,
+        heizungsart: "Pellets",
+        energieausweis_typ: "verbrauch",
+        energiekennwert: 95,
+        energie_gueltig_bis: `${jahr + 2}-11-30`,
+      },
     ],
     einheiten: [
       {
         id: 10,
         objekt_id: 1,
-        bezeichnung: "EG links (3-Zimmer)",
-        nutzungsart: "vermietet",
-        wohnflaeche_hundertstel: 7450, // 74,50 m²
-        zimmerzahl_zehntel: 30,
+        bezeichnung: "EG – Eigennutzung",
+        nutzungsart: "eigengenutzt",
+        wohnflaeche_hundertstel: 8500, // 85,00 m²
+        zimmerzahl_zehntel: 35,
         etage: "EG",
-        balkon_terrasse: "Terrasse",
-        stellplatz: "Außenstellplatz",
-        ausstattung_kurz: "EBK, Parkett, Kellerabteil",
+        balkon_terrasse: "Terrasse & Gartenanteil",
+        stellplatz: "Garage",
+        ausstattung_kurz: "Fußbodenheizung, Parkett",
       },
       {
         id: 11,
         objekt_id: 1,
-        bezeichnung: "OG rechts (Eigentümerwohnung)",
-        nutzungsart: "eigengenutzt",
-        wohnflaeche_hundertstel: 8550, // 85,50 m²
-        zimmerzahl_zehntel: 35,
+        bezeichnung: "OG links",
+        nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 6550, // 65,50 m²
+        zimmerzahl_zehntel: 30,
         etage: "OG",
-        balkon_terrasse: "Balkon",
-        stellplatz: "Tiefgarage",
-        ausstattung_kurz: "Fußbodenheizung",
+        balkon_terrasse: "Südbalkon",
+        stellplatz: "Außenstellplatz",
+        ausstattung_kurz: "EBK, Eichenparkett, Kellerabteil",
       },
       {
         id: 12,
         objekt_id: 1,
-        bezeichnung: "DG Studio",
+        bezeichnung: "DG rechts",
         nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 4950, // 49,50 m²
+        zimmerzahl_zehntel: 20,
+        etage: "DG",
+        balkon_terrasse: "Loggia",
+        stellplatz: "Kein",
+        ausstattung_kurz: "Dachflächenfenster, Einbauküche",
+      },
+      {
+        id: 13,
+        objekt_id: 2,
+        bezeichnung: "EG – 3-Zi.-Wohnung",
+        nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 7800, // 78,00 m²
+        zimmerzahl_zehntel: 30,
+        etage: "EG",
+        balkon_terrasse: "Terrasse",
+        stellplatz: "Carport",
+        ausstattung_kurz: "Fußbodenheizung, Einbauküche",
+      },
+      {
+        id: 14,
+        objekt_id: 2,
+        bezeichnung: "OG – 2-Zi.-Wohnung",
+        nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 5400, // 54,00 m²
+        zimmerzahl_zehntel: 20,
+        etage: "OG",
+        balkon_terrasse: "Balkon",
+        stellplatz: "Außenstellplatz",
+        ausstattung_kurz: "Tageslichtbad, Abstellraum",
+      },
+      {
+        id: 15,
+        objekt_id: 3,
+        bezeichnung: "EG – Gartenwohnung",
+        nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 9200, // 92,00 m²
+        zimmerzahl_zehntel: 35,
+        etage: "EG",
+        balkon_terrasse: "Südterrasse",
+        stellplatz: "Doppelcarport",
+        ausstattung_kurz: "Wärmepumpe, Fußbodenheizung",
+      },
+      {
+        id: 16,
+        objekt_id: 3,
+        bezeichnung: "DG – Studio",
+        nutzungsart: "leerstand",
         wohnflaeche_hundertstel: 4200, // 42,00 m²
         zimmerzahl_zehntel: 15,
         etage: "DG",
         balkon_terrasse: "Kein",
-        stellplatz: "Kein",
-        ausstattung_kurz: "Dachfenster, Einbauküche",
+        stellplatz: "Außenstellplatz",
+        ausstattung_kurz: "Neubau-Studio, Einbauküche, bodentiefe Dusche",
+      },
+      {
+        id: 17,
+        objekt_id: 4,
+        bezeichnung: "EG/OG – Stadtwohnung",
+        nutzungsart: "vermietet",
+        wohnflaeche_hundertstel: 11000, // 110,00 m²
+        zimmerzahl_zehntel: 40,
+        etage: "EG/OG",
+        balkon_terrasse: "Gartenterrasse",
+        stellplatz: "Garage",
+        ausstattung_kurz: "Pelletheizung, Kaminanschluss, Gäste-WC",
       },
     ],
     personen: [
-      { id: 20, einheit_id: 10, gueltig_ab: stichtag, anzahl: 2 },
-      { id: 21, einheit_id: 11, gueltig_ab: stichtag, anzahl: 2 },
-      { id: 22, einheit_id: 12, gueltig_ab: `${jahr}-02-15`, anzahl: 1 },
+      { id: 20, einheit_id: 10, gueltig_ab: `${jahr - 2}-01-01`, anzahl: 2 },
+      { id: 21, einheit_id: 10, gueltig_ab: `${jahr}-03-01`, anzahl: 3 },
+      { id: 22, einheit_id: 11, gueltig_ab: `${jahr - 3}-05-01`, anzahl: 2 },
+      { id: 23, einheit_id: 12, gueltig_ab: `${jahr}-02-15`, anzahl: 1 },
+      { id: 24, einheit_id: 13, gueltig_ab: `${jahr - 2}-07-01`, anzahl: 2 },
+      { id: 25, einheit_id: 14, gueltig_ab: `${jahr - 2}-04-01`, anzahl: 1 },
+      { id: 26, einheit_id: 15, gueltig_ab: `${jahr - 3}-09-01`, anzahl: 3 },
+      { id: 27, einheit_id: 17, gueltig_ab: `${jahr - 4}-01-01`, anzahl: 2 },
     ],
     vertraege: [
       {
         id: 30,
-        einheit_id: 10,
+        einheit_id: 11,
         mietername: "Hannah & Lukas Weber",
         mitmieter: "Lukas Weber",
         kontaktdaten: "weber@beispiel.de · 0176 5550192",
         mieter_iban: "DE44500105175407324931",
-        vertragsbeginn: "2022-05-01",
+        vertragsbeginn: `${jahr - 3}-05-01`,
         vertragsende: null,
         kaution_soll_cent: 240000,
         mietkonto_ab: stichtag,
@@ -324,12 +611,68 @@ function seedDemoBestand(ordner?: string): void {
         startsaldo_cent: 0,
         kaution_erhalten_cent: 0,
       },
+      {
+        id: 32,
+        einheit_id: 13,
+        mietername: "Miriam & Daniel König",
+        mitmieter: "Daniel König",
+        kontaktdaten: "koenig@beispiel.de · 0171 4409123",
+        mieter_iban: "DE89370400440532013001",
+        vertragsbeginn: `${jahr - 2}-07-01`,
+        vertragsende: null,
+        kaution_soll_cent: 270000,
+        mietkonto_ab: stichtag,
+        startsaldo_cent: 0,
+        kaution_erhalten_cent: 270000,
+      },
+      {
+        id: 33,
+        einheit_id: 14,
+        mietername: "Sophie Kramer",
+        mitmieter: null,
+        kontaktdaten: "s.kramer@beispiel.de · 0175 8832104",
+        mieter_iban: "DE27100777770209299711",
+        vertragsbeginn: `${jahr - 2}-04-01`,
+        vertragsende: nachmieterEndeIso,
+        kaution_soll_cent: 195000,
+        mietkonto_ab: stichtag,
+        startsaldo_cent: 0,
+        kaution_erhalten_cent: 195000,
+      },
+      {
+        id: 34,
+        einheit_id: 15,
+        mietername: "Thomas & Katrin Maier",
+        mitmieter: "Katrin Maier",
+        kontaktdaten: "maier@beispiel.de · 0160 3321980",
+        mieter_iban: "DE12500105170648489801",
+        vertragsbeginn: `${jahr - 3}-09-01`,
+        vertragsende: null,
+        kaution_soll_cent: 330000,
+        mietkonto_ab: stichtag,
+        startsaldo_cent: 0,
+        kaution_erhalten_cent: 330000,
+      },
+      {
+        id: 35,
+        einheit_id: 17,
+        mietername: "Dr. Sabine Hofmann",
+        mitmieter: null,
+        kontaktdaten: "hofmann@beispiel.de · 0172 9904512",
+        mieter_iban: "DE02300209000106531065",
+        vertragsbeginn: `${jahr - 4}-01-01`,
+        vertragsende: null,
+        kaution_soll_cent: 360000,
+        mietkonto_ab: stichtag,
+        startsaldo_cent: 0,
+        kaution_erhalten_cent: 360000,
+      },
     ],
     mietkonditionen: [
       {
         id: 40,
         vertrag_id: 30,
-        gueltig_ab: "2022-05-01",
+        gueltig_ab: `${jahr - 3}-05-01`,
         kaltmiete_cent: 82000,
         nk_vorauszahlung_cent: 21000,
       },
@@ -346,6 +689,34 @@ function seedDemoBestand(ordner?: string): void {
         gueltig_ab: `${jahr}-02-15`,
         kaltmiete_cent: 54000,
         nk_vorauszahlung_cent: 13000,
+      },
+      {
+        id: 43,
+        vertrag_id: 32,
+        gueltig_ab: `${jahr - 2}-07-01`,
+        kaltmiete_cent: 92000,
+        nk_vorauszahlung_cent: 24000,
+      },
+      {
+        id: 44,
+        vertrag_id: 33,
+        gueltig_ab: `${jahr - 2}-04-01`,
+        kaltmiete_cent: 68000,
+        nk_vorauszahlung_cent: 17000,
+      },
+      {
+        id: 45,
+        vertrag_id: 34,
+        gueltig_ab: `${jahr - 3}-09-01`,
+        kaltmiete_cent: 112000,
+        nk_vorauszahlung_cent: 26000,
+      },
+      {
+        id: 46,
+        vertrag_id: 35,
+        gueltig_ab: `${jahr - 4}-01-01`,
+        kaltmiete_cent: 125000,
+        nk_vorauszahlung_cent: 29000,
       },
     ],
     belege: [
@@ -369,24 +740,43 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 80,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         vertrag_id: null,
         darlehen_id: null,
-        kategorie: "grundriss_inserat",
-        titel: "Grundriss EG links (vermarktet)",
-        fuer_inserat: true,
-        ist_titelbild: true,
+        kategorie: "grundriss_original",
+        titel: "Bestandsgrundriss OG links (1998)",
+        fuer_inserat: false,
+        ist_titelbild: false,
         sortierung: 1,
         gueltig_bis: null,
-        datei_relativ: "medien/lindenstrasse-14/grundriss-inserat_eg-links.png",
-        original_dateiname: "grundriss-eg-links.png",
+        datei_relativ: "medien/lindenstrasse-14/grundriss-original_og-links.png",
+        original_dateiname: "grundriss-og-links-1998.png",
         mime_type: "image/png",
-        groesse_bytes: 68,
+        groesse_bytes: 306,
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         erstellt_am: `${jahr}-01-10 10:00:00`,
       },
       {
         id: 81,
+        objekt_id: 1,
+        einheit_id: 11,
+        vertrag_id: null,
+        darlehen_id: null,
+        kategorie: "foto",
+        titel: "Außenansicht Lindenstraße 14",
+        fuer_inserat: true,
+        ist_titelbild: true,
+        sortierung: 2,
+        gueltig_bis: null,
+        datei_relativ: "medien/lindenstrasse-14/foto_fassade.png",
+        original_dateiname: "fassade-lindenstrasse-14.png",
+        mime_type: "image/png",
+        groesse_bytes: 375,
+        sha256: "b3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        erstellt_am: `${jahr}-01-10 10:02:00`,
+      },
+      {
+        id: 82,
         objekt_id: 1,
         einheit_id: null,
         vertrag_id: null,
@@ -404,21 +794,75 @@ function seedDemoBestand(ordner?: string): void {
         sha256: "a3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         erstellt_am: `${jahr}-01-10 10:05:00`,
       },
+      {
+        id: 83,
+        objekt_id: 2,
+        einheit_id: 14,
+        vertrag_id: null,
+        darlehen_id: null,
+        kategorie: "foto",
+        titel: "Südfassade Sonnenhang 5",
+        fuer_inserat: true,
+        ist_titelbild: true,
+        sortierung: 1,
+        gueltig_bis: null,
+        datei_relativ: "medien/sonnenhang-5/foto_fassade.png",
+        original_dateiname: "sonnenhang-5-titelbild.png",
+        mime_type: "image/png",
+        groesse_bytes: 375,
+        sha256: "c3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        erstellt_am: `${jahr}-02-01 09:30:00`,
+      },
+      {
+        id: 84,
+        objekt_id: 3,
+        einheit_id: 16,
+        vertrag_id: null,
+        darlehen_id: null,
+        kategorie: "grundriss_original",
+        titel: "Bauplan DG Studio (Original)",
+        fuer_inserat: false,
+        ist_titelbild: false,
+        sortierung: 1,
+        gueltig_bis: null,
+        datei_relativ: "medien/alpenweg-9/grundriss-original_dg-studio.png",
+        original_dateiname: "grundriss-alpenweg-dg.png",
+        mime_type: "image/png",
+        groesse_bytes: 306,
+        sha256: "d3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        erstellt_am: `${jahr}-02-05 11:15:00`,
+      },
     ],
     medienDateien: {
       80: {
         medium_id: 80,
-        dateiname: "grundriss-eg-links.png",
+        dateiname: "grundriss-og-links-1998.png",
         mime_type: "image/png",
-        // 1x1 transparentes PNG
-        base64_daten:
-          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        base64_daten: sampleFloorplanPng,
       },
       81: {
         medium_id: 81,
+        dateiname: "fassade-lindenstrasse-14.png",
+        mime_type: "image/png",
+        base64_daten: sampleFacadePng,
+      },
+      82: {
+        medium_id: 82,
         dateiname: "Energieausweis_Lindenstrasse_14.pdf",
         mime_type: "application/pdf",
         base64_daten: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"),
+      },
+      83: {
+        medium_id: 83,
+        dateiname: "sonnenhang-5-titelbild.png",
+        mime_type: "image/png",
+        base64_daten: sampleFacadePng,
+      },
+      84: {
+        medium_id: 84,
+        dateiname: "grundriss-alpenweg-dg.png",
+        mime_type: "image/png",
+        base64_daten: sampleFloorplanPng,
       },
     },
     bankumsaetze: [
@@ -428,8 +872,8 @@ function seedDemoBestand(ordner?: string): void {
         betrag_cent: 109000,
         gegenpartei: "Hannah Weber",
         iban: "DE44500105175407324931",
-        verwendungszweck: `Miete April ${jahr} Lindenstr. 14`,
-        duplikat_hash: "demo-hash-1",
+        verwendungszweck: `Miete April ${jahr}`,
+        duplikat_hash: `${jahr}-04-02|109000|DE44500105175407324931|Miete April ${jahr}#1`,
         status: "offen",
       },
       {
@@ -444,10 +888,11 @@ function seedDemoBestand(ordner?: string): void {
       },
     ],
     buchungen: [
+      // --- Laufendes Jahr: Lindenstraße 14 ---
       {
         id: 70,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         vertrag_id: 30,
         beleg_id: null,
         bankumsatz_id: null,
@@ -467,7 +912,7 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 71,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         vertrag_id: 30,
         beleg_id: null,
         bankumsatz_id: null,
@@ -487,7 +932,7 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 72,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         vertrag_id: 30,
         beleg_id: null,
         bankumsatz_id: null,
@@ -517,7 +962,7 @@ function seedDemoBestand(ordner?: string): void {
         aussteller: "Jonas Brenner",
         empfaenger_iban: null,
         verwendungszweck: "Kaution Rate 1",
-        beschreibung: "Kaution 1. Rate (DG Studio)",
+        beschreibung: "Kaution 1. Rate (DG rechts)",
         zahlungsdatum: `${jahr}-02-15`,
         leistungszeitraum_von: null,
         leistungszeitraum_bis: null,
@@ -537,7 +982,7 @@ function seedDemoBestand(ordner?: string): void {
         aussteller: "Jonas Brenner",
         empfaenger_iban: null,
         verwendungszweck: `Miete März ${jahr}`,
-        beschreibung: `Miete März ${jahr} (inkl. Anteil Feb)`,
+        beschreibung: `Miete März ${jahr} (Februar noch offen)`,
         zahlungsdatum: `${jahr}-03-02`,
         leistungszeitraum_von: `${jahr}-03-01`,
         leistungszeitraum_bis: `${jahr}-03-31`,
@@ -547,7 +992,7 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 75,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         vertrag_id: null,
         beleg_id: 50,
         bankumsatz_id: null,
@@ -557,7 +1002,7 @@ function seedDemoBestand(ordner?: string): void {
         aussteller: "Sanitär Becker GmbH",
         empfaenger_iban: "DE89370400440532013000",
         verwendungszweck: `RE-${jahr}-0412`,
-        beschreibung: "Reparatur Eckventil & Armatur Küche EG links",
+        beschreibung: "Reparatur Eckventil & Armatur Küche OG links",
         zahlungsdatum: null,
         leistungszeitraum_von: `${jahr}-03-14`,
         leistungszeitraum_bis: `${jahr}-03-14`,
@@ -577,7 +1022,7 @@ function seedDemoBestand(ordner?: string): void {
         aussteller: "Provinzial Gebäudeversicherung",
         empfaenger_iban: "DE27100777770209299700",
         verwendungszweck: `Police 88412-GW-${jahr}`,
-        beschreibung: `Wohngebäudeversicherung ${jahr} (Gesamtobjekt)`,
+        beschreibung: `Wohngebäudeversicherung ${jahr} (Lindenstraße 14)`,
         zahlungsdatum: `${jahr}-01-18`,
         leistungszeitraum_von: `${jahr}-01-01`,
         leistungszeitraum_bis: `${jahr}-12-31`,
@@ -604,25 +1049,796 @@ function seedDemoBestand(ordner?: string): void {
         betrag_brutto_cent: -11850,
         lohnanteil_35a_cent: 11850,
       },
+      {
+        id: 78,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q1-${jahr}`,
+        beschreibung: `Grundsteuer B Q1/${jahr}`,
+        zahlungsdatum: `${jahr}-02-15`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 79,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q2-${jahr}`,
+        beschreibung: `Grundsteuer B Q2/${jahr}`,
+        zahlungsdatum: `${jahr}-05-15`,
+        leistungszeitraum_von: `${jahr}-04-01`,
+        leistungszeitraum_bis: `${jahr}-06-30`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 80,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q3-${jahr}`,
+        beschreibung: `Grundsteuer B Q3/${jahr}`,
+        zahlungsdatum: `${jahr}-08-15`,
+        leistungszeitraum_von: `${jahr}-07-01`,
+        leistungszeitraum_bis: `${jahr}-09-30`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 81,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q4-${jahr}`,
+        beschreibung: `Grundsteuer B Q4/${jahr}`,
+        zahlungsdatum: `${jahr}-11-15`,
+        leistungszeitraum_von: `${jahr}-10-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 82,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "wasser_abwasser",
+        aussteller: "Stadtwerke München",
+        empfaenger_iban: "DE02701500000000554411",
+        verwendungszweck: `SWM-WASSER-${jahr}`,
+        beschreibung: `Wasser & Abwasser ${jahr}`,
+        zahlungsdatum: `${jahr}-07-10`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -74000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 83,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "Stadtwerke München",
+        empfaenger_iban: "DE02701500000000554411",
+        verwendungszweck: `SWM-GAS-${jahr}`,
+        beschreibung: `Gas-Heizkosten ${jahr}`,
+        zahlungsdatum: `${jahr}-11-20`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -189000,
+        lohnanteil_35a_cent: 0,
+      },
+      // --- Laufendes Jahr: Sonnenhang 5 ---
+      {
+        id: 90,
+        objekt_id: 2,
+        einheit_id: 13,
+        vertrag_id: 32,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Miriam & Daniel König",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Januar ${jahr}`,
+        beschreibung: `Miete Januar ${jahr}`,
+        zahlungsdatum: `${jahr}-01-03`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-01-31`,
+        betrag_brutto_cent: 116000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 91,
+        objekt_id: 2,
+        einheit_id: 13,
+        vertrag_id: 32,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Miriam & Daniel König",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Februar ${jahr}`,
+        beschreibung: `Miete Februar ${jahr}`,
+        zahlungsdatum: `${jahr}-02-03`,
+        leistungszeitraum_von: `${jahr}-02-01`,
+        leistungszeitraum_bis: `${jahr}-02-28`,
+        betrag_brutto_cent: 116000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 92,
+        objekt_id: 2,
+        einheit_id: 13,
+        vertrag_id: 32,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Miriam & Daniel König",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete März ${jahr}`,
+        beschreibung: `Miete März ${jahr}`,
+        zahlungsdatum: `${jahr}-03-03`,
+        leistungszeitraum_von: `${jahr}-03-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: 116000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 93,
+        objekt_id: 2,
+        einheit_id: 14,
+        vertrag_id: 33,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Sophie Kramer",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Januar ${jahr}`,
+        beschreibung: `Miete Januar ${jahr}`,
+        zahlungsdatum: `${jahr}-01-03`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-01-31`,
+        betrag_brutto_cent: 85000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 94,
+        objekt_id: 2,
+        einheit_id: 14,
+        vertrag_id: 33,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Sophie Kramer",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Februar ${jahr}`,
+        beschreibung: `Miete Februar ${jahr}`,
+        zahlungsdatum: `${jahr}-02-03`,
+        leistungszeitraum_von: `${jahr}-02-01`,
+        leistungszeitraum_bis: `${jahr}-02-28`,
+        betrag_brutto_cent: 85000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 95,
+        objekt_id: 2,
+        einheit_id: 14,
+        vertrag_id: 33,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Sophie Kramer",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete März ${jahr}`,
+        beschreibung: `Miete März ${jahr}`,
+        zahlungsdatum: `${jahr}-03-03`,
+        leistungszeitraum_von: `${jahr}-03-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: 85000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 96,
+        objekt_id: 2,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "versicherung",
+        aussteller: "Allianz Gebäudeversicherung",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `POL-KE-${jahr}`,
+        beschreibung: `Gebäudeversicherung ${jahr} (Sonnenhang 5)`,
+        zahlungsdatum: `${jahr}-01-22`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -86000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 97,
+        objekt_id: 2,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "Allgäuer Überlandwerk GmbH",
+        empfaenger_iban: "DE44733500000001234567",
+        verwendungszweck: `FW-KE-${jahr}`,
+        beschreibung: `Fernwärme ${jahr} (Sonnenhang 5)`,
+        zahlungsdatum: `${jahr}-11-25`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -165000,
+        lohnanteil_35a_cent: 0,
+      },
+      // --- Laufendes Jahr: Alpenweg 9 (bewusst unvollständig vs. Vorjahr!) ---
+      {
+        id: 100,
+        objekt_id: 3,
+        einheit_id: 15,
+        vertrag_id: 34,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Thomas & Katrin Maier",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Januar ${jahr}`,
+        beschreibung: `Miete Januar ${jahr}`,
+        zahlungsdatum: `${jahr}-01-03`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-01-31`,
+        betrag_brutto_cent: 138000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 101,
+        objekt_id: 3,
+        einheit_id: 15,
+        vertrag_id: 34,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Thomas & Katrin Maier",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Februar ${jahr}`,
+        beschreibung: `Miete Februar ${jahr}`,
+        zahlungsdatum: `${jahr}-02-03`,
+        leistungszeitraum_von: `${jahr}-02-01`,
+        leistungszeitraum_bis: `${jahr}-02-28`,
+        betrag_brutto_cent: 138000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 102,
+        objekt_id: 3,
+        einheit_id: 15,
+        vertrag_id: 34,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Thomas & Katrin Maier",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete März ${jahr}`,
+        beschreibung: `Miete März ${jahr}`,
+        zahlungsdatum: `${jahr}-03-03`,
+        leistungszeitraum_von: `${jahr}-03-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: 138000,
+        lohnanteil_35a_cent: 0,
+      },
+      // Alpenweg 9 in jahr: versicherung weggelassen, grundsteuer nur 2 von 4 Quartalen bezahlt
+      {
+        id: 103,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q1-${jahr}`,
+        beschreibung: `Grundsteuer B Q1/${jahr} (Alpenweg 9)`,
+        zahlungsdatum: `${jahr}-02-15`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 104,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q2-${jahr}`,
+        beschreibung: `Grundsteuer B Q2/${jahr} (Alpenweg 9)`,
+        zahlungsdatum: `${jahr}-05-15`,
+        leistungszeitraum_von: `${jahr}-04-01`,
+        leistungszeitraum_bis: `${jahr}-06-30`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      // --- Laufendes Jahr: Gartenweg 8 ---
+      {
+        id: 110,
+        objekt_id: 4,
+        einheit_id: 17,
+        vertrag_id: 35,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Dr. Sabine Hofmann",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Januar ${jahr}`,
+        beschreibung: `Miete Januar ${jahr}`,
+        zahlungsdatum: `${jahr}-01-03`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-01-31`,
+        betrag_brutto_cent: 154000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 111,
+        objekt_id: 4,
+        einheit_id: 17,
+        vertrag_id: 35,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Dr. Sabine Hofmann",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete Februar ${jahr}`,
+        beschreibung: `Miete Februar ${jahr}`,
+        zahlungsdatum: `${jahr}-02-03`,
+        leistungszeitraum_von: `${jahr}-02-01`,
+        leistungszeitraum_bis: `${jahr}-02-28`,
+        betrag_brutto_cent: 154000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 112,
+        objekt_id: 4,
+        einheit_id: 17,
+        vertrag_id: 35,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "miete_ist",
+        zahlungsstatus: "bezahlt",
+        kostenart: null,
+        aussteller: "Dr. Sabine Hofmann",
+        empfaenger_iban: null,
+        verwendungszweck: `Miete März ${jahr}`,
+        beschreibung: `Miete März ${jahr}`,
+        zahlungsdatum: `${jahr}-03-03`,
+        leistungszeitraum_von: `${jahr}-03-01`,
+        leistungszeitraum_bis: `${jahr}-03-31`,
+        betrag_brutto_cent: 154000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 113,
+        objekt_id: 4,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "SchwabenEnergie Pellets GmbH",
+        empfaenger_iban: "DE55720500000009182736",
+        verwendungszweck: `PEL-AUX-${jahr}`,
+        beschreibung: `Holzpellets Lieferung ${jahr} (Gartenweg 8)`,
+        zahlungsdatum: `${jahr}-10-15`,
+        leistungszeitraum_von: `${jahr}-01-01`,
+        leistungszeitraum_bis: `${jahr}-12-31`,
+        betrag_brutto_cent: -149000,
+        lohnanteil_35a_cent: 0,
+      },
+      // --- Vorjahr (jahr - 1): Mieteinnahmen & Ausgaben über alle 4 Objekte ---
+      ...weberVorjahrBuchungen,
+      ...koenigVorjahrBuchungen,
+      ...kramerVorjahrBuchungen,
+      ...maierVorjahrBuchungen,
+      ...hofmannVorjahrBuchungen,
+      {
+        id: 130,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "versicherung",
+        aussteller: "Provinzial Gebäudeversicherung",
+        empfaenger_iban: "DE27100777770209299700",
+        verwendungszweck: `Police 88412-GW-${vorjahr}`,
+        beschreibung: `Wohngebäudeversicherung ${vorjahr} (Lindenstraße 14)`,
+        zahlungsdatum: `${vorjahr}-01-18`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -96000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 131,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q1-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q1/${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-02-15`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-03-31`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 132,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q2-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q2/${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-05-15`,
+        leistungszeitraum_von: `${vorjahr}-04-01`,
+        leistungszeitraum_bis: `${vorjahr}-06-30`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 133,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q3-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q3/${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-08-15`,
+        leistungszeitraum_von: `${vorjahr}-07-01`,
+        leistungszeitraum_bis: `${vorjahr}-09-30`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 134,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Landeshauptstadt München Kassenamt",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `GST-MUC-Q4-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q4/${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-11-15`,
+        leistungszeitraum_von: `${vorjahr}-10-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -24500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 135,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "wasser_abwasser",
+        aussteller: "Stadtwerke München",
+        empfaenger_iban: "DE02701500000000554411",
+        verwendungszweck: `SWM-WASSER-${vorjahr}`,
+        beschreibung: `Wasser & Abwasser ${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-07-10`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -72000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 136,
+        objekt_id: 1,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "Stadtwerke München",
+        empfaenger_iban: "DE02701500000000554411",
+        verwendungszweck: `SWM-GAS-${vorjahr}`,
+        beschreibung: `Gas-Heizkosten ${vorjahr}`,
+        zahlungsdatum: `${vorjahr}-11-20`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -184000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 140,
+        objekt_id: 2,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "versicherung",
+        aussteller: "Allianz Gebäudeversicherung",
+        empfaenger_iban: "DE02500105170137075030",
+        verwendungszweck: `POL-KE-${vorjahr}`,
+        beschreibung: `Gebäudeversicherung ${vorjahr} (Sonnenhang 5)`,
+        zahlungsdatum: `${vorjahr}-01-22`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -84000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 141,
+        objekt_id: 2,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "Allgäuer Überlandwerk GmbH",
+        empfaenger_iban: "DE44733500000001234567",
+        verwendungszweck: `FW-KE-${vorjahr}`,
+        beschreibung: `Fernwärme ${vorjahr} (Sonnenhang 5)`,
+        zahlungsdatum: `${vorjahr}-11-25`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -162000,
+        lohnanteil_35a_cent: 0,
+      },
+      // Alpenweg 9 Vorjahr: 1x versicherung + 4x grundsteuer (für Vorjahres-Vollständigkeitsprüfung)
+      {
+        id: 150,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "versicherung",
+        aussteller: "Bayerische Hausbesitzer Versicherung",
+        empfaenger_iban: "DE27100777770209299700",
+        verwendungszweck: `POL-AL-${vorjahr}`,
+        beschreibung: `Wohngebäudeversicherung ${vorjahr} (Alpenweg 9)`,
+        zahlungsdatum: `${vorjahr}-01-20`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -78000,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 151,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q1-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q1/${vorjahr} (Alpenweg 9)`,
+        zahlungsdatum: `${vorjahr}-02-15`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-03-31`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 152,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q2-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q2/${vorjahr} (Alpenweg 9)`,
+        zahlungsdatum: `${vorjahr}-05-15`,
+        leistungszeitraum_von: `${vorjahr}-04-01`,
+        leistungszeitraum_bis: `${vorjahr}-06-30`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 153,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q3-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q3/${vorjahr} (Alpenweg 9)`,
+        zahlungsdatum: `${vorjahr}-08-15`,
+        leistungszeitraum_von: `${vorjahr}-07-01`,
+        leistungszeitraum_bis: `${vorjahr}-09-30`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 154,
+        objekt_id: 3,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "grundsteuer",
+        aussteller: "Gemeinde Germaringen",
+        empfaenger_iban: "DE18733699200001002003",
+        verwendungszweck: `GST-AL-Q4-${vorjahr}`,
+        beschreibung: `Grundsteuer B Q4/${vorjahr} (Alpenweg 9)`,
+        zahlungsdatum: `${vorjahr}-11-15`,
+        leistungszeitraum_von: `${vorjahr}-10-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -18500,
+        lohnanteil_35a_cent: 0,
+      },
+      {
+        id: 160,
+        objekt_id: 4,
+        einheit_id: null,
+        vertrag_id: null,
+        beleg_id: null,
+        bankumsatz_id: null,
+        buchungsart: "ausgabe",
+        zahlungsstatus: "bezahlt",
+        kostenart: "heizung_warmwasser",
+        aussteller: "SchwabenEnergie Pellets GmbH",
+        empfaenger_iban: "DE55720500000009182736",
+        verwendungszweck: `PEL-AUX-${vorjahr}`,
+        beschreibung: `Holzpellets Lieferung ${vorjahr} (Gartenweg 8)`,
+        zahlungsdatum: `${vorjahr}-10-15`,
+        leistungszeitraum_von: `${vorjahr}-01-01`,
+        leistungszeitraum_bis: `${vorjahr}-12-31`,
+        betrag_brutto_cent: -145000,
+        lohnanteil_35a_cent: 0,
+      },
     ],
     darlehen: [
       {
         id: 90,
-        bezeichnung: "Hausfinanzierung Lindenstraße",
-        bank: "Sparkasse Münsterland Ost",
+        bezeichnung: "Sparkasse Allgäu – Lindenstraße 14",
+        bank: "Sparkasse Allgäu",
         darlehensnummer: "482-901442",
         typ: "annuitaet",
-        ursprungsbetrag_cent: 24000000,
-        zinssatz_bp: 345,
-        rate_cent: 115000,
+        ursprungsbetrag_cent: 32_000_000,
+        zinssatz_bp: 245,
+        rate_cent: 132_000,
         zahlungsrhythmus: "monatlich",
-        stichtag: `${jahr}-01-01`,
-        restschuld_stichtag_cent: 19200000,
-        zinsbindung_ende: `${jahr + 4}-06-30`,
-        sondertilgung_jahr_cent: 200000,
+        stichtag: "2025-12-31",
+        restschuld_stichtag_cent: 25_400_000,
+        zinsbindung_ende: "2029-05-31",
+        sondertilgung_jahr_cent: 0,
         verwendungszweck: "Erwerb & Modernisierung Lindenstraße 14",
         status: "aktiv",
-        notizen: "Sondertilgungsrecht bis 5 % p. a.",
+        notizen: "Abschlussjahr 2019 · Sondertilgungsrecht 5 % p. a.",
         objekte: [
           {
             objekt_id: 1,
@@ -634,11 +1850,119 @@ function seedDemoBestand(ordner?: string): void {
           {
             id: 900,
             darlehen_id: 90,
-            stichtag: `${jahr - 1}-12-31`,
-            restschuld_cent: 19200000,
-            zinsen_jahr_cent: 681200,
-            tilgung_jahr_cent: 698800,
-            notiz: `Jahreskontoauszug ${jahr - 1}`,
+            stichtag: `${vorjahr}-12-31`,
+            restschuld_cent: 25_400_000,
+            zinsen_jahr_cent: 641_200,
+            tilgung_jahr_cent: 942_800,
+            notiz: `Jahreskontoauszug ${vorjahr}`,
+          },
+        ],
+      },
+      {
+        id: 91,
+        bezeichnung: "VR Bank Augsburg-Ostallgäu – Sonnenhang 5",
+        bank: "VR Bank Augsburg-Ostallgäu",
+        darlehensnummer: "720-551820",
+        typ: "annuitaet",
+        ursprungsbetrag_cent: 24_000_000,
+        zinssatz_bp: 185,
+        rate_cent: 97_000,
+        zahlungsrhythmus: "monatlich",
+        stichtag: "2025-12-31",
+        restschuld_stichtag_cent: 18_600_000,
+        zinsbindung_ende: "2027-07-31",
+        sondertilgung_jahr_cent: 0,
+        verwendungszweck: "Finanzierung Sonnenhang 5",
+        status: "aktiv",
+        notizen: "Zinsbindung läuft am 31.07.2027 aus — Anschlussfinanzierung prüfen",
+        objekte: [
+          {
+            objekt_id: 2,
+            objekt_bezeichnung: "Sonnenhang 5",
+            anteil_prozent: 100,
+          },
+        ],
+        staende: [
+          {
+            id: 901,
+            darlehen_id: 91,
+            stichtag: `${vorjahr}-12-31`,
+            restschuld_cent: 18_600_000,
+            zinsen_jahr_cent: 358_000,
+            tilgung_jahr_cent: 806_000,
+            notiz: `Jahreskontoauszug ${vorjahr}`,
+          },
+        ],
+      },
+      {
+        id: 92,
+        bezeichnung: "KfW 261 Energetische Sanierung",
+        bank: "KfW",
+        darlehensnummer: "KFW-261-88912",
+        typ: "annuitaet",
+        ursprungsbetrag_cent: 6_500_000,
+        zinssatz_bp: 125,
+        rate_cent: 28_438,
+        zahlungsrhythmus: "monatlich",
+        stichtag: "2025-12-31",
+        restschuld_stichtag_cent: 5_100_000,
+        zinsbindung_ende: "2031-12-31",
+        sondertilgung_jahr_cent: 0,
+        verwendungszweck: "Effizienzhaus & Wärmepumpe Alpenweg 9",
+        status: "aktiv",
+        notizen: "KfW-Förderdarlehen Effizienzhaus",
+        objekte: [
+          {
+            objekt_id: 3,
+            objekt_bezeichnung: "Alpenweg 9",
+            anteil_prozent: 100,
+          },
+        ],
+        staende: [
+          {
+            id: 902,
+            darlehen_id: 92,
+            stichtag: `${vorjahr}-12-31`,
+            restschuld_cent: 5_100_000,
+            zinsen_jahr_cent: 66_200,
+            tilgung_jahr_cent: 275_056,
+            notiz: `Jahreskontoauszug ${vorjahr}`,
+          },
+        ],
+      },
+      {
+        id: 93,
+        bezeichnung: "ING Modernisierung",
+        bank: "ING",
+        darlehensnummer: "ING-440219",
+        typ: "annuitaet",
+        ursprungsbetrag_cent: 3_500_000,
+        zinssatz_bp: 360,
+        rate_cent: 65_000,
+        zahlungsrhythmus: "monatlich",
+        stichtag: "2025-12-31",
+        restschuld_stichtag_cent: 0,
+        zinsbindung_ende: null,
+        sondertilgung_jahr_cent: 0,
+        verwendungszweck: "Heizungssanierung Gartenweg 8",
+        status: "abgeloest",
+        notizen: "Vollständig getilgt und abgelöst",
+        objekte: [
+          {
+            objekt_id: 4,
+            objekt_bezeichnung: "Gartenweg 8",
+            anteil_prozent: 100,
+          },
+        ],
+        staende: [
+          {
+            id: 903,
+            darlehen_id: 93,
+            stichtag: `${vorjahr}-12-31`,
+            restschuld_cent: 0,
+            zinsen_jahr_cent: 14_200,
+            tilgung_jahr_cent: 420_000,
+            notiz: `Schlussabrechnung ${vorjahr}`,
           },
         ],
       },
@@ -647,10 +1971,10 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 100,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         art: "kaltwasser",
-        zaehlernummer: "KW-EG-4410",
-        bezeichnung: "Kaltwasser Küche/Bad EG links",
+        zaehlernummer: "KW-88412-OG",
+        bezeichnung: "Kaltwasser Küche/Bad OG links",
         einheit_label: "m³",
         eichfrist_bis: `${jahr + 2}-12-31`,
         aktiv: true,
@@ -659,10 +1983,10 @@ function seedDemoBestand(ordner?: string): void {
       {
         id: 101,
         objekt_id: 1,
-        einheit_id: 10,
+        einheit_id: 11,
         art: "warmwasser",
-        zaehlernummer: "WW-EG-4411",
-        bezeichnung: "Warmwasser EG links",
+        zaehlernummer: "WW-88413-OG",
+        bezeichnung: "Warmwasser OG links",
         einheit_label: "m³",
         eichfrist_bis: `${jahr}-09-30`,
         aktiv: true,
@@ -673,29 +1997,162 @@ function seedDemoBestand(ordner?: string): void {
         objekt_id: 1,
         einheit_id: null,
         art: "strom_allgemein",
-        zaehlernummer: "ST-ALLG-108",
+        zaehlernummer: "1ISK004829104",
         bezeichnung: "Allgemeinstrom Treppenhaus & Heizung",
         einheit_label: "kWh",
         eichfrist_bis: `${jahr + 5}-12-31`,
         aktiv: true,
         ersetzt_durch_id: null,
       },
+      {
+        id: 103,
+        objekt_id: 1,
+        einheit_id: null,
+        art: "gas",
+        zaehlernummer: "GAS-MUC-77102",
+        bezeichnung: "Hauptgaszähler Brennwertkessel",
+        einheit_label: "kWh",
+        eichfrist_bis: `${jahr + 4}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 104,
+        objekt_id: 2,
+        einheit_id: 13,
+        art: "heizung",
+        zaehlernummer: "WMZ-KE-3011",
+        bezeichnung: "Wärmemengenzähler EG",
+        einheit_label: "kWh",
+        eichfrist_bis: `${jahr + 3}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 105,
+        objekt_id: 2,
+        einheit_id: 14,
+        art: "kaltwasser",
+        zaehlernummer: "KW-KE-3012",
+        bezeichnung: "Kaltwasser OG",
+        einheit_label: "m³",
+        eichfrist_bis: `${jahr + 1}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 106,
+        objekt_id: 3,
+        einheit_id: null,
+        art: "strom_allgemein",
+        zaehlernummer: "1EMH009124410",
+        bezeichnung: "Wärmepumpen- & Allgemeinstrom",
+        einheit_label: "kWh",
+        eichfrist_bis: `${jahr + 6}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 107,
+        objekt_id: 3,
+        einheit_id: 15,
+        art: "kaltwasser",
+        zaehlernummer: "KW-AL-5501",
+        bezeichnung: "Kaltwasser EG Gartenwohnung",
+        einheit_label: "m³",
+        eichfrist_bis: `${jahr + 4}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
+      {
+        id: 108,
+        objekt_id: 4,
+        einheit_id: 17,
+        art: "heizung",
+        zaehlernummer: "WMZ-AUX-9011",
+        bezeichnung: "Wärmemengenzähler Pelletheizung",
+        einheit_label: "kWh",
+        eichfrist_bis: `${jahr + 2}-12-31`,
+        aktiv: true,
+        ersetzt_durch_id: null,
+      },
     ],
     zaehlerstaende: [
-      { id: 1001, zaehler_id: 100, datum: `${jahr - 2}-12-31`, stand_tausendstel: 120000, anlass: "jahresablesung", notiz: null },
-      { id: 1002, zaehler_id: 100, datum: `${jahr - 1}-12-31`, stand_tausendstel: 178000, anlass: "jahresablesung", notiz: null },
+      { id: 1001, zaehler_id: 100, datum: `${vorjahr}-01-01`, stand_tausendstel: 120000, anlass: "jahresablesung", notiz: null },
+      { id: 1002, zaehler_id: 100, datum: `${vorjahr}-12-31`, stand_tausendstel: 178000, anlass: "jahresablesung", notiz: null },
       { id: 1003, zaehler_id: 100, datum: `${jahr}-03-31`, stand_tausendstel: 194500, anlass: "zwischenstand", notiz: null },
-      { id: 1004, zaehler_id: 101, datum: `${jahr - 2}-12-31`, stand_tausendstel: 55000, anlass: "jahresablesung", notiz: null },
-      { id: 1005, zaehler_id: 101, datum: `${jahr - 1}-12-31`, stand_tausendstel: 79000, anlass: "jahresablesung", notiz: null },
+      { id: 1004, zaehler_id: 101, datum: `${vorjahr}-01-01`, stand_tausendstel: 55000, anlass: "jahresablesung", notiz: null },
+      { id: 1005, zaehler_id: 101, datum: `${vorjahr}-12-31`, stand_tausendstel: 79000, anlass: "jahresablesung", notiz: null },
       { id: 1006, zaehler_id: 101, datum: `${jahr}-03-31`, stand_tausendstel: 85200, anlass: "zwischenstand", notiz: null },
-      { id: 1007, zaehler_id: 102, datum: `${jahr - 2}-12-31`, stand_tausendstel: 1420000, anlass: "jahresablesung", notiz: null },
-      { id: 1008, zaehler_id: 102, datum: `${jahr - 1}-12-31`, stand_tausendstel: 1890000, anlass: "jahresablesung", notiz: null },
+      { id: 1007, zaehler_id: 102, datum: `${vorjahr}-01-01`, stand_tausendstel: 1420000, anlass: "jahresablesung", notiz: null },
+      { id: 1008, zaehler_id: 102, datum: `${vorjahr}-12-31`, stand_tausendstel: 1890000, anlass: "jahresablesung", notiz: null },
       { id: 1009, zaehler_id: 102, datum: `${jahr}-03-31`, stand_tausendstel: 2015000, anlass: "zwischenstand", notiz: null },
+      { id: 1010, zaehler_id: 103, datum: `${vorjahr}-01-01`, stand_tausendstel: 41200000, anlass: "jahresablesung", notiz: null },
+      { id: 1011, zaehler_id: 103, datum: `${vorjahr}-12-31`, stand_tausendstel: 59800000, anlass: "jahresablesung", notiz: null },
+      { id: 1012, zaehler_id: 103, datum: `${jahr}-11-30`, stand_tausendstel: 74900000, anlass: "zwischenstand", notiz: null },
+      { id: 1013, zaehler_id: 104, datum: `${vorjahr}-01-01`, stand_tausendstel: 12400000, anlass: "jahresablesung", notiz: null },
+      { id: 1014, zaehler_id: 104, datum: `${vorjahr}-12-31`, stand_tausendstel: 18900000, anlass: "jahresablesung", notiz: null },
+      { id: 1015, zaehler_id: 104, datum: `${jahr}-12-01`, stand_tausendstel: 24800000, anlass: "jahresablesung", notiz: null },
+      { id: 1016, zaehler_id: 105, datum: `${vorjahr}-01-01`, stand_tausendstel: 31000, anlass: "jahresablesung", notiz: null },
+      { id: 1017, zaehler_id: 105, datum: `${vorjahr}-12-31`, stand_tausendstel: 68000, anlass: "jahresablesung", notiz: null },
+      { id: 1018, zaehler_id: 105, datum: `${jahr}-12-01`, stand_tausendstel: 102500, anlass: "jahresablesung", notiz: null },
+      { id: 1019, zaehler_id: 106, datum: `${vorjahr}-01-01`, stand_tausendstel: 9800000, anlass: "jahresablesung", notiz: null },
+      { id: 1020, zaehler_id: 106, datum: `${vorjahr}-12-31`, stand_tausendstel: 13400000, anlass: "jahresablesung", notiz: null },
+      { id: 1021, zaehler_id: 106, datum: `${jahr}-12-01`, stand_tausendstel: 16750000, anlass: "jahresablesung", notiz: null },
+      { id: 1022, zaehler_id: 107, datum: `${vorjahr}-01-01`, stand_tausendstel: 84000, anlass: "jahresablesung", notiz: null },
+      { id: 1023, zaehler_id: 107, datum: `${vorjahr}-12-31`, stand_tausendstel: 162000, anlass: "jahresablesung", notiz: null },
+      { id: 1024, zaehler_id: 107, datum: `${jahr}-12-01`, stand_tausendstel: 235000, anlass: "jahresablesung", notiz: null },
+      { id: 1025, zaehler_id: 108, datum: `${vorjahr}-01-01`, stand_tausendstel: 21500000, anlass: "jahresablesung", notiz: null },
+      { id: 1026, zaehler_id: 108, datum: `${vorjahr}-12-31`, stand_tausendstel: 31200000, anlass: "jahresablesung", notiz: null },
+      { id: 1027, zaehler_id: 108, datum: `${jahr}-12-01`, stand_tausendstel: 40100000, anlass: "jahresablesung", notiz: null },
     ],
     nkUmlageschluessel: [],
     nkDirektzuordnungen: [],
-    nkAbrechnungen: {},
+    nkAbrechnungen: {
+      [`1|${vorjahr}-01-01|${vorjahr}-12-31`]: {
+        id: 110,
+        status: "abgeschlossen",
+        abgeschlossen_am: `${jahr}-03-15`,
+      },
+      [`2|${vorjahr}-01-01|${vorjahr}-12-31`]: {
+        id: 111,
+        status: "entwurf",
+        abgeschlossen_am: null,
+      },
+    },
   };
+
+  demoBestaende.set(pfadKey, demoStore);
+
+  // Das erste Quartal zeigt den Einzug im Februar und die Mieterhöhung im März.
+  // Ab April laufen die März-Konditionen bis zum heutigen Stichtag weiter.
+  const [, monatHeute, tagHeute] = parseIsoDateParts(heuteIso);
+  const maerz = demoStore.buchungen.filter((b) =>
+    b.buchungsart === "miete_ist" && b.zahlungsdatum?.startsWith(`${jahr}-03-`),
+  );
+  for (let monat = 4; monat <= monatHeute; monat++) {
+    const ym = `${jahr}-${String(monat).padStart(2, "0")}`;
+    for (const vorlage of maerz) {
+      // Webers Aprilmiete steht bereits als offener Bankumsatz zum Abgleich bereit.
+      if (monat === 4 && vorlage.vertrag_id === 30) continue;
+      const tag = Math.min(2 + vorlage.id % 3, monat === monatHeute ? tagHeute : 4);
+      const teilzahlung = monat === monatHeute && vorlage.vertrag_id === 31;
+      const guthaben = monat === monatHeute && vorlage.vertrag_id === 32;
+      const zweck = `Miete ${MONATSNAMEN[monat - 1]} ${jahr}`;
+      demoStore.buchungen.push({
+        ...vorlage,
+        id: nextDemoId(),
+        bankumsatz_id: null,
+        beleg_id: null,
+        verwendungszweck: zweck,
+        beschreibung: zweck + (teilzahlung ? " (Teilzahlung)" : guthaben ? " (50 € zu viel)" : ""),
+        zahlungsdatum: `${ym}-${String(tag).padStart(2, "0")}`,
+        leistungszeitraum_von: `${ym}-01`,
+        leistungszeitraum_bis: `${ym}-${getDaysInMonth(jahr, monat - 1)}`,
+        betrag_brutto_cent: vorlage.betrag_brutto_cent + (teilzahlung ? -20_000 : guthaben ? 5_000 : 0),
+      });
+    }
+  }
 }
 
 function getDaysInMonth(year: number, monthIndex0: number): number {
@@ -740,6 +2197,7 @@ function computeDemoMietkonto(
   const heuteIso = bisDatum ?? getHeuteIso();
   const [hy, hm] = parseIsoDateParts(heuteIso);
   const bisMonatsendeIso = `${hy}-${String(hm).padStart(2, "0")}-${String(getDaysInMonth(hy, hm - 1)).padStart(2, "0")}`;
+  const zahlungenBis = bisDatum ?? bisMonatsendeIso;
   const endeIso =
     vertrag.vertragsende && vertrag.vertragsende < bisMonatsendeIso
       ? vertrag.vertragsende
@@ -754,83 +2212,79 @@ function computeDemoMietkonto(
   let summeSoll = 0;
   let summeIst = 0;
 
-  if (startIso <= endeIso) {
-    const [sy, sm] = parseIsoDateParts(startIso);
-    const [ey, em] = parseIsoDateParts(endeIso);
+  const eingang = new Map<string, number>();
+  for (const b of demoStore.buchungen) {
+    if (b.vertrag_id !== vertragId || b.buchungsart !== "miete_ist" ||
+        b.zahlungsstatus !== "bezahlt" || !b.zahlungsdatum ||
+        b.zahlungsdatum < vertrag.mietkonto_ab || b.zahlungsdatum > zahlungenBis) continue;
+    const monat = b.zahlungsdatum.slice(0, 7);
+    eingang.set(monat, (eingang.get(monat) ?? 0) + b.betrag_brutto_cent);
+  }
 
-    let y = sy;
-    let m = sm;
-    while (y < ey || (y === ey && m <= em)) {
-      const monthKey = `${y}-${String(m).padStart(2, "0")}`;
-      const tageImMonat = getDaysInMonth(y, m - 1);
-      const monthStart = `${monthKey}-01`;
-      const monthEnd = `${monthKey}-${String(tageImMonat).padStart(2, "0")}`;
+  // Nachzahlungen nach Auszug zählen weiter, ohne zusätzliches Soll.
+  const monateMitUmsatz = new Set(eingang.keys());
+  let [jahr, monat] = parseIsoDateParts(startIso);
+  while (startIso <= endeIso) {
+    const key = String(jahr) + "-" + String(monat).padStart(2, "0");
+    if (key > endeIso.slice(0, 7)) break;
+    monateMitUmsatz.add(key);
+    if (++monat > 12) { monat = 1; jahr++; }
+  }
 
-      const effStart = startIso > monthStart ? startIso : monthStart;
-      const effEnd = endeIso < monthEnd ? endeIso : monthEnd;
+  for (const monthKey of [...monateMitUmsatz].sort()) {
+    const [y, m] = monthKey.split("-").map(Number);
+    const tageImMonat = getDaysInMonth(y, m - 1);
+    const monthStart = `${monthKey}-01`;
+    const monthEnd = `${monthKey}-${String(tageImMonat).padStart(2, "0")}`;
 
-      let sollKalt = 0;
-      let sollNk = 0;
-      let aktiveTage = 0;
+    const effStart = startIso > monthStart ? startIso : monthStart;
+    const effEnd = endeIso < monthEnd ? endeIso : monthEnd;
 
-      if (effStart <= effEnd) {
-        const startDay = parseIsoDateParts(effStart)[2];
-        const endDay = parseIsoDateParts(effEnd)[2];
-        for (let day = startDay; day <= endDay; day++) {
-          aktiveTage += 1;
-          const dayIso = `${monthKey}-${String(day).padStart(2, "0")}`;
-          let aktivKond: Mietkondition | undefined;
-          for (const k of konditionen) {
-            if (k.gueltig_ab <= dayIso) aktivKond = k;
-          }
-          if (aktivKond) {
-            sollKalt += aktivKond.kaltmiete_cent;
-            sollNk += aktivKond.nk_vorauszahlung_cent;
-          }
+    let sollKalt = 0;
+    let sollNk = 0;
+    let aktiveTage = 0;
+
+    if (effStart <= effEnd) {
+      const startDay = parseIsoDateParts(effStart)[2];
+      const endDay = parseIsoDateParts(effEnd)[2];
+      for (let day = startDay; day <= endDay; day++) {
+        aktiveTage += 1;
+        const dayIso = `${monthKey}-${String(day).padStart(2, "0")}`;
+        let aktivKond: Mietkondition | undefined;
+        for (const k of konditionen) {
+          if (k.gueltig_ab <= dayIso) aktivKond = k;
         }
-        // Taggenaue Ganzzahlrundung nach echten Monatstagen
-        sollKalt = Math.round(sollKalt / tageImMonat);
-        sollNk = Math.round(sollNk / tageImMonat);
+        if (aktivKond) {
+          sollKalt += aktivKond.kaltmiete_cent;
+          sollNk += aktivKond.nk_vorauszahlung_cent;
+        }
       }
-
-      const sollGesamt = sollKalt + sollNk;
-      const istBezahlt = demoStore.buchungen
-        .filter(
-          (b) =>
-            b.vertrag_id === vertragId &&
-            b.buchungsart === "miete_ist" &&
-            b.zahlungsstatus === "bezahlt" &&
-            b.zahlungsdatum !== null &&
-            b.zahlungsdatum >= vertrag.mietkonto_ab &&
-            b.zahlungsdatum.startsWith(monthKey),
-        )
-        .reduce((acc, b) => acc + b.betrag_brutto_cent, 0);
-
-      const diff = istBezahlt - sollGesamt;
-      laufenderSaldo += diff;
-      summeSoll += sollGesamt;
-      summeIst += istBezahlt;
-
-      monate.push({
-        monat: monthKey,
-        bezeichnung: `${MONATSNAMEN[m - 1]} ${y}`,
-        tage_im_monat: tageImMonat,
-        aktive_tage: aktiveTage,
-        ist_teilmonat: aktiveTage > 0 && aktiveTage < tageImMonat,
-        soll_kaltmiete_cent: sollKalt,
-        soll_nk_cent: sollNk,
-        soll_gesamt_cent: sollGesamt,
-        ist_bezahlt_cent: istBezahlt,
-        monatsdifferenz_cent: diff,
-        laufender_saldo_cent: laufenderSaldo,
-      });
-
-      m += 1;
-      if (m > 12) {
-        m = 1;
-        y += 1;
-      }
+      // Taggenaue Ganzzahlrundung nach echten Monatstagen
+      sollKalt = Math.round(sollKalt / tageImMonat);
+      sollNk = Math.round(sollNk / tageImMonat);
     }
+
+    const sollGesamt = sollKalt + sollNk;
+    const istBezahlt = eingang.get(monthKey) ?? 0;
+    const diff = istBezahlt - sollGesamt;
+    laufenderSaldo += diff;
+    summeSoll += sollGesamt;
+    summeIst += istBezahlt;
+
+    monate.push({
+      monat: monthKey,
+      bezeichnung: `${MONATSNAMEN[m - 1]} ${y}`,
+      tage_im_monat: tageImMonat,
+      aktive_tage: aktiveTage,
+      ist_teilmonat: (aktiveTage > 0 && aktiveTage < tageImMonat) ||
+        konditionen.some(k => k.gueltig_ab > effStart && k.gueltig_ab <= effEnd),
+      soll_kaltmiete_cent: sollKalt,
+      soll_nk_cent: sollNk,
+      soll_gesamt_cent: sollGesamt,
+      ist_bezahlt_cent: istBezahlt,
+      monatsdifferenz_cent: diff,
+      laufender_saldo_cent: laufenderSaldo,
+    });
   }
 
   const kautionBuchungen = demoStore.buchungen
@@ -838,14 +2292,16 @@ function computeDemoMietkonto(
       (b) =>
         b.vertrag_id === vertragId &&
         b.buchungsart === "kaution" &&
-        b.zahlungsstatus === "bezahlt",
+        b.zahlungsstatus === "bezahlt" && b.zahlungsdatum !== null &&
+        b.zahlungsdatum >= vertrag.mietkonto_ab && b.zahlungsdatum <= zahlungenBis,
     )
     .reduce((acc, b) => acc + b.betrag_brutto_cent, 0);
 
   const kautionGesamt = vertrag.kaution_erhalten_cent + kautionBuchungen;
   const nkVorjahr = demoStore.buchungen.filter(
     (b) =>
-      b.vertrag_id === vertragId && b.buchungsart === "nk_abrechnung_vorjahr",
+      b.vertrag_id === vertragId && b.buchungsart === "nk_abrechnung_vorjahr" &&
+      (b.zahlungsdatum ?? b.leistungszeitraum_von ?? "") <= zahlungenBis,
   );
 
   return {
@@ -853,7 +2309,7 @@ function computeDemoMietkonto(
     einheit_bezeichnung: einheit?.bezeichnung ?? "Unbekannte Einheit",
     objekt_bezeichnung: objekt?.bezeichnung ?? "Unbekanntes Objekt",
     mietkonto_ab: vertrag.mietkonto_ab,
-    bis_datum: endeIso,
+    bis_datum: zahlungenBis,
     startsaldo_cent: vertrag.startsaldo_cent,
     summe_soll_cent: summeSoll,
     summe_ist_cent: summeIst,
@@ -953,18 +2409,31 @@ export async function einstellungen_laden(): Promise<Einstellungen> {
   return {
     ...demoStore.einstellungen,
     hat_api_schluessel: demoStore.hatApiSchluessel,
+    instandhaltung_ruecklage_aktiv:
+      demoStore.einstellungen.instandhaltung_ruecklage_aktiv ?? false,
+    instandhaltung_satz_cent_pro_qm:
+      demoStore.einstellungen.instandhaltung_satz_cent_pro_qm ??
+      STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
   };
 }
 
 export async function einstellungen_speichern(
   einstellungen: Einstellungen,
 ): Promise<Einstellungen> {
+  const satz = einstellungen.instandhaltung_satz_cent_pro_qm;
+  if (!Number.isFinite(satz) || !Number.isInteger(satz) || satz < 0) {
+    throw new Error("Der Instandhaltungssatz darf nicht negativ sein.");
+  }
   if (isTauriRuntime()) {
     return invoke<Einstellungen>("einstellungen_speichern", { einstellungen });
   }
   demoStore.einstellungen = {
     ...einstellungen,
     hat_api_schluessel: demoStore.hatApiSchluessel,
+    instandhaltung_ruecklage_aktiv: Boolean(
+      einstellungen.instandhaltung_ruecklage_aktiv,
+    ),
+    instandhaltung_satz_cent_pro_qm: satz,
   };
   return { ...demoStore.einstellungen };
 }
@@ -977,20 +2446,7 @@ export async function datenordner_waehlen_und_oeffnen(
       pfad,
     });
   }
-  demoStore.einstellungen.datenordner = pfad;
-  const bekannte = demoStore.einstellungen.bekannte_bestaende ?? [];
-  if (!bekannte.some((b) => b.pfad.toLowerCase() === pfad.toLowerCase())) {
-    const name = pfad.split(/[\\/]/).filter(Boolean).pop() ?? "Mein Bestand";
-    demoStore.einstellungen.bekannte_bestaende = [...bekannte, { name, pfad }];
-  }
-  demoStore.verbunden = true;
-  return {
-    datenordner: pfad,
-    verbunden: true,
-    schema_version: 4,
-    schreibgeschuetzt: false,
-    fehler: null,
-  };
+  return aktiviereDemoOrdner(pfad, pfad.split(/[\\/]/).filter(Boolean).pop() ?? "Mein Bestand");
 }
 
 export async function bestand_neu_anlegen(
@@ -1009,28 +2465,15 @@ export async function bestand_neu_anlegen(
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "") || "bestand";
-  const ziel =
+  const basis =
     pfad?.trim() ||
     `C:\\Users\\Vermieter\\AppData\\Local\\Enhed\\bestaende\\${slug}`;
-  demoStore = {
-    ...createEmptyStore(),
-    einstellungen: {
-      ...demoStore.einstellungen,
-      datenordner: ziel,
-      bekannte_bestaende: [
-        ...(demoStore.einstellungen.bekannte_bestaende ?? []),
-        { name: name.trim(), pfad: ziel },
-      ],
-    },
-    verbunden: true,
-  };
-  return {
-    datenordner: ziel,
-    verbunden: true,
-    schema_version: 4,
-    schreibgeschuetzt: false,
-    fehler: null,
-  };
+  let ziel = basis;
+  let nr = 2;
+  while (!pfad?.trim() && demoBestaende.has(normalizeBestandScopeKey(ziel)!)) {
+    ziel = basis + "-" + nr++;
+  }
+  return aktiviereDemoOrdner(ziel, name.trim(), true);
 }
 
 export async function bestand_pruefen(): Promise<BestandPruefErgebnis> {
@@ -1304,14 +2747,26 @@ export async function vertrag_speichern(
   if (isTauriRuntime()) {
     return invoke<Vertrag>("vertrag_speichern", { id, input });
   }
+  const { erste_miete, ...vertrag } = input;
   if (id !== null) {
+    if (erste_miete) throw new Error("Die erste Miete ist nur bei einem neuen Vertrag möglich.");
     const idx = demoStore.vertraege.findIndex((v) => v.id === id);
-    if (idx >= 0) {
-      demoStore.vertraege[idx] = { id, ...input };
-      return demoStore.vertraege[idx];
+    if (idx < 0) throw new Error(`Vertrag ${id} nicht gefunden.`);
+    demoStore.vertraege[idx] = { ...vertrag, id };
+    return demoStore.vertraege[idx];
+  }
+  if (erste_miete) {
+    const datum = parseIsoParts(erste_miete.gueltig_ab);
+    const betraege = [erste_miete.kaltmiete_cent, erste_miete.nk_vorauszahlung_cent];
+    if (!datum || datum[0] < 1900 || datum[0] > 2200 ||
+        betraege.some(cent => !Number.isSafeInteger(cent) || cent < 0)) {
+      throw new Error("Bitte prüfen Sie das Datum und die Beträge der ersten Miete.");
     }
   }
-  const created: Vertrag = { id: nextDemoId(), ...input };
+  const created: Vertrag = { ...vertrag, id: nextDemoId() };
+  if (erste_miete) {
+    demoStore.mietkonditionen.push({ ...erste_miete, id: nextDemoId(), vertrag_id: created.id });
+  }
   demoStore.vertraege.push(created);
   return created;
 }
@@ -1322,7 +2777,7 @@ export async function vertrag_loeschen(id: number): Promise<void> {
 }
 
 export async function mietkonditionen_liste(
-  vertragId: number,
+  vertragId: number | null,
 ): Promise<Mietkondition[]> {
   if (isTauriRuntime()) {
     return invoke<Mietkondition[]>("mietkonditionen_liste", {
@@ -1330,8 +2785,16 @@ export async function mietkonditionen_liste(
     });
   }
   return demoStore.mietkonditionen
-    .filter((k) => k.vertrag_id === vertragId)
+    .filter((k) => vertragId === null || k.vertrag_id === vertragId)
     .sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+}
+
+export async function mietkonditionen_nach_vertrag(): Promise<Record<number, Mietkondition[]>> {
+  const gruppen: Record<number, Mietkondition[]> = {};
+  for (const k of await mietkonditionen_liste(null)) {
+    (gruppen[k.vertrag_id] ??= []).push(k);
+  }
+  return gruppen;
 }
 
 export async function mietkondition_speichern(
@@ -1340,6 +2803,10 @@ export async function mietkondition_speichern(
   if (isTauriRuntime()) {
     return invoke<Mietkondition>("mietkondition_speichern", { input });
   }
+  const vorhanden = demoStore.mietkonditionen.find(
+    k => k.vertrag_id === input.vertrag_id && k.gueltig_ab === input.gueltig_ab,
+  );
+  if (vorhanden) return Object.assign(vorhanden, input);
   const created: Mietkondition = { id: nextDemoId(), ...input };
   demoStore.mietkonditionen.push(created);
   return created;
@@ -1365,6 +2832,13 @@ export async function mietkonto_berechnen(
   return computeDemoMietkonto(vertragId, bisDatum);
 }
 
+export async function mietkonten_alle_berechnen(bisDatum?: string | null): Promise<MietkontoUebersicht[]> {
+  if (isTauriRuntime()) {
+    return invoke<MietkontoUebersicht[]>("mietkonten_alle_berechnen", { bis_datum: bisDatum ?? null });
+  }
+  return demoStore.vertraege.map(v => computeDemoMietkonto(v.id, bisDatum));
+}
+
 // ---- Buchungen & GiroCode ----
 
 export async function buchungen_liste(
@@ -1375,6 +2849,7 @@ export async function buchungen_liste(
   }
   return demoStore.buchungen.filter((b) => {
     if (filter?.objekt_id && b.objekt_id !== filter.objekt_id) return false;
+    if (filter?.vertrag_id && b.vertrag_id !== filter.vertrag_id) return false;
     if (filter?.einheit_id && b.einheit_id !== filter.einheit_id) return false;
     if (filter?.buchungsart && b.buchungsart !== filter.buchungsart)
       return false;
@@ -2374,6 +3849,64 @@ export async function anlage_v_berechnen(
       betrag_cent: diff,
       beleg_id: null,
     });
+  }
+
+  // Vorjahres-Vollständigkeitsprüfung pro Objekt & Kostenart (ohne Instandhaltung)
+  const vorjahr = jahr - 1;
+  const vorjahrZaehler = new Map<string, number>();
+  const aktuellZaehler = new Map<string, number>();
+  for (const b of demoStore.buchungen) {
+    if (
+      b.zahlungsstatus !== "bezahlt" ||
+      !b.zahlungsdatum ||
+      b.buchungsart !== "ausgabe" ||
+      !b.kostenart ||
+      b.kostenart === "instandhaltung"
+    ) {
+      continue;
+    }
+    if (objektId !== null && b.objekt_id !== objektId) continue;
+    const bJahr = Number.parseInt(b.zahlungsdatum.slice(0, 4), 10);
+    const mapKey = `${b.objekt_id}|${b.kostenart}`;
+    if (bJahr === vorjahr) {
+      vorjahrZaehler.set(mapKey, (vorjahrZaehler.get(mapKey) ?? 0) + 1);
+    } else if (bJahr === jahr) {
+      aktuellZaehler.set(mapKey, (aktuellZaehler.get(mapKey) ?? 0) + 1);
+    }
+  }
+  for (const [mapKey, vjAnzahl] of vorjahrZaehler.entries()) {
+    const [oidStr, ka] = mapKey.split("|");
+    const oid = Number.parseInt(oidStr, 10);
+    const aktAnzahl = aktuellZaehler.get(mapKey) ?? 0;
+    const objBez = objMap.get(oid)?.bezeichnung ?? `Objekt #${oid}`;
+    const kaLabel = getKostenartInfo(ka)?.bezeichnung ?? ka;
+    if (aktAnzahl === 0) {
+      pruef_hinweise.push({
+        kategorie: "vorjahr_fehlend",
+        schweregrad: "hinweis",
+        titel: `${objBez}: ${kaLabel} fehlt bisher für ${jahr}`,
+        beschreibung: `${objBez}: ${kaLabel} war im Vorjahr ${vorjahr} (${vjAnzahl}×) erfasst, fehlt bisher für ${jahr}.`,
+        buchung_id: 0,
+        objekt_id: oid,
+        objekt_bezeichnung: objBez,
+        datum: `${jahr}-12-31`,
+        betrag_cent: 0,
+        beleg_id: null,
+      });
+    } else if (vjAnzahl >= 2 && aktAnzahl < vjAnzahl) {
+      pruef_hinweise.push({
+        kategorie: "vorjahr_unvollstaendig",
+        schweregrad: "hinweis",
+        titel: `${objBez}: ${kaLabel} (${aktAnzahl} von ${vjAnzahl} Zahlungen)`,
+        beschreibung: `${objBez}: ${kaLabel} — bisher ${aktAnzahl} von ${vjAnzahl} Zahlungen gegenüber dem Vorjahr ${vorjahr}.`,
+        buchung_id: 0,
+        objekt_id: oid,
+        objekt_bezeichnung: objBez,
+        datum: `${jahr}-12-31`,
+        betrag_cent: 0,
+        beleg_id: null,
+      });
+    }
   }
 
   const objekteAuswertung: AnlageVObjektAuswertung[] = [];
@@ -3934,6 +5467,51 @@ export async function nk_abrechnung_berechnen(
     abgeschlossen_am: null,
   };
 
+  // Vorjahres-Vollständigkeitsprüfung für umlagefähige Kostenarten (ohne Instandhaltung)
+  const vjVonJahr = Number.parseInt(zeitraumVon.slice(0, 4), 10) - 1;
+  const vjBisJahr = Number.parseInt(zeitraumBis.slice(0, 4), 10) - 1;
+  if (Number.isFinite(vjVonJahr) && Number.isFinite(vjBisJahr) && vjVonJahr >= 1900) {
+    const vjVon = `${vjVonJahr}${zeitraumVon.slice(4)}`;
+    const vjBis = `${vjBisJahr}${zeitraumBis.slice(4)}`;
+    const vjAnzahl = new Map<string, number>();
+    for (const b of demoStore.buchungen) {
+      if (b.objekt_id !== objektId || b.buchungsart !== "ausgabe" || !b.kostenart) continue;
+      if (b.kostenart === "instandhaltung") continue;
+      const schl = schluesselMap.get(b.kostenart);
+      if (!schl || schl.schluessel === "nicht_umlagefaehig") continue;
+      let imVj = false;
+      if (b.leistungszeitraum_von && b.leistungszeitraum_bis) {
+        imVj = b.leistungszeitraum_von <= vjBis && b.leistungszeitraum_bis >= vjVon;
+      } else {
+        const refD = b.zahlungsdatum ?? b.leistungszeitraum_von;
+        imVj = Boolean(refD && refD >= vjVon && refD <= vjBis);
+      }
+      if (imVj) {
+        vjAnzahl.set(b.kostenart, (vjAnzahl.get(b.kostenart) ?? 0) + 1);
+      }
+    }
+    for (const [ka, anzahlVj] of vjAnzahl.entries()) {
+      const kaInfo = getKostenartInfo(ka);
+      const label = kaInfo?.bezeichnung ?? ka;
+      const akt = kostenSammler.get(ka)?.anzahl ?? 0;
+      if (akt === 0) {
+        pruefHinweise.push({
+          schweregrad: "hinweis",
+          titel: `${label} fehlt bisher im Zeitraum`,
+          beschreibung: `${objekt.bezeichnung}: ${label} war im Vorjahreszeitraum (${anzahlVj}×) erfasst, fehlt im gewählten Zeitraum aber bisher vollständig.`,
+          buchung_id: null,
+        });
+      } else if (anzahlVj >= 2 && akt < anzahlVj) {
+        pruefHinweise.push({
+          schweregrad: "hinweis",
+          titel: `${label} unvollständig (${akt} von ${anzahlVj})`,
+          beschreibung: `${objekt.bezeichnung}: ${label} — bisher ${akt} von ${anzahlVj} Buchungen gegenüber dem Vorjahreszeitraum.`,
+          buchung_id: null,
+        });
+      }
+    }
+  }
+
   return {
     objekt_id: objektId,
     objekt_bezeichnung: objekt.bezeichnung,
@@ -4035,4 +5613,566 @@ export async function nk_abrechnung_abschliessen(
     erzeugte_buchungen: erzeugt,
     aktualisierte_buchungen: aktualisiert,
   };
+}
+
+// ---- Dashboard (Workstream 2) ----
+
+const DEMO_INSTANDHALTUNG_SATZ_CENT_PRO_QM =
+  STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM;
+
+function demoBerechneDeltaBp(aktuell: number, vorjahr: number): number | null {
+  if (vorjahr <= 0) return null;
+  const diff = Math.trunc(aktuell) - Math.trunc(vorjahr);
+  const prev = Math.trunc(vorjahr);
+  if (diff >= 0) {
+    return Math.trunc((diff * 10_000 + Math.trunc(prev / 2)) / prev);
+  }
+  return -Math.trunc((-diff * 10_000 + Math.trunc(prev / 2)) / prev);
+}
+
+function demoMonateZwischen(vonIso: string, bisIso: string): number {
+  if (bisIso <= vonIso) return 0;
+  const [vy, vm, vd] = vonIso.split("-").map((s) => Number.parseInt(s, 10));
+  const [by, bm, bd] = bisIso.split("-").map((s) => Number.parseInt(s, 10));
+  let m = (by - vy) * 12 + (bm - vm);
+  if (bd < vd) m -= 1;
+  return Math.max(0, m);
+}
+
+export async function dashboard_daten(
+  stichtag?: string | null,
+): Promise<DashboardDaten> {
+  if (isTauriRuntime()) {
+    return invoke<DashboardDaten>("dashboard_daten", {
+      stichtag: stichtag ?? null,
+    });
+  }
+
+  const zielStichtag = stichtag?.trim() || getHeuteIso();
+  const aktuellesJahr = Number.parseInt(zielStichtag.slice(0, 4), 10) || new Date().getFullYear();
+  const zielMonat = Number.parseInt(zielStichtag.slice(5, 7), 10) || 1;
+
+  // 1. 12-Monats-Fenster
+  const monatsKeys: string[] = [];
+  let y = aktuellesJahr;
+  let m = zielMonat;
+  for (let i = 0; i < 12; i++) {
+    monatsKeys.unshift(`${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}`);
+    m -= 1;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    }
+  }
+  const monatsSet = new Set(monatsKeys);
+
+  const jahresMap = new Map<number, { ein: number; aus: number }>();
+  jahresMap.set(aktuellesJahr, { ein: 0, aus: 0 });
+  const monatsMap = new Map<string, { ein: number; aus: number }>();
+  const objektJahrMap = new Map<number, { ein: number; aus: number }>();
+
+  for (const b of demoStore.buchungen) {
+    if (b.zahlungsstatus !== "bezahlt" || !b.zahlungsdatum || b.zahlungsdatum > zielStichtag || b.buchungsart === "kaution") {
+      continue;
+    }
+    const bJahr = Number.parseInt(b.zahlungsdatum.slice(0, 4), 10);
+    if (!Number.isFinite(bJahr)) continue;
+    const ein = b.betrag_brutto_cent > 0 ? b.betrag_brutto_cent : 0;
+    const aus = b.betrag_brutto_cent < 0 ? -b.betrag_brutto_cent : 0;
+
+    const jEntry = jahresMap.get(bJahr) ?? { ein: 0, aus: 0 };
+    jEntry.ein += ein;
+    jEntry.aus += aus;
+    jahresMap.set(bJahr, jEntry);
+
+    const mKey = b.zahlungsdatum.slice(0, 7);
+    if (monatsSet.has(mKey)) {
+      const mEntry = monatsMap.get(mKey) ?? { ein: 0, aus: 0 };
+      mEntry.ein += ein;
+      mEntry.aus += aus;
+      monatsMap.set(mKey, mEntry);
+    }
+
+    if (bJahr === aktuellesJahr) {
+      const oEntry = objektJahrMap.get(b.objekt_id) ?? { ein: 0, aus: 0 };
+      oEntry.ein += ein;
+      oEntry.aus += aus;
+      objektJahrMap.set(b.objekt_id, oEntry);
+    }
+  }
+
+  const sortierteJahre = Array.from(jahresMap.keys()).sort((a, b) => a - b);
+  const jahres_entwicklung: DashboardJahresPunkt[] = sortierteJahre.map((jahr) => {
+    const curr = jahresMap.get(jahr)!;
+    const prev = jahresMap.get(jahr - 1);
+    return {
+      jahr,
+      einnahmen_cent: curr.ein,
+      ausgaben_cent: curr.aus,
+      netto_cent: curr.ein - curr.aus,
+      einnahmen_delta_bp: prev ? demoBerechneDeltaBp(curr.ein, prev.ein) : null,
+    };
+  });
+
+  const currJahrPunkt = jahres_entwicklung.find((p) => p.jahr === aktuellesJahr);
+  const monats_entwicklung_12m: DashboardMonatsPunkt[] = monatsKeys.map((monat_key) => {
+    const val = monatsMap.get(monat_key) ?? { ein: 0, aus: 0 };
+    return {
+      monat_key,
+      einnahmen_cent: val.ein,
+      ausgaben_cent: val.aus,
+      netto_cent: val.ein - val.aus,
+    };
+  });
+
+  // 2. Finanzierungs-Snapshot
+  const finanzUebersicht = await finanzierungen_uebersicht(zielStichtag, null);
+  let anzahlAktiv = 0;
+  let ursprungssummeCent = 0;
+  const zinsbindungen: DashboardNaechsteZinsbindung[] = [];
+
+  for (const ber of finanzUebersicht.darlehen) {
+    if (ber.darlehen.status !== "aktiv") continue;
+    anzahlAktiv += 1;
+    ursprungssummeCent += ber.darlehen.ursprungsbetrag_cent;
+    const zb = ber.darlehen.zinsbindung_ende;
+    if (zb && zb >= zielStichtag) {
+      zinsbindungen.push({
+        darlehen_id: ber.darlehen.id,
+        bezeichnung: ber.darlehen.bezeichnung,
+        datum: zb,
+        monate_verbleibend: demoMonateZwischen(zielStichtag, zb),
+        restschuld_bei_ende_cent:
+          ber.restschuld_zinsbindung_ende_cent ?? ber.aktuelle_restschuld_cent,
+      });
+    }
+  }
+  zinsbindungen.sort(
+    (a, b) => a.datum.localeCompare(b.datum) || a.darlehen_id - b.darlehen_id,
+  );
+
+  let getilgtProzentBp = 0;
+  if (ursprungssummeCent > 0) {
+    if (finanzUebersicht.gesamt_restschuld_cent <= 0) {
+      getilgtProzentBp = 10_000;
+    } else if (finanzUebersicht.gesamt_restschuld_cent < ursprungssummeCent) {
+      const getilgt = ursprungssummeCent - finanzUebersicht.gesamt_restschuld_cent;
+      getilgtProzentBp = Math.trunc(
+        (getilgt * 10_000 + Math.trunc(ursprungssummeCent / 2)) / ursprungssummeCent,
+      );
+    }
+  }
+
+  const finanzierungen: DashboardFinanzierungSnapshot = {
+    anzahl_aktiv: anzahlAktiv,
+    ursprungssumme_cent: ursprungssummeCent,
+    gesamt_restschuld_cent: finanzUebersicht.gesamt_restschuld_cent,
+    getilgt_prozent_bp: getilgtProzentBp,
+    monatliche_rate_cent: finanzUebersicht.monatliche_belastung_cent,
+    monatlicher_zins_cent: finanzUebersicht.monatliche_zinsen_cent,
+    monatliche_tilgung_cent: finanzUebersicht.monatliche_tilgung_cent,
+    naechste_zinsbindung: zinsbindungen[0] ?? null,
+    auslaufende_zinsbindungen: zinsbindungen.filter(
+      (z) => z.monate_verbleibend <= 12,
+    ),
+  };
+
+  // 3. Objekte, Einheiten, aktive Kaltmieten
+  const einheitMap = new Map(demoStore.einheiten.map((e) => [e.id, e]));
+  let sollKaltmieteMonatCent = 0;
+  const objKaltSumme = new Map<number, number>();
+  const objVermieteteEinheiten = new Map<number, Set<number>>();
+
+  for (const v of demoStore.vertraege) {
+    const aktiv =
+      v.vertragsbeginn <= zielStichtag &&
+      (!v.vertragsende || v.vertragsende >= zielStichtag);
+    if (!aktiv) continue;
+    const aktKond = demoStore.mietkonditionen
+      .filter(k => k.vertrag_id === v.id && k.gueltig_ab <= zielStichtag)
+      .sort((a, b) => b.gueltig_ab.localeCompare(a.gueltig_ab) || b.id - a.id)[0];
+    const kaltCent = aktKond?.kaltmiete_cent ?? 0;
+    sollKaltmieteMonatCent += kaltCent;
+    const einheit = einheitMap.get(v.einheit_id);
+    if (einheit) {
+      objKaltSumme.set(
+        einheit.objekt_id,
+        (objKaltSumme.get(einheit.objekt_id) ?? 0) + kaltCent,
+      );
+      const set = objVermieteteEinheiten.get(einheit.objekt_id) ?? new Set<number>();
+      set.add(einheit.id);
+      objVermieteteEinheiten.set(einheit.objekt_id, set);
+    }
+  }
+
+  let gesamtFlaecheHundertstel = 0;
+  const objFlaecheMap = new Map<number, number>();
+  for (const e of demoStore.einheiten) {
+    gesamtFlaecheHundertstel += e.wohnflaeche_hundertstel;
+    objFlaecheMap.set(
+      e.objekt_id,
+      (objFlaecheMap.get(e.objekt_id) ?? 0) + e.wohnflaeche_hundertstel,
+    );
+  }
+
+  const sortierteObjekte = [...demoStore.objekte].sort(
+    (a, b) => a.bezeichnung.localeCompare(b.bezeichnung, "de") || a.id - b.id,
+  );
+  const objekt_ertraege: DashboardObjektErtrag[] = sortierteObjekte.map((o) => {
+    const jahresVals = objektJahrMap.get(o.id) ?? { ein: 0, aus: 0 };
+    const flaecheGesamt = objFlaecheMap.get(o.id) ?? 0;
+    const sumKalt = objKaltSumme.get(o.id) ?? 0;
+    const vermieteteIds = objVermieteteEinheiten.get(o.id);
+    let vermieteteFlaeche = 0;
+    if (vermieteteIds) {
+      for (const eid of vermieteteIds) {
+        vermieteteFlaeche += einheitMap.get(eid)?.wohnflaeche_hundertstel ?? 0;
+      }
+    }
+    const avgKaltProQm =
+      vermieteteFlaeche > 0
+        ? Math.trunc(
+            (sumKalt * 100 + Math.trunc(vermieteteFlaeche / 2)) / vermieteteFlaeche,
+          )
+        : null;
+    const plzOrt = `${o.plz.trim()} ${o.ort.trim()}`.trim();
+    const adresse = [o.strasse.trim(), plzOrt].filter(Boolean).join(", ");
+    return {
+      objekt_id: o.id,
+      bezeichnung: o.bezeichnung,
+      adresse,
+      einnahmen_jahr_cent: jahresVals.ein,
+      ausgaben_jahr_cent: jahresVals.aus,
+      netto_jahr_cent: jahresVals.ein - jahresVals.aus,
+      durchschnitt_kaltmiete_pro_qm_cent: avgKaltProQm,
+      flaeche_hundertstel_qm: flaecheGesamt,
+    };
+  });
+
+  // 4. Abschluss-Kurzstatus
+  const anlageV = await anlage_v_berechnen(aktuellesJahr, null);
+  const nkVorjahr = aktuellesJahr - 1;
+  const vorjahrPrefix = `${nkVorjahr}-`;
+  const abgeschlosseneNk = new Set<number>();
+  for (const [key, info] of Object.entries(demoStore.nkAbrechnungen)) {
+    if (info.status !== "abgeschlossen") continue;
+    const [oidStr, vonStr] = key.split("|");
+    if (vonStr?.startsWith(vorjahrPrefix)) {
+      abgeschlosseneNk.add(Number.parseInt(oidStr, 10));
+    }
+  }
+  const nkVorjahrOffenAnzahl = sortierteObjekte.filter(
+    (o) => !abgeschlosseneNk.has(o.id),
+  ).length;
+  const abschluss_status: DashboardAbschlussStatus = {
+    steuer_jahr: aktuellesJahr,
+    anlage_v_pruefpunkte_offen: anlageV.pruef_hinweise.length,
+    nk_vorjahr: nkVorjahr,
+    nk_vorjahr_offen_anzahl: nkVorjahrOffenAnzahl,
+    nk_vorjahr_gesamt_objekte: sortierteObjekte.length,
+  };
+
+  const satzCentProQm = Math.max(
+    0,
+    Math.trunc(
+      demoStore.einstellungen.instandhaltung_satz_cent_pro_qm ??
+        DEMO_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
+    ),
+  );
+
+  return {
+    stichtag: zielStichtag,
+    aktuelles_jahr: aktuellesJahr,
+    aktuelles_jahr_einnahmen_cent: currJahrPunkt?.einnahmen_cent ?? 0,
+    aktuelles_jahr_ausgaben_cent: currJahrPunkt?.ausgaben_cent ?? 0,
+    aktuelles_jahr_netto_cent: currJahrPunkt?.netto_cent ?? 0,
+    aktuelles_jahr_einnahmen_delta_bp: currJahrPunkt?.einnahmen_delta_bp ?? null,
+    soll_kaltmiete_monat_cent: sollKaltmieteMonatCent,
+    freier_cashflow_monat_cent:
+      sollKaltmieteMonatCent - finanzierungen.monatliche_rate_cent,
+    gesamt_flaeche_hundertstel_qm: gesamtFlaecheHundertstel,
+    instandhaltung_satz_cent_pro_qm: satzCentProQm,
+    instandhaltung_puffer_jahr_cent: Math.trunc(
+      (gesamtFlaecheHundertstel * satzCentProQm + 50) / 100,
+    ),
+    jahres_entwicklung,
+    monats_entwicklung_12m,
+    finanzierungen,
+    objekt_ertraege,
+    abschluss_status,
+  };
+}
+
+// ---- Steuerberater-Koffer (Workstream 3C) ----
+
+export async function anlage_v_koffer_exportieren(
+  jahr: number,
+  objektId: number | null,
+): Promise<AnlageVKofferErgebnis | null> {
+  const defaultName = `Steuerberater_AnlageV_${jahr}.zip`;
+  if (isTauriRuntime()) {
+    const selected = await dialogSave({
+      title: "Steuerberater-Koffer als ZIP speichern",
+      defaultPath: defaultName,
+      filters: [{ name: "ZIP-Archiv", extensions: ["zip"] }],
+    });
+    if (typeof selected !== "string" || !selected.trim()) {
+      return null;
+    }
+    return invoke<AnlageVKofferErgebnis>("anlage_v_koffer_exportieren", {
+      jahr,
+      objekt_id: objektId,
+      zielpfad: selected,
+    });
+  }
+
+  const auswertung = await anlage_v_berechnen(jahr, objektId);
+  const belegIds = new Set<number>();
+  for (const p of [...auswertung.einnahmen, ...auswertung.werbungskosten]) {
+    for (const b of p.buchungen) {
+      if (b.beleg_id !== null) belegIds.add(b.beleg_id);
+    }
+  }
+  return {
+    ziel_pfad: defaultName,
+    anzahl_belege: belegIds.size,
+    fehlende_belege: [],
+    groesse_bytes: Math.max(2048, belegIds.size * 4096),
+  };
+}
+
+// ---- Grundriss-Baustein-Engine & KI-Bauplan (Workstream 1) ----
+
+function demoXmlEscape(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function demoRenderGrundrissSvg(plan: GrundrissPlan): string {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+
+  for (const r of plan.raeume) {
+    for (const [x, y] of r.polygon_cm) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0;
+    minY = 0;
+    maxX = 900;
+    maxY = 650;
+  }
+
+  const spanX = Math.max(100, maxX - minX);
+  const spanY = Math.max(100, maxY - minY);
+  const scale = Math.min(980 / spanX, 640 / spanY);
+  const offX = (1200 - spanX * scale) / 2 - minX * scale;
+  const offY = (900 - spanY * scale) / 2 - minY * scale + 10;
+
+  const raumFarben: Record<string, string> = {
+    wohnen: "#F4F2EC",
+    schlafen: "#EEF2EE",
+    kueche: "#F7F3EA",
+    bad: "#EAF0F2",
+    flur: "#F1EFEA",
+    balkon: "#E7EFE9",
+    abstell: "#ECEAE3",
+    sonstiges: "#F3F2EE",
+  };
+
+  const raeumeSvg = plan.raeume
+    .map((r) => {
+      if (r.polygon_cm.length < 3) return "";
+      const pts = r.polygon_cm
+        .map(([x, y]) => `${(x * scale + offX).toFixed(1)},${(y * scale + offY).toFixed(1)}`)
+        .join(" ");
+      const cx =
+        (r.label_pos_cm?.[0] ??
+          r.polygon_cm.reduce((a, [x]) => a + x, 0) / r.polygon_cm.length) *
+          scale +
+        offX;
+      const cy =
+        (r.label_pos_cm?.[1] ??
+          r.polygon_cm.reduce((a, [, y]) => a + y, 0) / r.polygon_cm.length) *
+          scale +
+        offY;
+      const flaecheText =
+        r.flaeche_hundertstel_qm != null
+          ? `${(r.flaeche_hundertstel_qm / 100).toFixed(2).replace(".", ",")} m²`
+          : "";
+      return `<polygon points="${pts}" fill="${raumFarben[r.kategorie] ?? "#F3F2EE"}" stroke="#D1CCC0" stroke-width="1"/>
+<text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="600" fill="#1F2421">${demoXmlEscape(r.name)}</text>${
+        flaecheText
+          ? `<text x="${cx.toFixed(1)}" y="${(cy + 20).toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#5C5A52">${flaecheText}</text>`
+          : ""
+      }`;
+    })
+    .join("\n");
+
+  const waendeSvg = plan.waende
+    .map((w) => {
+      const sw = w.typ === "aussen" ? 7 : w.typ === "innen" ? 4 : 3;
+      const col = w.typ === "aussen" ? "#1F2421" : "#3D4440";
+      const dash = w.typ === "bruestung" ? ' stroke-dasharray="8 6"' : "";
+      return `<line x1="${(w.x1_cm * scale + offX).toFixed(1)}" y1="${(w.y1_cm * scale + offY).toFixed(1)}" x2="${(w.x2_cm * scale + offX).toFixed(1)}" y2="${(w.y2_cm * scale + offY).toFixed(1)}" stroke="${col}" stroke-width="${sw}" stroke-linecap="square"${dash}/>`;
+    })
+    .join("\n");
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" width="1200" height="900">
+<rect width="1200" height="900" fill="#FFFFFF"/>
+<text x="64" y="54" font-family="sans-serif" font-size="24" font-weight="700" fill="#141413">${demoXmlEscape(plan.titel)}</text>
+${plan.untertitel ? `<text x="64" y="80" font-family="sans-serif" font-size="14" fill="#5C5A52">${demoXmlEscape(plan.untertitel)}</text>` : ""}
+${raeumeSvg}
+${waendeSvg}
+<line x1="64" y1="846" x2="${(64 + 200 * scale).toFixed(1)}" y2="846" stroke="#1F2421" stroke-width="3"/>
+<text x="64" y="866" font-family="sans-serif" font-size="12" fill="#5C5A52">0 — 1 m — 2 m</text>
+<text x="1136" y="866" text-anchor="end" font-family="sans-serif" font-size="12" fill="#8A877D">Schematische Darstellung – Maße und Flächen ca.-Angaben</text>
+</svg>`;
+}
+
+export async function ki_grundriss_plan_erstellen(
+  input: KiGrundrissPlanInput,
+): Promise<GrundrissRenderErgebnis> {
+  if (isTauriRuntime()) {
+    return invoke<GrundrissRenderErgebnis>("ki_grundriss_plan_erstellen", {
+      input,
+    });
+  }
+
+  let plan: GrundrissPlan;
+  if (input.vorheriger_plan_json?.trim()) {
+    plan = JSON.parse(input.vorheriger_plan_json) as GrundrissPlan;
+    if (input.korrektur_hinweis?.trim()) {
+      plan = {
+        ...plan,
+        untertitel: `${plan.untertitel ? `${plan.untertitel} · ` : ""}Angepasst: ${input.korrektur_hinweis.trim()}`,
+      };
+    }
+  } else {
+    plan = {
+      titel: input.einheit_name || "Grundriss",
+      untertitel: input.flaeche_qm_text
+        ? `Wohnfläche ca. ${input.flaeche_qm_text}`
+        : "2-Zimmer-Beispielgrundriss (Demo)",
+      gesamtflaeche_hundertstel_qm: 6450,
+      nordpfeil_grad: 0,
+      raeume: [
+        {
+          name: "Wohnen",
+          kategorie: "wohnen",
+          polygon_cm: [
+            [0, 0],
+            [480, 0],
+            [480, 460],
+            [0, 460],
+          ],
+          flaeche_hundertstel_qm: 2208,
+        },
+        {
+          name: "Küche",
+          kategorie: "kueche",
+          polygon_cm: [
+            [480, 0],
+            [820, 0],
+            [820, 280],
+            [480, 280],
+          ],
+          flaeche_hundertstel_qm: 952,
+        },
+        {
+          name: "Flur",
+          kategorie: "flur",
+          polygon_cm: [
+            [480, 280],
+            [820, 280],
+            [820, 460],
+            [480, 460],
+          ],
+          flaeche_hundertstel_qm: 612,
+        },
+        {
+          name: "Schlafen",
+          kategorie: "schlafen",
+          polygon_cm: [
+            [0, 460],
+            [480, 460],
+            [480, 760],
+            [0, 760],
+          ],
+          flaeche_hundertstel_qm: 1440,
+        },
+        {
+          name: "Bad",
+          kategorie: "bad",
+          polygon_cm: [
+            [480, 460],
+            [820, 460],
+            [820, 760],
+            [480, 760],
+          ],
+          flaeche_hundertstel_qm: 1020,
+        },
+      ],
+      waende: [
+        { x1_cm: 0, y1_cm: 0, x2_cm: 820, y2_cm: 0, typ: "aussen" },
+        { x1_cm: 820, y1_cm: 0, x2_cm: 820, y2_cm: 760, typ: "aussen" },
+        { x1_cm: 820, y1_cm: 760, x2_cm: 0, y2_cm: 760, typ: "aussen" },
+        { x1_cm: 0, y1_cm: 760, x2_cm: 0, y2_cm: 0, typ: "aussen" },
+        { x1_cm: 480, y1_cm: 0, x2_cm: 480, y2_cm: 760, typ: "innen" },
+        { x1_cm: 0, y1_cm: 460, x2_cm: 820, y2_cm: 460, typ: "innen" },
+        { x1_cm: 480, y1_cm: 280, x2_cm: 820, y2_cm: 280, typ: "innen" },
+      ],
+      oeffnungen: [
+        { typ: "tuer", x1_cm: 480, y1_cm: 320, x2_cm: 480, y2_cm: 410, anschlag: "links", oeffnungsseite: "negativ" },
+        { typ: "tuer", x1_cm: 560, y1_cm: 460, x2_cm: 650, y2_cm: 460, anschlag: "rechts", oeffnungsseite: "positiv" },
+        { typ: "fenster", x1_cm: 120, y1_cm: 0, x2_cm: 340, y2_cm: 0 },
+      ],
+      symbole: [
+        { typ: "badewanne", x_cm: 640, y_cm: 480, breite_cm: 170, tiefe_cm: 75, rotation_grad: 0 },
+        { typ: "wc", x_cm: 510, y_cm: 680, breite_cm: 40, tiefe_cm: 60, rotation_grad: 0 },
+      ],
+    };
+  }
+
+  return {
+    plan,
+    svg: demoRenderGrundrissSvg(plan),
+  };
+}
+
+export async function grundriss_plan_rendern(
+  plan: GrundrissPlan,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>("grundriss_plan_rendern", { plan });
+  }
+  return demoRenderGrundrissSvg(plan);
+}
+
+export async function grundriss_als_inserat_speichern(
+  input: GrundrissInseratSpeichernInput,
+): Promise<Medium> {
+  if (isTauriRuntime()) {
+    return invoke<Medium>("grundriss_als_inserat_speichern", { input });
+  }
+  return medium_hinzufuegen({
+    objekt_id: input.objekt_id,
+    einheit_id: input.einheit_id ?? null,
+    kategorie: "grundriss_inserat",
+    titel: input.titel,
+    fuer_inserat: true,
+    ist_titelbild: false,
+    original_dateiname: `${input.titel.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "grundriss"}.png`,
+    mime_type: "image/png",
+    datei_base64: input.png_base64,
+  });
 }

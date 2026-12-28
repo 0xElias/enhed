@@ -9,8 +9,10 @@ export interface BankAktualitaet {
   hinweis: string | null;
 }
 
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})/;
+
 function berechneErforderlichenMonat(heuteIso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(heuteIso.trim());
+  const match = ISO_DATE_PREFIX_RE.exec(heuteIso.trim());
   if (!match) return heuteIso.slice(0, 7);
   const jahr = Number.parseInt(match[1], 10);
   const monat = Number.parseInt(match[2], 10);
@@ -35,6 +37,7 @@ export function ermittleBankAktualitaet(
 
   for (const item of alleUmsaetze) {
     const u = item.bankumsatz;
+    if (u.buchungstag > heuteIso) continue;
     if (!letzterBankumsatzIso || u.buchungstag > letzterBankumsatzIso) {
       letzterBankumsatzIso = u.buchungstag;
     }
@@ -45,7 +48,7 @@ export function ermittleBankAktualitaet(
 
   let datenStandIso: string | null = letzterBankumsatzIso;
   for (const b of bezahlteBuchungen) {
-    if (b.buchungsart !== "miete_ist" || !b.zahlungsdatum) continue;
+    if (b.buchungsart !== "miete_ist" || b.zahlungsstatus !== "bezahlt" || !b.zahlungsdatum || b.zahlungsdatum > heuteIso) continue;
     if (!datenStandIso || b.zahlungsdatum > datenStandIso) {
       datenStandIso = b.zahlungsdatum;
     }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -34,6 +34,7 @@ import {
   saveEmailClientModus,
 } from "../lib/absender";
 import { extern_oeffnen } from "../lib/tauri";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 interface ZahlungserinnerungModalProps {
   open: boolean;
@@ -278,7 +279,7 @@ export function buildBriefPrintHtml(params: {
         <div>Bankverbindung: <span class="mono">${escapeHtml(ibanAnzeige)}</span></div>
       </div>
       <div class="footer-right">
-        <div>Stand Mietkonto: ${escapeHtml(formatDatum(heuteIso))}</div>
+        <div>Stand Mietkonto: ${escapeHtml(formatDatum(mietkonto.bis_datum))}</div>
         <div>Offener Betrag: ${escapeHtml(formatCent(rueckstandCent))}</div>
       </div>
     </div>
@@ -311,6 +312,35 @@ export function ZahlungserinnerungModal({
   const [emailOpened, setEmailOpened] = useState(false);
   const [emailError, setEmailError] = useState<string | null>(null);
   const [printHinweis, setPrintHinweis] = useState(false);
+  const mountedRef = useRef(true);
+  const emailTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const printTimerRef = useRef<number | null>(null);
+  const printCleanupTimerRef = useRef<number | null>(null);
+  const printIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (emailTimerRef.current !== null) {
+        window.clearTimeout(emailTimerRef.current);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      if (printTimerRef.current !== null) {
+        window.clearTimeout(printTimerRef.current);
+      }
+      if (printCleanupTimerRef.current !== null) {
+        window.clearTimeout(printCleanupTimerRef.current);
+      }
+      if (printIframeRef.current?.parentNode) {
+        printIframeRef.current.parentNode.removeChild(printIframeRef.current);
+        printIframeRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || !mietkonto) return;
@@ -338,17 +368,7 @@ export function ZahlungserinnerungModal({
     setPrintHinweis(false);
   }, [open, mietkonto]);
 
-  useEffect(() => {
-    if (!open) return;
-    function onKey(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  useEscapeKey(open, onClose);
 
   const printHtml = useMemo(() => {
     if (!mietkonto) return "";
@@ -409,9 +429,17 @@ export function ZahlungserinnerungModal({
     });
     try {
       await extern_oeffnen(href);
+      if (!mountedRef.current) return;
       setEmailOpened(true);
-      setTimeout(() => setEmailOpened(false), 2600);
+      if (emailTimerRef.current !== null) {
+        window.clearTimeout(emailTimerRef.current);
+      }
+      emailTimerRef.current = window.setTimeout(() => {
+        emailTimerRef.current = null;
+        if (mountedRef.current) setEmailOpened(false);
+      }, 2600);
     } catch (err) {
+      if (!mountedRef.current) return;
       setEmailError(
         err instanceof Error
           ? err.message
@@ -423,8 +451,15 @@ export function ZahlungserinnerungModal({
   async function handleCopy() {
     try {
       await navigator.clipboard.writeText(`${betreff}\n\n${nachricht}`);
+      if (!mountedRef.current) return;
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopied(false);
+      }, 2000);
     } catch {
       // Clipboard ggf. blockiert
     }
@@ -434,6 +469,19 @@ export function ZahlungserinnerungModal({
     if (!mietkonto || !printHtml) return;
     setPrintHinweis(true);
 
+    if (printTimerRef.current !== null) {
+      window.clearTimeout(printTimerRef.current);
+      printTimerRef.current = null;
+    }
+    if (printCleanupTimerRef.current !== null) {
+      window.clearTimeout(printCleanupTimerRef.current);
+      printCleanupTimerRef.current = null;
+    }
+    if (printIframeRef.current?.parentNode) {
+      printIframeRef.current.parentNode.removeChild(printIframeRef.current);
+      printIframeRef.current = null;
+    }
+
     const iframe = document.createElement("iframe");
     iframe.style.position = "fixed";
     iframe.style.right = "0";
@@ -442,18 +490,24 @@ export function ZahlungserinnerungModal({
     iframe.style.height = "0";
     iframe.style.border = "0";
     document.body.appendChild(iframe);
+    printIframeRef.current = iframe;
 
     const doc = iframe.contentDocument ?? iframe.contentWindow?.document;
     if (doc) {
       doc.open();
       doc.write(printHtml);
       doc.close();
-      setTimeout(() => {
+      printTimerRef.current = window.setTimeout(() => {
+        printTimerRef.current = null;
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
-        setTimeout(() => {
+        printCleanupTimerRef.current = window.setTimeout(() => {
+          printCleanupTimerRef.current = null;
           if (iframe.parentNode) {
             iframe.parentNode.removeChild(iframe);
+          }
+          if (printIframeRef.current === iframe) {
+            printIframeRef.current = null;
           }
         }, 1000);
       }, 150);
@@ -488,7 +542,7 @@ export function ZahlungserinnerungModal({
             </h3>
             <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
               {mietkonto.objekt_bezeichnung} · {mietkonto.einheit_bezeichnung} ·
-              Offener Rückstand:{" "}
+              Rückstand am {formatDatum(mietkonto.bis_datum)}{" "}
               <strong className="text-rose-700 dark:text-rose-400">
                 {formatCent(rueckstandCent)}
               </strong>
@@ -669,7 +723,7 @@ export function ZahlungserinnerungModal({
                 <iframe
                   title="DIN-5008-Briefvorschau"
                   srcDoc={printHtml}
-                  className="w-full h-[680px] border-0 bg-white"
+                  className="w-full h-[42rem] border-0 bg-white"
                 />
               </div>
             </div>

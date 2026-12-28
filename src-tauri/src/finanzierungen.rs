@@ -14,6 +14,8 @@ const ERLAUBTE_TYPEN: &[&str] = &["annuitaet", "endfaellig", "bauspar", "privat"
 const ERLAUBTE_RHYTHMEN: &[&str] = &["monatlich", "quartalsweise"];
 const ERLAUBTE_STATUS: &[&str] = &["aktiv", "abgeloest"];
 const MAX_TILGUNGSPLAN_JAHRE: i32 = 40;
+const MAX_ZINSSATZ_BP: i64 = 100_000;
+const MAX_DARLEHEN_BETRAG_CENT: i64 = 100_000_000_000;
 
 fn default_monatlich() -> String {
     "monatlich".to_string()
@@ -336,29 +338,35 @@ fn validiere_darlehen_input(conn: &Connection, input: &DarlehenInput) -> AppResu
             input.status
         )));
     }
-    if input.ursprungsbetrag_cent <= 0 {
+    if input.ursprungsbetrag_cent <= 0 || input.ursprungsbetrag_cent > MAX_DARLEHEN_BETRAG_CENT {
         return Err(AppError::Validierung(
-            "Der Ursprungsbetrag muss größer als 0,00 € sein.".into(),
+            "Der Ursprungsbetrag muss zwischen 0,01 € und 1.000.000.000,00 € liegen.".into(),
         ));
     }
-    if input.zinssatz_bp < 0 {
+    if input.zinssatz_bp < 0 || input.zinssatz_bp > MAX_ZINSSATZ_BP {
         return Err(AppError::Validierung(
-            "Der Zinssatz darf nicht negativ sein.".into(),
+            "Der Zinssatz muss zwischen 0,00 % und 1.000,00 % (0–100.000 bp) liegen.".into(),
         ));
     }
-    if input.rate_cent < 0 {
+    if input.rate_cent < 0 || input.rate_cent > MAX_DARLEHEN_BETRAG_CENT {
         return Err(AppError::Validierung(
-            "Die Rate darf nicht negativ sein.".into(),
+            "Die Rate darf nicht negativ sein und 1.000.000.000,00 € nicht überschreiten.".into(),
         ));
     }
-    if input.restschuld_stichtag_cent < 0 {
+    if input.restschuld_stichtag_cent < 0
+        || input.restschuld_stichtag_cent > MAX_DARLEHEN_BETRAG_CENT
+    {
         return Err(AppError::Validierung(
-            "Die Restschuld zum Stichtag darf nicht negativ sein.".into(),
+            "Die Restschuld zum Stichtag muss zwischen 0,00 € und 1.000.000.000,00 € liegen."
+                .into(),
         ));
     }
-    if input.sondertilgung_jahr_cent < 0 {
+    if input.sondertilgung_jahr_cent < 0
+        || input.sondertilgung_jahr_cent > MAX_DARLEHEN_BETRAG_CENT
+    {
         return Err(AppError::Validierung(
-            "Die jährliche Sondertilgung darf nicht negativ sein.".into(),
+            "Die jährliche Sondertilgung muss zwischen 0,00 € und 1.000.000.000,00 € liegen."
+                .into(),
         ));
     }
 
@@ -524,9 +532,16 @@ pub fn darlehen_stand_speichern_db(
 
     let stichtag = input.stichtag.trim();
     parse_datum(stichtag)?;
-    if input.restschuld_cent < 0 || input.zinsen_jahr_cent < 0 || input.tilgung_jahr_cent < 0 {
+    if input.restschuld_cent < 0
+        || input.zinsen_jahr_cent < 0
+        || input.tilgung_jahr_cent < 0
+        || input.restschuld_cent > MAX_DARLEHEN_BETRAG_CENT
+        || input.zinsen_jahr_cent > MAX_DARLEHEN_BETRAG_CENT
+        || input.tilgung_jahr_cent > MAX_DARLEHEN_BETRAG_CENT
+    {
         return Err(AppError::Validierung(
-            "Restschuld, Jahreszinsen und Jahrestilgung dürfen nicht negativ sein.".into(),
+            "Restschuld, Jahreszinsen und Jahrestilgung müssen zwischen 0,00 € und 1.000.000.000,00 € liegen."
+                .into(),
         ));
     }
     let notiz = opt_text_trim(&input.notiz);
@@ -609,9 +624,9 @@ fn erster_simulations_monat(basis_datum: NaiveDate) -> (i32, u32) {
     }
 }
 
-fn monatsende_datum(jahr: i32, monat: u32) -> NaiveDate {
+fn monatsende_datum(jahr: i32, monat: u32) -> Option<NaiveDate> {
     let tag = tage_im_monat(jahr, monat);
-    NaiveDate::from_ymd_opt(jahr, monat, tag).expect("gültiges Monatsende")
+    NaiveDate::from_ymd_opt(jahr, monat, tag)
 }
 
 /// Ermittelt die effektive Basis `max(darlehen.stichtag, letzter Jahresstand <= ziel_stichtag)`.
@@ -657,9 +672,9 @@ fn monatliche_aequivalent_rate(darlehen: &Darlehen, aktueller_zins: i64) -> i64 
 }
 
 /// Simuliert ein Darlehen monatlich ab `basis_datum` mit `basis_restschuld` bis `ziel_stichtag`.
-/// Bei `zahlungsrhythmus == "quartalsweise"` laufen Zinsen monatlich auf und werden in den
-/// Quartalsmonaten 3, 6, 9 und 12 mit der vollen `rate_cent` verrechnet; bei `endfaellig`
-/// erfolgt keine reguläre Tilgung (Restschuld sinkt nur durch jährliche Sondertilgung im Dezember).
+/// Bei `zahlungsrhythmus == "quartalsweise"` laufen Zinsen monatlich auf und werden jeweils nach
+/// 3 simulierten Monaten (`monate_seit_rate == 3`) mit der vollen Quartalsrate `rate_cent` verrechnet;
+/// bei `endfaellig` erfolgt keine reguläre Tilgung (Restschuld sinkt nur durch jährliche Sondertilgung im Dezember).
 fn simuliere_bis_datum(
     darlehen: &Darlehen,
     basis_datum: NaiveDate,
@@ -676,19 +691,22 @@ fn simuliere_bis_datum(
     let mut restschuld = basis_restschuld;
     let (mut jahr, mut monat) = erster_simulations_monat(basis_datum);
     let mut quartal_zins_akku: i64 = 0;
+    let mut monate_seit_rate: u32 = 0;
 
-    while monatsende_datum(jahr, monat) <= ziel_stichtag && restschuld > 0 {
+    while monatsende_datum(jahr, monat).map_or(false, |d| d <= ziel_stichtag) && restschuld > 0 {
         let zins = berechne_monatszins_cent(restschuld, darlehen.zinssatz_bp);
 
         if darlehen.typ != "endfaellig" && darlehen.rate_cent > 0 {
             if darlehen.zahlungsrhythmus == "quartalsweise" {
                 quartal_zins_akku += zins;
-                if matches!(monat, 3 | 6 | 9 | 12) {
+                monate_seit_rate += 1;
+                if monate_seit_rate == 3 {
                     let tilgung = (darlehen.rate_cent - quartal_zins_akku)
                         .max(0)
                         .min(restschuld);
                     restschuld -= tilgung;
                     quartal_zins_akku = 0;
+                    monate_seit_rate = 0;
                 }
             } else {
                 let tilgung = (darlehen.rate_cent - zins).max(0).min(restschuld);
@@ -707,7 +725,8 @@ fn simuliere_bis_datum(
     restschuld
 }
 
-/// Erzeugt einen jahresweisen Tilgungsplan ab `basis_datum` bis zur vollständigen Tilgung (max. 40 Jahre).
+/// Erzeugt einen jahresweisen Tilgungsplan ab `basis_datum` bis zur vollständigen Tilgung (max. 40 Jahre;
+/// bei `endfaellig` bis zum Jahr von `zinsbindung_ende`, sofern hinterlegt).
 fn erzeuge_tilgungsplan(
     darlehen: &Darlehen,
     basis_datum: NaiveDate,
@@ -718,19 +737,27 @@ fn erzeuge_tilgungsplan(
     }
 
     let (start_jahr, start_monat) = erster_simulations_monat(basis_datum);
-    let end_jahr_limit = start_jahr + MAX_TILGUNGSPLAN_JAHRE - 1;
+    let mut end_jahr_limit = start_jahr + MAX_TILGUNGSPLAN_JAHRE - 1;
+    if darlehen.typ == "endfaellig" {
+        if let Some(ref zb_str) = darlehen.zinsbindung_ende {
+            if let Ok(zb_d) = parse_datum(zb_str) {
+                end_jahr_limit = end_jahr_limit.min(zb_d.year().max(start_jahr));
+            }
+        }
+    }
 
     let mut plan = Vec::new();
     let mut restschuld = basis_restschuld;
     let mut jahr = start_jahr;
     let mut monat = start_monat;
+    let mut quartal_zins_akku: i64 = 0;
+    let mut monate_seit_rate: u32 = 0;
 
     while jahr <= end_jahr_limit && restschuld > 0 {
         let anfangsschuld = restschuld;
         let mut zinsen_jahr: i64 = 0;
         let mut tilgung_jahr: i64 = 0;
         let mut sondertilgung_jahr: i64 = 0;
-        let mut quartal_zins_akku: i64 = 0;
 
         for m in monat..=12 {
             if restschuld <= 0 {
@@ -742,13 +769,15 @@ fn erzeuge_tilgungsplan(
             if darlehen.typ != "endfaellig" && darlehen.rate_cent > 0 {
                 if darlehen.zahlungsrhythmus == "quartalsweise" {
                     quartal_zins_akku += zins;
-                    if matches!(m, 3 | 6 | 9 | 12) {
+                    monate_seit_rate += 1;
+                    if monate_seit_rate == 3 {
                         let tilgung = (darlehen.rate_cent - quartal_zins_akku)
                             .max(0)
                             .min(restschuld);
                         restschuld -= tilgung;
                         tilgung_jahr += tilgung;
                         quartal_zins_akku = 0;
+                        monate_seit_rate = 0;
                     }
                 } else {
                     let tilgung = (darlehen.rate_cent - zins).max(0).min(restschuld);
@@ -807,20 +836,25 @@ pub fn berechne_darlehen_daten(
 
     let aktueller_monat_zins_cent =
         berechne_monatszins_cent(aktuelle_restschuld_cent, darlehen.zinssatz_bp);
-    let monatliche_rate_cent = if aktuelle_restschuld_cent > 0 {
+    let roh_monatliche_rate_cent = if aktuelle_restschuld_cent > 0 {
         monatliche_aequivalent_rate(&darlehen, aktueller_monat_zins_cent)
     } else {
         0
     };
     let aktueller_monat_tilgung_cent = if aktuelle_restschuld_cent <= 0
         || darlehen.typ == "endfaellig"
-        || monatliche_rate_cent <= 0
+        || roh_monatliche_rate_cent <= 0
     {
         0
     } else {
-        (monatliche_rate_cent - aktueller_monat_zins_cent)
+        (roh_monatliche_rate_cent - aktueller_monat_zins_cent)
             .max(0)
             .min(aktuelle_restschuld_cent)
+    };
+    let monatliche_rate_cent = if darlehen.typ != "endfaellig" {
+        roh_monatliche_rate_cent.min(aktueller_monat_zins_cent + aktueller_monat_tilgung_cent)
+    } else {
+        roh_monatliche_rate_cent
     };
 
     let restschuld_zinsbindung_ende_cent = match darlehen.zinsbindung_ende {
@@ -1006,7 +1040,8 @@ pub fn finanzierungen_uebersicht_db(
 }
 
 /// Hilfsfunktion für `anlage_v.rs`: berechnet die Summe der bestätigten Jahreszinsen
-/// (`darlehen_staende.zinsen_jahr_cent`) für ein Steuerjahr, optional anteilig für ein Objekt.
+/// (`darlehen_staende.zinsen_jahr_cent`) für ein Steuerjahr (je Darlehen nur der jüngste Stand
+/// im Steuerjahr), anteilig gewichtet nach den zugeordneten Vermietungsobjekten.
 pub fn bestaetigte_jahreszinsen_cent(
     conn: &Connection,
     jahr: i32,
@@ -1018,7 +1053,15 @@ pub fn bestaetigte_jahreszinsen_cent(
             "SELECT ds.zinsen_jahr_cent, do.anteil_prozent
              FROM darlehen_staende ds
              JOIN darlehen_objekte do ON do.darlehen_id = ds.darlehen_id
-             WHERE substr(ds.stichtag, 1, 4) = ?1 AND do.objekt_id = ?2",
+             WHERE substr(ds.stichtag, 1, 4) = ?1
+               AND do.objekt_id = ?2
+               AND ds.id = (
+                   SELECT ds2.id FROM darlehen_staende ds2
+                   WHERE ds2.darlehen_id = ds.darlehen_id
+                     AND substr(ds2.stichtag, 1, 4) = ?1
+                   ORDER BY ds2.stichtag DESC, ds2.id DESC
+                   LIMIT 1
+               )",
         )?;
         let rows = stmt.query_map(params![&jahr_str, oid], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -1030,13 +1073,41 @@ pub fn bestaetigte_jahreszinsen_cent(
         }
         Ok(summe)
     } else {
-        let summe: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(zinsen_jahr_cent), 0)
-             FROM darlehen_staende
-             WHERE substr(stichtag, 1, 4) = ?1",
-            params![&jahr_str],
-            |r| r.get(0),
+        // Pro Darlehen nur den jüngsten Stand im Jahr heranziehen und nach den zugeordneten
+        // Vermietungsobjekt-Anteilen gewichten (teilweise private/unzugeordnete Darlehen nicht zu 100 % zählen).
+        let mut stmt = conn.prepare(
+            "SELECT ds.darlehen_id, ds.zinsen_jahr_cent
+             FROM darlehen_staende ds
+             WHERE substr(ds.stichtag, 1, 4) = ?1
+               AND ds.id = (
+                   SELECT ds2.id FROM darlehen_staende ds2
+                   WHERE ds2.darlehen_id = ds.darlehen_id
+                     AND substr(ds2.stichtag, 1, 4) = ?1
+                   ORDER BY ds2.stichtag DESC, ds2.id DESC
+                   LIMIT 1
+               )",
         )?;
+        let staende: Vec<(i64, i64)> = stmt
+            .query_map(params![&jahr_str], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut stmt_anteile = conn.prepare(
+            "SELECT anteil_prozent FROM darlehen_objekte WHERE darlehen_id = ?1 ORDER BY id ASC",
+        )?;
+        let mut summe: i64 = 0;
+        for (darlehen_id, zinsen) in staende {
+            let anteile: Vec<i64> = stmt_anteile
+                .query_map(params![darlehen_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let gesamt_prozent: i64 = anteile.iter().sum();
+            if gesamt_prozent == 100 {
+                summe += zinsen;
+            } else {
+                for a in anteile {
+                    summe += anteilig_cent(zinsen, a);
+                }
+            }
+        }
         Ok(summe)
     }
 }
@@ -1444,5 +1515,136 @@ mod tests {
         assert_eq!(zins_hinweis.schweregrad, "hinweis");
         assert_eq!(zins_hinweis.buchung_id, 0);
         assert_eq!(zins_hinweis.betrag_cent, 50_000);
+    }
+
+    #[test]
+    fn mehrfachstaende_teilprivate_zinsen_quartalsrhythmus_und_obergrenzen() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        let (o1, _) = lege_zwei_objekte_an(&conn);
+
+        // 1. Obergrenzen-Validierung (> 100.000 bp oder > 100_000_000_000 Cent ablehnen)
+        assert!(darlehen_speichern_db(
+            &mut conn,
+            None,
+            &DarlehenInput {
+                bezeichnung: "Wucher".into(),
+                bank: "Test".into(),
+                darlehensnummer: None,
+                typ: "annuitaet".into(),
+                ursprungsbetrag_cent: 1_000_000,
+                zinssatz_bp: 100_001,
+                rate_cent: 10_000,
+                zahlungsrhythmus: "monatlich".into(),
+                stichtag: "2026-01-01".into(),
+                restschuld_stichtag_cent: 1_000_000,
+                zinsbindung_ende: None,
+                sondertilgung_jahr_cent: 0,
+                verwendungszweck: None,
+                status: "aktiv".into(),
+                notizen: None,
+                objekte: vec![],
+            }
+        )
+        .is_err());
+
+        // 2. Darlehen mit 60 % Vermietungsanteil (40 % privat) + 2 Ständen im selben Jahr 2026
+        let d_teil = darlehen_speichern_db(
+            &mut conn,
+            None,
+            &DarlehenInput {
+                bezeichnung: "Kombi-Darlehen".into(),
+                bank: "Sparkasse".into(),
+                darlehensnummer: None,
+                typ: "annuitaet".into(),
+                ursprungsbetrag_cent: 10_000_000,
+                zinssatz_bp: 300,
+                rate_cent: 150_000,
+                zahlungsrhythmus: "quartalsweise".into(),
+                stichtag: "2026-02-28".into(), // Mitten im Quartal!
+                restschuld_stichtag_cent: 10_000_000,
+                zinsbindung_ende: Some("2028-12-31".into()),
+                sondertilgung_jahr_cent: 0,
+                verwendungszweck: None,
+                status: "aktiv".into(),
+                notizen: None,
+                objekte: vec![DarlehenObjektAnteilInput {
+                    objekt_id: o1,
+                    anteil_prozent: 60,
+                }],
+            },
+        )
+        .unwrap();
+
+        // Nach nur 1 Monat (März 2026) darf bei Stichtag 28.02. noch KEINE volle Quartalsrate abgezogen werden!
+        let ber_maerz = darlehen_berechnen_db(&conn, d_teil.id, Some("2026-03-31")).unwrap();
+        assert_eq!(ber_maerz.aktuelle_restschuld_cent, 10_000_000);
+        // Erst nach 3 vollen Monaten (Ende Mai 2026) greift die erste Quartalsrate (150.000 - 3 * 25.000 = 75.000 Tilgung)
+        let ber_mai = darlehen_berechnen_db(&conn, d_teil.id, Some("2026-05-31")).unwrap();
+        assert_eq!(ber_mai.aktuelle_restschuld_cent, 9_925_000);
+
+        // Zwei Stände in 2026 (Halbjahr 200.000 + Jahresende 400.000) -> nur der jüngste (400.000) zählt, davon 60 % = 240.000!
+        darlehen_stand_speichern_db(
+            &conn,
+            &DarlehenStandInput {
+                darlehen_id: d_teil.id,
+                stichtag: "2026-06-30".into(),
+                restschuld_cent: 9_900_000,
+                zinsen_jahr_cent: 200_000,
+                tilgung_jahr_cent: 100_000,
+                notiz: None,
+            },
+        )
+        .unwrap();
+        darlehen_stand_speichern_db(
+            &conn,
+            &DarlehenStandInput {
+                darlehen_id: d_teil.id,
+                stichtag: "2026-12-31".into(),
+                restschuld_cent: 9_750_000,
+                zinsen_jahr_cent: 400_000,
+                tilgung_jahr_cent: 250_000,
+                notiz: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            bestaetigte_jahreszinsen_cent(&conn, 2026, Some(o1)).unwrap(),
+            240_000
+        );
+        assert_eq!(
+            bestaetigte_jahreszinsen_cent(&conn, 2026, None).unwrap(),
+            240_000
+        );
+
+        // 3. Schlussrate im letzten Monat auf zins + tilgung deckeln & endfälligen Tilgungsplan am Zinsbindungsende beenden
+        let d_schluss = darlehen_speichern_db(
+            &mut conn,
+            None,
+            &DarlehenInput {
+                bezeichnung: "Restdarlehen".into(),
+                bank: "Bank".into(),
+                darlehensnummer: None,
+                typ: "annuitaet".into(),
+                ursprungsbetrag_cent: 1_000_000,
+                zinssatz_bp: 120, // 0,10 % pro Monat -> 20 Cent Zins auf 20.000 Cent
+                rate_cent: 100_000,
+                zahlungsrhythmus: "monatlich".into(),
+                stichtag: "2026-01-31".into(),
+                restschuld_stichtag_cent: 20_000,
+                zinsbindung_ende: None,
+                sondertilgung_jahr_cent: 0,
+                verwendungszweck: None,
+                status: "aktiv".into(),
+                notizen: None,
+                objekte: vec![],
+            },
+        )
+        .unwrap();
+        let ber_schluss = darlehen_berechnen_db(&conn, d_schluss.id, Some("2026-01-31")).unwrap();
+        assert_eq!(ber_schluss.aktueller_monat_zins_cent, 20);
+        assert_eq!(ber_schluss.aktueller_monat_tilgung_cent, 20_000);
+        assert_eq!(ber_schluss.monatliche_rate_cent, 20_020);
     }
 }

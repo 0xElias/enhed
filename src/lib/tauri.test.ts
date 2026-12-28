@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  bestand_neu_anlegen,
+  datenordner_waehlen_und_oeffnen,
   anlage_v_berechnen,
+  anlage_v_koffer_exportieren,
   aussteller_gedaechtnis,
   beispielbestand_laden,
   buchung_als_bezahlt_markieren,
@@ -11,17 +14,25 @@ import {
   darlehen_speichern,
   darlehen_stand_loeschen,
   darlehen_stand_speichern,
+  dashboard_daten,
+  einheiten_liste,
   einstellungen_laden,
   einstellungen_speichern,
   finanzierungen_uebersicht,
   girocode_erzeugen,
+  grundriss_als_inserat_speichern,
+  grundriss_plan_rendern,
   inserat_paket_exportieren,
+  ki_grundriss_plan_erstellen,
   ki_inseratstext_formulieren,
   medien_auflisten,
   medium_aktualisieren,
+  medium_datei_lesen,
   medium_hinzufuegen,
   medium_loeschen,
   mietkonto_berechnen,
+  mietkonten_alle_berechnen,
+  mietkonditionen_nach_vertrag,
   nk_abrechnung_abschliessen,
   nk_abrechnung_berechnen,
   nk_direktzuordnungen_liste,
@@ -31,6 +42,7 @@ import {
   objekte_liste,
   sicherung_erstellen,
   vertraege_liste,
+  vertrag_speichern,
   zaehler_liste,
   zaehler_loeschen,
   zaehler_speichern,
@@ -41,22 +53,123 @@ import {
   zaehlerstaende_liste,
   zaehlerstaende_stapel_speichern,
 } from "./tauri";
+import { getHeuteIso } from "./format";
+import { ermittleAuslaufendeVertraege } from "./vertragsStatus";
 
 describe("tauri.ts Demo-Fallback", () => {
+  it("legt bei ungültiger erster Miete keinen Vertrag an und verknüpft gültige Mieten", async () => {
+    await beispielbestand_laden("C:\\Demo\\Enhed");
+    const vorher = await vertraege_liste();
+    const input = {
+      einheit_id: (await einheiten_liste()).find(e => e.nutzungsart === "leerstand")!.id,
+      mietername: "Beate", mitmieter: null, kontaktdaten: null, mieter_iban: null,
+      vertragsbeginn: "2025-01-01", vertragsende: null, kaution_soll_cent: 0,
+      mietkonto_ab: "2025-01-01", startsaldo_cent: 0, kaution_erhalten_cent: 0,
+    };
+    const miete = { gueltig_ab: "2025-01-01", kaltmiete_cent: 50000, nk_vorauszahlung_cent: 8000 };
+    await expect(vertrag_speichern(null, {
+      ...input, erste_miete: { ...miete, kaltmiete_cent: -1 },
+    })).rejects.toThrow();
+    expect(await vertraege_liste()).toEqual(vorher);
+    const vertrag = await vertrag_speichern(null, { ...input, erste_miete: miete });
+    expect(vertrag).not.toHaveProperty("erste_miete");
+    expect((await mietkonditionen_nach_vertrag())[vertrag.id]).toEqual([
+      expect.objectContaining({ ...miete, vertrag_id: vertrag.id }),
+    ]);
+  });
+
+  it.each([4, 12])("führt Mieten bis zum ersten Tag von Monat %i ohne doppelte Aprilmiete fort", async (monat) => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(2026, monat - 1, 1, 12));
+      await beispielbestand_laden("C:\\Demo\\Enhed");
+      const konten = await mietkonten_alle_berechnen(getHeuteIso());
+      const salden = konten.map((k) => k.aktueller_saldo_cent).sort((a, b) => a - b);
+      expect(salden).toEqual([-109000, -53500, 0, 0, 0, 5000]);
+      const mieten = (await buchungen_liste()).filter((b) =>
+        b.buchungsart === "miete_ist" && b.zahlungsdatum && b.zahlungsdatum >= "2026-04-01",
+      );
+      expect(mieten).toHaveLength((monat - 3) * 6 - 1);
+      expect(mieten.every((b) => b.zahlungsdatum! <= getHeuteIso())).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hält eigene Daten und Beispielwohnungen beim Ordnerwechsel getrennt", async () => {
+    const eigen = await bestand_neu_anlegen("Privat");
+    const privat = await einstellungen_speichern({
+      ...await einstellungen_laden(), stichtag_standard: "2020-03-01", csv_profile: [],
+    });
+    const demo = await beispielbestand_laden();
+    expect(demo.datenordner).not.toBe(eigen.datenordner);
+    expect(await objekte_liste()).toHaveLength(4);
+    await datenordner_waehlen_und_oeffnen(eigen.datenordner!);
+    expect(await einstellungen_laden()).toMatchObject({
+      stichtag_standard: privat.stichtag_standard, csv_profile: [],
+    });
+    expect(await objekte_liste()).toHaveLength(0);
+    await datenordner_waehlen_und_oeffnen(demo.datenordner!);
+    expect((await einstellungen_laden()).csv_profile).not.toHaveLength(0);
+    expect(await objekte_liste()).toHaveLength(4);
+  });
+
   it("lädt Beispielbestand und liefert deterministische Mietkonto- & GiroCode-Daten", async () => {
     const status = await beispielbestand_laden("C:\\Demo\\Enhed");
     expect(status.verbunden).toBe(true);
     expect(status.schema_version).toBe(4);
 
     const objekte = await objekte_liste();
-    expect(objekte.length).toBe(1);
+    expect(objekte.length).toBe(4);
+    expect(objekte.map((o) => o.bezeichnung)).toEqual([
+      "Lindenstraße 14",
+      "Sonnenhang 5",
+      "Alpenweg 9",
+      "Gartenweg 8",
+    ]);
+    expect(objekte[0].energieausweis_typ).toBe("bedarf");
+    expect(objekte[0].energiekennwert).toBe(112);
+    expect(objekte[2].heizungsart).toBe("Wärmepumpe");
+
+    const einheiten = await einheiten_liste();
+    expect(einheiten.length).toBe(8);
+    expect(
+      einheiten.some(
+        (e) =>
+          e.objekt_id === objekte[2].id &&
+          e.bezeichnung === "DG – Studio" &&
+          e.nutzungsart === "leerstand" &&
+          e.wohnflaeche_hundertstel === 4200,
+      ),
+    ).toBe(true);
 
     const vertraege = await vertraege_liste();
-    expect(vertraege.length).toBe(2);
+    expect(vertraege.length).toBe(6);
+
+    const auslaufend = ermittleAuslaufendeVertraege(
+      vertraege,
+      einheiten,
+      objekte,
+      getHeuteIso(),
+    );
+    expect(
+      auslaufend.some(
+        (a) =>
+          a.objekt.bezeichnung === "Sonnenhang 5" &&
+          a.status === "nachmieter_gesucht" &&
+          a.restTage >= 40 &&
+          a.restTage <= 50,
+      ),
+    ).toBe(true);
 
     const jahr = new Date().getFullYear();
     const mk = await mietkonto_berechnen(vertraege[0].id, `${jahr}-03-31`);
     // Jan (1030€) + Feb (1030€) + Mrz (1090€) = 3150€ Soll, 3150€ Ist -> Saldo 0
+    const alle = await mietkonten_alle_berechnen(jahr + "-03-31");
+    expect(alle).toHaveLength(vertraege.length);
+    expect(alle.find(k => k.vertrag.id === mk.vertrag.id)).toEqual(mk);
+    const konditionen = await mietkonditionen_nach_vertrag();
+    expect(konditionen[mk.vertrag.id].length).toBeGreaterThan(1);
     expect(mk.summe_soll_cent).toBe(315000);
     expect(mk.summe_ist_cent).toBe(315000);
     expect(mk.aktueller_saldo_cent).toBe(0);
@@ -81,26 +194,67 @@ describe("tauri.ts Demo-Fallback", () => {
     const sig = await sicherung_erstellen();
     expect(sig.integritaet_ok).toBe(true);
 
-    // Beispielbestand enthält ein Sparkasse-CSV-Profil; Laden & Speichern erhält es
+    // Beispielbestand enthält ein Sparkasse-CSV-Profil; Laden & Speichern erhält es inkl. Rücklagen-Defaults
     const einstellungen = await einstellungen_laden();
     expect(einstellungen.csv_profile.length).toBeGreaterThanOrEqual(1);
+    expect(einstellungen.instandhaltung_ruecklage_aktiv).toBe(false);
+    expect(einstellungen.instandhaltung_satz_cent_pro_qm).toBe(1000);
     const gespeichert = await einstellungen_speichern({ ...einstellungen });
     expect(gespeichert.csv_profile.length).toBe(einstellungen.csv_profile.length);
+    expect(gespeichert.instandhaltung_ruecklage_aktiv).toBe(false);
+    expect(gespeichert.instandhaltung_satz_cent_pro_qm).toBe(1000);
 
     // Anlage-V-Auswertung im Demo-Fallback: schließt Kaution & offene Rechnungen aus
     const av = await anlage_v_berechnen(jahr, null);
-    expect(av.summe_einnahmen_cent).toBe(382000);
-    expect(av.summe_werbungskosten_cent).toBe(98400);
-    expect(av.ergebnis_cent).toBe(283600);
+    // Ab April 6.690 € pro Monat, ohne Webers offene Aprilmiete, mit 200 € Teilrückstand und 50 € Guthaben.
+    const monateAbApril = Math.max(0, new Date().getMonth() - 2);
+    const weitereMieten = monateAbApril ? 669000 * monateAbApril - 109000 - 20000 + 5000 : 0;
+    expect(av.summe_einnahmen_cent).toBe(1861000 + weitereMieten);
+    expect(av.summe_werbungskosten_cent).toBe(896400);
+    expect(av.ergebnis_cent).toBe(964600 + weitereMieten);
     expect(av.summe_lohnanteil_35a_cent).toBe(0);
     expect(av.pruef_hinweise.some((h) => h.kategorie === "offene_buchung")).toBe(true);
     expect(av.pruef_hinweise.some((h) => h.kategorie === "zehn_tage_regel")).toBe(true);
+    expect(
+      av.pruef_hinweise.some(
+        (h) =>
+          h.kategorie === "vorjahr_fehlend" &&
+          h.objekt_id === objekte[2].id &&
+          h.titel.includes("Gebäude- & Haftpflichtversicherung"),
+      ),
+    ).toBe(true);
+    expect(
+      av.pruef_hinweise.some(
+        (h) =>
+          h.kategorie === "vorjahr_unvollstaendig" &&
+          h.objekt_id === objekte[2].id &&
+          h.titel.includes("Grundsteuer") &&
+          h.titel.includes("2 von 4"),
+      ),
+    ).toBe(true);
 
     // Nach Bezahlung einer Handwerkerrechnung fließt sie samt § 35a-Lohnanteil ein
     await buchung_als_bezahlt_markieren(offene[0].id, `${jahr}-04-05`);
     const avNachZahlung = await anlage_v_berechnen(jahr, null);
-    expect(avNachZahlung.summe_werbungskosten_cent).toBeGreaterThan(98400);
-    expect(avNachZahlung.summe_lohnanteil_35a_cent).toBeGreaterThan(0);
+    expect(avNachZahlung.summe_werbungskosten_cent).toBe(921300);
+    expect(avNachZahlung.summe_lohnanteil_35a_cent).toBe(18500);
+
+    // Vorgeseedete Medien & Grundrisse prüfen
+    const seedMedien = await medien_auflisten(null, null, null);
+    const seedGrundrissOrig = seedMedien.find(
+      (m) => m.kategorie === "grundriss_original",
+    );
+    const seedFoto = seedMedien.find(
+      (m) => m.kategorie === "foto" && m.ist_titelbild,
+    );
+    expect(seedGrundrissOrig).toBeDefined();
+    expect(seedGrundrissOrig!.fuer_inserat).toBe(false);
+    expect(seedFoto).toBeDefined();
+    expect(seedFoto!.fuer_inserat).toBe(true);
+    const origInhalt = await medium_datei_lesen(seedGrundrissOrig!.id);
+    expect(origInhalt.base64_daten.length).toBeGreaterThan(20);
+    const fotoInhalt = await medium_datei_lesen(seedFoto!.id);
+    expect(fotoInhalt.base64_daten.length).toBeGreaterThan(20);
 
     // Medien-Akte Demo-Fallback: grundriss_original erzwingt fuer_inserat = false & Titelbild exklusiv
     const orig = await medium_hinzufuegen({
@@ -165,14 +319,19 @@ describe("tauri.ts Demo-Fallback", () => {
       original_dateiname: "intern.png",
       datei_base64: "iVBORw0KGgo=",
     });
-    const mediaVorher = await medien_auflisten(objekte[0].id, null, null);
-    const sortierteIds = [...mediaVorher]
+    const mediaFuerExport = [
+      ...(await medien_auflisten(objekte[0].id, 10, null)),
+      ...(await medien_auflisten(objekte[0].id, null, null)).filter(
+        (m) => m.einheit_id === null,
+      ),
+    ];
+    const sortierteIds = [...mediaFuerExport]
       .sort((a, b) => (a.ist_titelbild ? -1 : b.ist_titelbild ? 1 : a.id - b.id))
       .map((m) => m.id);
     const inseratText = await ki_inseratstext_formulieren(
-      "EG links\n74,50 m² · 3 Zimmer",
+      "EG – Eigennutzung\n85,00 m² · 3,5 Zimmer",
     );
-    expect(inseratText).toContain("EG links");
+    expect(inseratText).toContain("EG – Eigennutzung");
 
     const paket = await inserat_paket_exportieren({
       einheit_id: 10,
@@ -180,18 +339,28 @@ describe("tauri.ts Demo-Fallback", () => {
       inseratstext: inseratText,
       medien_ids: sortierteIds,
     });
-    expect(paket.export_ordner).toContain("lindenstrasse-14_eg-links-3-zimmer_Inserat");
+    expect(paket.export_ordner).toContain("lindenstrasse-14_eg-eigennutzung_Inserat");
     expect(paket.exportierte_medien.some((p) => p.includes("01_titelbild.jpg"))).toBe(true);
     expect(paket.uebersprungene_medien).toBe(1);
     await medium_loeschen(titelFoto.id);
     await medium_loeschen(origGesperrt.id);
 
-    // Phase 2: Finanzierungen & Darlehen Demo-Fallback
+    // Phase 2: Finanzierungen & Darlehen Demo-Fallback (4 Beispiel-Darlehen)
     const darlehenListe = await darlehen_liste();
-    expect(darlehenListe.length).toBe(1);
+    expect(darlehenListe.length).toBe(4);
+    expect(darlehenListe[0].ursprungsbetrag_cent).toBe(32_000_000);
+    expect(darlehenListe[0].staende.length).toBeGreaterThanOrEqual(1);
+    expect(darlehenListe[1].zinsbindung_ende).toBe("2027-07-31");
+    expect(darlehenListe[2].zinssatz_bp).toBe(125);
+    expect(darlehenListe[2].rate_cent).toBe(28_438);
+    expect(darlehenListe[3].status).toBe("abgeloest");
+    expect(darlehenListe[3].restschuld_stichtag_cent).toBe(0);
+    expect(darlehenListe[3].zinsbindung_ende).toBeNull();
+
     const uebersicht = await finanzierungen_uebersicht(`${jahr}-06-01`, null);
     expect(uebersicht.gesamt_restschuld_cent).toBeGreaterThan(0);
-    expect(uebersicht.gesamt_restschuld_cent).toBeLessThan(19200000);
+    expect(uebersicht.gesamt_restschuld_cent).toBeLessThan(49_100_000);
+    expect(uebersicht.naechste_zinsbindung).toBe("2027-07-31");
     expect(uebersicht.verlauf.length).toBe(11);
 
     const neuDarlehen = await darlehen_speichern(null, {
@@ -229,12 +398,22 @@ describe("tauri.ts Demo-Fallback", () => {
     await darlehen_loeschen(neuDarlehen.id);
 
     // Phase 3: Zähler & Verbräuche Demo-Fallback
+    const zAlle = await zaehler_liste(null);
+    expect(zAlle.length).toBe(9);
     const zListe = await zaehler_liste(objekte[0].id);
-    expect(zListe.length).toBe(3);
+    expect(zListe.length).toBe(4);
     const verbrauch = await zaehler_verbrauch_uebersicht(objekte[0].id, jahr);
-    expect(verbrauch.zeilen.length).toBe(3);
+    expect(verbrauch.zeilen.length).toBe(4);
     expect(verbrauch.zeilen[0].verbrauch_aktuell_tausendstel).toBe(16500);
     expect(verbrauch.zeilen[0].verbrauch_vorjahr_tausendstel).toBe(58000);
+    const verbrauchAlle = await zaehler_verbrauch_uebersicht(null, jahr);
+    expect(
+      verbrauchAlle.zeilen.every(
+        (z) =>
+          (z.verbrauch_aktuell_tausendstel ?? 0) > 0 &&
+          (z.verbrauch_vorjahr_tausendstel ?? 0) > 0,
+      ),
+    ).toBe(true);
 
     const rueck = await zaehlerstand_speichern({
       zaehler_id: zListe[0].id,
@@ -326,6 +505,37 @@ describe("tauri.ts Demo-Fallback", () => {
     );
     expect(direktListe.length).toBe(1);
 
+    // NK-Abrechnungsstatus aus Beispielbestand + Vorjahres-Vollständigkeitsprüfung
+    const nkLindenVj = await nk_abrechnung_berechnen(
+      objekte[0].id,
+      `${jahr - 1}-01-01`,
+      `${jahr - 1}-12-31`,
+    );
+    expect(nkLindenVj.status.status).toBe("abgeschlossen");
+
+    const nkSonnenhangVj = await nk_abrechnung_berechnen(
+      objekte[1].id,
+      `${jahr - 1}-01-01`,
+      `${jahr - 1}-12-31`,
+    );
+    expect(nkSonnenhangVj.status.status).toBe("entwurf");
+
+    const nkAlpenweg = await nk_abrechnung_berechnen(
+      objekte[2].id,
+      `${jahr}-01-01`,
+      `${jahr}-12-31`,
+    );
+    expect(
+      nkAlpenweg.pruef_hinweise.some((h) =>
+        h.titel.includes("Gebäude- & Haftpflichtversicherung fehlt"),
+      ),
+    ).toBe(true);
+    expect(
+      nkAlpenweg.pruef_hinweise.some((h) =>
+        h.titel.includes("Grundsteuer unvollständig (2 von 4)"),
+      ),
+    ).toBe(true);
+
     const nkErg = await nk_abrechnung_berechnen(
       objekte[0].id,
       `${jahr}-01-01`,
@@ -350,5 +560,82 @@ describe("tauri.ts Demo-Fallback", () => {
       `${jahr}-12-31`,
     );
     expect(abschl2.erzeugte_buchungen).toBe(0);
+
+    // Dashboard-Aggregation (Workstream 2)
+    const dash = await dashboard_daten("2026-12-25");
+    expect(dash.aktuelles_jahr).toBe(2026);
+    expect(dash.monats_entwicklung_12m.length).toBe(12);
+    expect(dash.jahres_entwicklung.some((p) => p.jahr === jahr)).toBe(true);
+    expect(dash.objekt_ertraege.length).toBe(objekte.length);
+    expect(dash.instandhaltung_puffer_jahr_cent).toBeGreaterThan(0);
+    expect(dash.finanzierungen.anzahl_aktiv).toBe(3);
+    expect(
+      dash.finanzierungen.auslaufende_zinsbindungen.some(
+        (z) => z.datum === "2027-07-31" && z.monate_verbleibend <= 12,
+      ),
+    ).toBe(true);
+    expect(dash.abschluss_status.steuer_jahr).toBe(2026);
+    expect(dash.abschluss_status.nk_vorjahr).toBe(2025);
+    expect(dash.abschluss_status.nk_vorjahr_gesamt_objekte).toBe(4);
+    expect(dash.abschluss_status.nk_vorjahr_offen_anzahl).toBe(
+      jahr === 2026 ? 3 : 4,
+    );
+    expect(dash.freier_cashflow_monat_cent).toBe(
+      dash.soll_kaltmiete_monat_cent - dash.finanzierungen.monatliche_rate_cent,
+    );
+    expect(dash.instandhaltung_satz_cent_pro_qm).toBe(1000);
+
+    // Rücklagen-Konfiguration speichern, Validierung prüfen & Dashboard-Puffer nachführen
+    const aktuelleEinst = await einstellungen_laden();
+    await expect(
+      einstellungen_speichern({
+        ...aktuelleEinst,
+        instandhaltung_satz_cent_pro_qm: -50,
+      }),
+    ).rejects.toThrow();
+
+    const aktualisierteEinst = await einstellungen_speichern({
+      ...aktuelleEinst,
+      instandhaltung_ruecklage_aktiv: true,
+      instandhaltung_satz_cent_pro_qm: 1250,
+    });
+    expect(aktualisierteEinst.instandhaltung_ruecklage_aktiv).toBe(true);
+    expect(aktualisierteEinst.instandhaltung_satz_cent_pro_qm).toBe(1250);
+
+    const dashMitSatz = await dashboard_daten("2026-12-25");
+    expect(dashMitSatz.instandhaltung_satz_cent_pro_qm).toBe(1250);
+    expect(dashMitSatz.instandhaltung_puffer_jahr_cent).toBe(
+      Math.trunc((dashMitSatz.gesamt_flaeche_hundertstel_qm * 1250 + 50) / 100),
+    );
+    await einstellungen_speichern({
+      ...aktualisierteEinst,
+      instandhaltung_ruecklage_aktiv: false,
+      instandhaltung_satz_cent_pro_qm: 1000,
+    });
+
+    // Steuerberater-Koffer & Grundriss-Baustein-Engine (Workstreams 1 & 3)
+    const koffer = await anlage_v_koffer_exportieren(jahr, objekte[0].id);
+    expect(koffer).not.toBeNull();
+    expect(koffer!.ziel_pfad).toContain(String(jahr));
+
+    const grRes = await ki_grundriss_plan_erstellen({
+      medium_id: 1,
+      einheit_name: "EG links (3-Zimmer)",
+      flaeche_qm_text: "64,50 m²",
+    });
+    expect(grRes.plan.raeume.length).toBeGreaterThan(0);
+    expect(grRes.svg).toContain("<svg");
+
+    const reSvg = await grundriss_plan_rendern(grRes.plan);
+    expect(reSvg).toContain("<svg");
+
+    const gespeicherterGrundriss = await grundriss_als_inserat_speichern({
+      objekt_id: objekte[0].id,
+      einheit_id: null,
+      titel: "EG links Vektor-Grundriss",
+      png_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    });
+    expect(gespeicherterGrundriss.kategorie).toBe("grundriss_inserat");
+    expect(gespeicherterGrundriss.fuer_inserat).toBe(true);
   });
 });

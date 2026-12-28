@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   ArrowUpRight,
   CheckCircle2,
   ChevronDown,
@@ -13,20 +14,30 @@ import {
 } from "lucide-react";
 import type {
   AnlageVAuswertung,
+  AnlageVKofferErgebnis,
   AnlageVPosition,
   BelegDateiInhalt,
   Objekt,
 } from "../types/domain";
-import { formatCent, formatDatum, getHeuteIso } from "../lib/format";
+import {
+  formatCent,
+  formatDateigroesse,
+  formatDatum,
+  getHeuteIso,
+} from "../lib/format";
 import { buildAnlageVCsv } from "../lib/anlageVExport";
 import {
   anlage_v_berechnen,
+  anlage_v_koffer_exportieren,
   beleg_datei_lesen,
   csv_datei_exportieren,
   objekte_liste,
 } from "../lib/tauri";
 import { PdfPreview } from "./PdfPreview";
+import { ActionDropdown } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 interface AnlageVViewProps {
   embedded?: boolean;
@@ -64,8 +75,11 @@ export function AnlageVView({
   const [objekte, setObjekte] = useState<Objekt[]>([]);
   const [auswertung, setAuswertung] = useState<AnlageVAuswertung | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [exportInfo, setExportInfo] = useState<string | null>(null);
+  const [kofferErgebnis, setKofferErgebnis] =
+    useState<AnlageVKofferErgebnis | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
   const [expanded35a, setExpanded35a] = useState(false);
@@ -75,6 +89,8 @@ export function AnlageVView({
     null,
   );
   const [belegPreviewLoading, setBelegPreviewLoading] = useState(false);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
+  const showBelegPreviewLoading = useDelayedLoading(belegPreviewLoading, 150);
   const loadSeqRef = useRef(0);
   const belegSeqRef = useRef(0);
 
@@ -97,6 +113,7 @@ export function AnlageVView({
         if (seq !== loadSeqRef.current) return;
         setObjekte(objs);
         setAuswertung(erg);
+        setHasLoaded(true);
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         setError(
@@ -156,6 +173,7 @@ export function AnlageVView({
     setExportBusy(true);
     setError(null);
     setExportInfo(null);
+    setKofferErgebnis(null);
     try {
       const csvInhalt = buildAnlageVCsv(auswertung, objektLabel);
       const objektSlug =
@@ -178,6 +196,31 @@ export function AnlageVView({
         err instanceof Error
           ? err.message
           : "CSV-Export konnte nicht gespeichert werden.",
+      );
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  async function handleSteuerberaterZip() {
+    if (!auswertung || exportBusy) return;
+    setExportBusy(true);
+    setError(null);
+    setExportInfo(null);
+    setKofferErgebnis(null);
+    try {
+      const ergebnis = await anlage_v_koffer_exportieren(
+        auswertung.jahr,
+        objektId,
+      );
+      if (ergebnis) {
+        setKofferErgebnis(ergebnis);
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Steuerberater-ZIP konnte nicht erstellt werden.",
       );
     } finally {
       setExportBusy(false);
@@ -445,26 +488,40 @@ export function AnlageVView({
   );
 
   const exportAktionen = (
-    <div className="flex flex-wrap items-center gap-2.5 print:hidden">
-      <button
-        type="button"
-        onClick={() => void handleCsvExport()}
+    <div className="print:hidden">
+      <ActionDropdown
+        variant="primary"
+        label="Exportieren"
+        icon={<Download className="h-4 w-4" />}
         disabled={loading || !auswertung || exportBusy}
-        className="btn-secondary"
-      >
-        <Download className="h-4 w-4" />
-        CSV für Steuerberater
-      </button>
-
-      <button
-        type="button"
-        onClick={handlePrint}
-        disabled={loading || !auswertung}
-        className="btn-primary"
-      >
-        <Printer className="h-4 w-4" />
-        Drucken / PDF
-      </button>
+        items={[
+          {
+            id: "steuerberater-zip",
+            label: "Komplettpaket für Steuerberater (ZIP)",
+            description:
+              "CSV-Tabelle, Zusammenfassung & alle Belege nummeriert",
+            icon: <Archive className="h-4 w-4" />,
+            disabled: loading || !auswertung || exportBusy,
+            onSelect: () => void handleSteuerberaterZip(),
+          },
+          {
+            id: "drucken-pdf",
+            label: "Übersicht drucken / als PDF",
+            description: "Für eigene ELSTER-Eingabe oder Papierordner",
+            icon: <Printer className="h-4 w-4" />,
+            disabled: loading || !auswertung,
+            onSelect: handlePrint,
+          },
+          {
+            id: "buchungsliste-csv",
+            label: "Nur Buchungsliste (CSV)",
+            description: "Reine Tabelle für Excel / DATEV ohne Belege",
+            icon: <Download className="h-4 w-4" />,
+            disabled: loading || !auswertung || exportBusy,
+            onSelect: () => void handleCsvExport(),
+          },
+        ]}
+      />
     </div>
   );
 
@@ -473,12 +530,12 @@ export function AnlageVView({
   return (
     <div className="w-full space-y-5">
       {embedded ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem] print:hidden">
           {filterUndAktionen}
           {exportAktionen}
         </div>
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
           <div>
             <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
               Steuer (Anlage V)
@@ -522,10 +579,59 @@ export function AnlageVView({
         </div>
       )}
 
-      {loading && !auswertung ? (
-        <div className="py-12 text-sm text-[var(--text-muted)]">
-          Steuer-Auswertung wird berechnet …
+      {kofferErgebnis && (
+        <div className="surface-panel px-4 py-3 text-xs space-y-1.5 print:hidden">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 font-medium text-[var(--accent-text)]">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>
+                Steuerberater-ZIP erstellt (
+                <span className="tabular-nums">
+                  {kofferErgebnis.anzahl_belege}{" "}
+                  {kofferErgebnis.anzahl_belege === 1 ? "Beleg" : "Belege"}
+                </span>
+                ,{" "}
+                <span className="tabular-nums">
+                  {formatDateigroesse(kofferErgebnis.groesse_bytes)}
+                </span>
+                )
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setKofferErgebnis(null)}
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+              aria-label="Erfolgsmeldung schließen"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div className="font-mono break-all text-[var(--text-secondary)]">
+            {kofferErgebnis.ziel_pfad}
+          </div>
+          {kofferErgebnis.fehlende_belege.length > 0 && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/50 dark:text-amber-200 space-y-0.5">
+              <div className="font-semibold">
+                Hinweis: {kofferErgebnis.fehlende_belege.length}{" "}
+                {kofferErgebnis.fehlende_belege.length === 1
+                  ? "verknüpfte Belegdatei fehlt"
+                  : "verknüpfte Belegdateien fehlen"}{" "}
+                im Datenordner
+              </div>
+              <div className="font-mono break-all text-[11px]">
+                {kofferErgebnis.fehlende_belege.join(", ")}
+              </div>
+            </div>
+          )}
         </div>
+      )}
+
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="py-12 text-sm text-[var(--text-muted)]">
+            Steuer-Auswertung wird berechnet …
+          </div>
+        ) : null
       ) : auswertung ? (
         <>
           {/* Ruhige Visualisierung: Einnahmen vs. Werbungskosten & Kostenverteilung */}
@@ -719,74 +825,94 @@ export function AnlageVView({
                 <div className="surface-panel divide-y divide-[var(--border-hairline)]">
                   {auswertung.pruef_hinweise.map((h, idx) => {
                     const istWarnung = h.schweregrad === "warnung";
+                    const istVorjahrHinweis =
+                      h.kategorie === "vorjahr_fehlend" ||
+                      h.kategorie === "vorjahr_unvollstaendig";
+                    const zeigeBetrag =
+                      !istVorjahrHinweis || h.betrag_cent !== 0;
+
                     return (
                       <div
                         key={`${h.kategorie}:${h.buchung_id}:${idx}`}
-                        className="flex flex-wrap items-start justify-between gap-3 px-5 py-3"
+                        className="px-5 py-3"
                       >
-                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                          {istWarnung ? (
-                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                          ) : (
-                            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                          )}
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                              <span>{h.titel}</span>
-                              <span className="font-normal text-[var(--text-muted)]">
-                                · {h.objekt_bezeichnung}
-                              </span>
-                              {h.datum && (
-                                <span className="font-normal text-[var(--text-muted)] tabular-nums">
-                                  · {formatDatum(h.datum)}
+                        <ListCardHeader
+                          stackBelow="lg"
+                          actions={
+                            <>
+                              {zeigeBetrag && (
+                                <span className="text-xs font-semibold text-[var(--text-primary)] tabular-nums mr-1">
+                                  {formatCent(h.betrag_cent)}
                                 </span>
                               )}
+                              {h.beleg_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openOriginalBeleg(h.beleg_id!)}
+                                  className="btn-ghost py-1 px-2 text-xs print:hidden"
+                                >
+                                  <Eye className="h-3.5 w-3.5" />
+                                  Beleg
+                                </button>
+                              )}
+                              {h.kategorie === "zinsabgleich" ? (
+                                onOpenFinanzierungen && (
+                                  <button
+                                    type="button"
+                                    onClick={onOpenFinanzierungen}
+                                    className="btn-ghost py-1 px-2.5 text-xs print:hidden"
+                                  >
+                                    Zu Finanzierungen
+                                    <ArrowUpRight className="h-3.5 w-3.5" />
+                                  </button>
+                                )
+                              ) : (
+                                h.buchung_id > 0 &&
+                                onOpenBuchung && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenBuchung(h.buchung_id)}
+                                    className="btn-ghost py-1 px-2.5 text-xs print:hidden"
+                                  >
+                                    Zur Buchung
+                                    <ArrowUpRight className="h-3.5 w-3.5" />
+                                  </button>
+                                )
+                              )}
+                            </>
+                          }
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            {istWarnung ? (
+                              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            ) : (
+                              <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                            )}
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                                <span>{h.titel}</span>
+                                {istVorjahrHinweis && (
+                                  <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                                    Vorjahresvergleich
+                                  </span>
+                                )}
+                                {h.objekt_bezeichnung && (
+                                  <span className="font-normal text-[var(--text-muted)]">
+                                    · {h.objekt_bezeichnung}
+                                  </span>
+                                )}
+                                {h.datum && (
+                                  <span className="font-normal text-[var(--text-muted)] tabular-nums">
+                                    · {formatDatum(h.datum)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[var(--text-secondary)]">
+                                {h.beschreibung}
+                              </p>
                             </div>
-                            <p className="text-xs text-[var(--text-secondary)]">
-                              {h.beschreibung}
-                            </p>
                           </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-xs font-semibold text-[var(--text-primary)] tabular-nums mr-1">
-                            {formatCent(h.betrag_cent)}
-                          </span>
-                          {h.beleg_id && (
-                            <button
-                              type="button"
-                              onClick={() => void openOriginalBeleg(h.beleg_id!)}
-                              className="btn-ghost py-1 px-2 text-xs print:hidden"
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                              Beleg
-                            </button>
-                          )}
-                          {h.kategorie === "zinsabgleich" ? (
-                            onOpenFinanzierungen && (
-                              <button
-                                type="button"
-                                onClick={onOpenFinanzierungen}
-                                className="btn-secondary py-1 px-2.5 text-xs print:hidden"
-                              >
-                                Zu Finanzierungen
-                                <ArrowUpRight className="h-3.5 w-3.5" />
-                              </button>
-                            )
-                          ) : (
-                            h.buchung_id > 0 &&
-                            onOpenBuchung && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenBuchung(h.buchung_id)}
-                                className="btn-secondary py-1 px-2.5 text-xs print:hidden"
-                              >
-                                Zur Buchung
-                                <ArrowUpRight className="h-3.5 w-3.5" />
-                              </button>
-                            )
-                          )}
-                        </div>
+                        </ListCardHeader>
                       </div>
                     );
                   })}
@@ -1093,15 +1219,15 @@ export function AnlageVView({
             </div>
             <div className="p-4 flex-1 overflow-auto">
               {belegPreviewLoading ? (
-                <div className="py-16 text-center text-sm text-[var(--text-muted)]">
-                  Beleg wird geladen …
+                <div className="h-[38rem] flex items-center justify-center text-sm text-[var(--text-muted)]">
+                  {showBelegPreviewLoading ? "Beleg wird geladen …" : null}
                 </div>
               ) : belegPreview ? (
                 <PdfPreview
                   base64Daten={belegPreview.base64_daten}
                   mimeType={belegPreview.mime_type}
                   dateiname={belegPreview.dateiname}
-                  className="h-[620px]"
+                  className="h-[38rem]"
                 />
               ) : null}
             </div>

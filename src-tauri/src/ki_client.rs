@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
@@ -8,9 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::State;
 
+use crate::beleg_archiv::normalisiere_ascii_slug;
 use crate::db::AppState;
 use crate::error::{AppError, AppResult};
+use crate::grundriss_renderer::{
+    rendere_grundriss_svg, validiere_grundriss_plan, GrundrissPlan, GrundrissRenderErgebnis,
+};
 use crate::kostenarten::ist_gueltige_kostenart;
+use crate::medien::{aufloesen_sicherer_medien_pfad, medium_hinzufuegen_db, medium_lesen};
+use crate::models::{Medium, MediumHinzufuegenInput};
 use crate::settings::api_schluessel_lesen;
 
 // ============================================================================
@@ -55,6 +62,31 @@ pub struct KiVertragVorschlag {
     pub nk_vorauszahlung_cent: Option<i64>,
     pub kaution_soll_cent: Option<i64>,
     pub hinweis: Option<String>,
+}
+
+/// Anfrage zur Erstellung/Nachbesserung eines strukturierten Grundriss-Bauplans.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KiGrundrissPlanInput {
+    pub medium_id: i64,
+    pub einheit_name: String,
+    #[serde(default)]
+    pub flaeche_qm_text: Option<String>,
+    #[serde(default)]
+    pub korrektur_hinweis: Option<String>,
+    #[serde(default)]
+    pub vorheriger_plan_json: Option<String>,
+    #[serde(default)]
+    pub seiten_bilder_base64: Option<Vec<String>>,
+}
+
+/// Speichert den im Frontend gerenderten Grundriss (PNG) als Inserats-Medium.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrundrissInseratSpeichernInput {
+    pub objekt_id: i64,
+    #[serde(default)]
+    pub einheit_id: Option<i64>,
+    pub titel: String,
+    pub png_base64: String,
 }
 
 // ============================================================================
@@ -132,6 +164,63 @@ Verbindliche Regeln:
   "inseratstext": "Der sachliche Inseratstext..."
 }"#;
 
+const GRUNDRISS_SYSTEM_PROMPT: &str = r#"Du bist ein präziser Architektur-Assistent für Wohnungs-Grundrisse.
+Analysiere den vorgelegten Grundriss (Bild oder PDF) und überführe ihn in ein strukturiertes Baustein-JSON (`GrundrissPlan`).
+Gib NIEMALS SVG, HTML oder Freitext aus — antworte AUSSCHLIESSLICH mit einem gültigen JSON-Objekt exakt nach folgendem Schema:
+
+{
+  "titel": "z. B. Wohnung EG links",
+  "untertitel": "z. B. 2-Zimmer-Wohnung mit Balkon" oder null,
+  "gesamtflaeche_hundertstel_qm": 6450 oder null,
+  "nordpfeil_grad": 0 oder null,
+  "raeume": [
+    {
+      "name": "Wohnen",
+      "kategorie": "wohnen",
+      "polygon_cm": [[0, 0], [480, 0], [480, 460], [0, 460]],
+      "flaeche_hundertstel_qm": 2208 oder null,
+      "label_pos_cm": [240, 230] oder null
+    }
+  ],
+  "waende": [
+    { "x1_cm": 0, "y1_cm": 0, "x2_cm": 480, "y2_cm": 0, "typ": "aussen" }
+  ],
+  "oeffnungen": [
+    {
+      "typ": "tuer",
+      "x1_cm": 480,
+      "y1_cm": 320,
+      "x2_cm": 480,
+      "y2_cm": 410,
+      "anschlag": "links",
+      "oeffnungsseite": "negativ"
+    }
+  ],
+  "symbole": [
+    {
+      "typ": "wc",
+      "x_cm": 510,
+      "y_cm": 680,
+      "breite_cm": 40,
+      "tiefe_cm": 60,
+      "rotation_grad": 0
+    }
+  ]
+}
+
+Verbindliche Geometrie- & Typ-Regeln:
+1. Alle Koordinaten und Abmessungen sind GANZZAHLEN in Zentimetern (cm, 1 m = 100 cm, KEINE Dezimalzahlen/Floats!).
+2. Alle Flächen sind GANZZAHLEN in Hundertstel-m² (z. B. 22,08 m² = 2208, KEINE Floats!) oder null.
+3. Erlaubte Werte für `raeume[].kategorie`: "wohnen", "schlafen", "kueche", "bad", "flur", "balkon", "abstell", "sonstiges". Jeder Raum braucht mindestens 3 Polygon-Punkte.
+4. Erlaubte Werte für `waende[].typ`: "aussen", "innen", "bruestung". Wände sollen sauber aneinanderschließen und die Raum-Polygone umschließen.
+5. Erlaubte Werte für `oeffnungen[].typ`: "tuer", "doppeltuer", "schiebetuer", "fenster", "bodentiefes_fenster", "durchgang".
+   - `anschlag`: "links" | "rechts" | null (Position des Türscharniers).
+   - `oeffnungsseite`: "positiv" | "negativ" | null (bei horizontaler Wand: positiv = +y, negativ = -y; bei vertikaler Wand: positiv = +x, negativ = -x).
+6. Erlaubte Werte für `symbole[].typ`: "wc", "waschbecken", "dusche", "badewanne", "herd", "spuele", "kuehlschrank", "waschmaschine", "treppe", "heizkoerper".
+   - `x_cm`, `y_cm` ist die linke obere Ecke der Symbol-Box (`breite_cm` × `tiefe_cm` > 0) vor Drehung um deren Mittelpunkt.
+   - `rotation_grad` MUSS exakt 0, 90, 180 oder 270 sein.
+7. Falls ein vorheriger Plan und ein Korrekturhinweis übergeben werden, passe gezielt nur die gewünschten Stellen an und behalte den restlichen Grundriss konsistent bei."#;
+
 // ============================================================================
 // Schlüsselbund & JSON-Bereinigung / Validierung
 // ============================================================================
@@ -150,21 +239,28 @@ where
     }
 }
 
-/// Entfernt optionale Markdown-Codefences (` ```json ... ``` `) oder Begleittext um ein JSON-Objekt.
+/// Maximale Dateigröße für die KI-Auslesung (25 MiB).
+pub const MAX_KI_DATEI_BYTES: u64 = 25 * 1024 * 1024;
+/// Maximales Base64-Gesamtvolumen für gerenderte Seitenbilder (~25 MiB Rohdaten).
+pub const MAX_KI_SEITENBILDER_BASE64_BYTES: usize = 35 * 1024 * 1024;
+
+/// Entfernt optionale Markdown-Codefences (` ```json ... ``` ` — auch nach einleitendem Fließtext!)
+/// oder Begleittext um ein JSON-Objekt.
 pub fn bereinige_json_antwort(roh: &str) -> &str {
     let mut s = roh.trim();
 
-    if let Some(rest) = s.strip_prefix("```") {
-        // Sprachbezeichnung wie `json` bis zum ersten Zeilenumbruch überspringen
-        if let Some(nl) = rest.find('\n') {
-            s = &rest[nl + 1..];
+    if let Some(fence_start) = s.find("```") {
+        let nach_open = &s[fence_start + 3..];
+        let inhalt_start = match (nach_open.find('\n'), nach_open.find('{')) {
+            (Some(nl), Some(brace)) if nl < brace => &nach_open[nl + 1..],
+            (Some(nl), None) => &nach_open[nl + 1..],
+            _ => nach_open,
+        };
+        if let Some(fence_ende) = inhalt_start.find("```") {
+            s = inhalt_start[..fence_ende].trim();
         } else {
-            s = rest;
+            s = inhalt_start.trim();
         }
-        if let Some(ende) = s.rfind("```") {
-            s = &s[..ende];
-        }
-        s = s.trim();
     }
 
     if let (Some(start), Some(ende)) = (s.find('{'), s.rfind('}')) {
@@ -289,19 +385,48 @@ pub fn parse_und_validiere_beleg_json(roh: &str) -> AppResult<KiBelegVorschlag> 
 
     let rechnungsdatum = opt_datum_feld(obj, "rechnungsdatum", &mut hinweise)?;
     let leistungszeitraum_von = opt_datum_feld(obj, "leistungszeitraum_von", &mut hinweise)?;
-    let leistungszeitraum_bis = opt_datum_feld(obj, "leistungszeitraum_bis", &mut hinweise)?;
+    let mut leistungszeitraum_bis = opt_datum_feld(obj, "leistungszeitraum_bis", &mut hinweise)?;
+    if let (Some(ref von), Some(ref bis)) = (&leistungszeitraum_von, &leistungszeitraum_bis) {
+        if bis < von {
+            hinweise.push(
+                "Leistungszeitraum-Ende lag vor dem Beginn und wurde verworfen — bitte manuell prüfen."
+                    .into(),
+            );
+            leistungszeitraum_bis = None;
+        }
+    }
 
     let betrag_brutto_cent = pflicht_i64_feld(obj, "betrag_brutto_cent")?;
     if betrag_brutto_cent == 0 {
         hinweise.push("Erkannter Gesamtbetrag ist 0,00 € — bitte Betrag prüfen.".into());
     }
 
-    let lohnanteil_35a_cent = opt_i64_feld(obj, "lohnanteil_35a_cent")?.unwrap_or(0);
-    if lohnanteil_35a_cent < 0 {
+    let roh_lohnanteil_35a_cent = opt_i64_feld(obj, "lohnanteil_35a_cent")?.unwrap_or(0);
+    if roh_lohnanteil_35a_cent < 0 {
         return Err(AppError::KiFehler(
             "Feld 'lohnanteil_35a_cent' darf nicht negativ sein.".into(),
         ));
     }
+    let lohnanteil_35a_cent = if betrag_brutto_cent >= 0 {
+        if roh_lohnanteil_35a_cent > 0 {
+            hinweise.push(
+                "Bei Gutschriften/Einnahmen ist kein § 35a-Lohnanteil ansetzbar (auf 0,00 € gesetzt)."
+                    .into(),
+            );
+        }
+        0
+    } else {
+        let max_lohn = betrag_brutto_cent.saturating_neg();
+        if roh_lohnanteil_35a_cent > max_lohn {
+            hinweise.push(
+                "§ 35a-Lohnanteil überstieg den Rechnungsbetrag und wurde auf den Gesamtbetrag begrenzt — bitte prüfen."
+                    .into(),
+            );
+            max_lohn
+        } else {
+            roh_lohnanteil_35a_cent
+        }
+    };
 
     let kostenart_roh = opt_string_feld(obj, "kostenart")?;
     let kostenart = match kostenart_roh {
@@ -358,7 +483,16 @@ pub fn parse_und_validiere_vertrag_json(roh: &str) -> AppResult<KiVertragVorschl
     let kontaktdaten = opt_string_feld(obj, "kontaktdaten")?;
     let mieter_iban = normalisiere_iban_opt(opt_string_feld(obj, "mieter_iban")?);
     let vertragsbeginn = opt_datum_feld(obj, "vertragsbeginn", &mut hinweise)?;
-    let vertragsende = opt_datum_feld(obj, "vertragsende", &mut hinweise)?;
+    let mut vertragsende = opt_datum_feld(obj, "vertragsende", &mut hinweise)?;
+    if let (Some(ref beginn), Some(ref ende)) = (&vertragsbeginn, &vertragsende) {
+        if ende < beginn {
+            hinweise.push(
+                "Vertragsende lag vor dem Vertragsbeginn und wurde verworfen — bitte manuell prüfen."
+                    .into(),
+            );
+            vertragsende = None;
+        }
+    }
 
     let kaltmiete_cent = opt_i64_feld(obj, "kaltmiete_cent")?;
     let nk_vorauszahlung_cent = opt_i64_feld(obj, "nk_vorauszahlung_cent")?;
@@ -408,6 +542,15 @@ pub fn parse_und_validiere_inserat_json(roh: &str) -> AppResult<String> {
     opt_string_feld(obj, "inseratstext")?.ok_or_else(|| {
         AppError::KiFehler("Pflichtfeld 'inseratstext' fehlt oder ist leer in der KI-Antwort.".into())
     })
+}
+
+/// Parst und validiert ein `GrundrissPlan`-JSON aus der KI-Antwort.
+pub fn parse_und_validiere_grundriss_json(roh: &str) -> AppResult<GrundrissPlan> {
+    let sauber = bereinige_json_antwort(roh);
+    let plan: GrundrissPlan = serde_json::from_str(sauber)
+        .map_err(|e| AppError::KiFehler(format!("Ungültiges Grundriss-JSON: {}", e)))?;
+    validiere_grundriss_plan(&plan)?;
+    Ok(plan)
 }
 
 // ============================================================================
@@ -494,9 +637,18 @@ pub fn baue_user_content(input: &KiDateiInput, anweisung: &str) -> AppResult<Vec
 
     let mut bild_urls: Vec<String> = Vec::new();
     if let Some(ref bilder) = input.seiten_bilder_base64 {
+        let mut gesamt_b64_bytes: usize = 0;
         for b in bilder {
-            if !b.trim().is_empty() {
-                bild_urls.push(als_data_url(b));
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                gesamt_b64_bytes = gesamt_b64_bytes.saturating_add(trimmed.len());
+                if gesamt_b64_bytes > MAX_KI_SEITENBILDER_BASE64_BYTES {
+                    return Err(AppError::Validierung(
+                        "Die übergebenen Seitenbilder überschreiten das maximale Datenvolumen von 25 MB."
+                            .into(),
+                    ));
+                }
+                bild_urls.push(als_data_url(trimmed));
             }
         }
     }
@@ -508,6 +660,18 @@ pub fn baue_user_content(input: &KiDateiInput, anweisung: &str) -> AppResult<Vec
             let trimmed_pfad = pfad_str.trim();
             if !trimmed_pfad.is_empty() {
                 let pfad = Path::new(trimmed_pfad);
+                let meta = fs::metadata(pfad)?;
+                if !meta.is_file() {
+                    return Err(AppError::Validierung(
+                        "Der angegebene Dateipfad verweist auf keine reguläre Datei.".into(),
+                    ));
+                }
+                if meta.len() > MAX_KI_DATEI_BYTES {
+                    return Err(AppError::Validierung(
+                        "Die Datei überschreitet die maximale Größe von 25 MB für die KI-Auslesung."
+                            .into(),
+                    ));
+                }
                 let bytes = fs::read(pfad)?;
                 if let Some(mime) = mime_fuer_bild_pfad(pfad) {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -597,37 +761,60 @@ pub fn validiere_ki_base_url(base_url: &str) -> AppResult<String> {
         ));
     }
 
-    let lower = sauber.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("https://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        if authority.is_empty() {
-            return Err(AppError::Validierung(
-                "Ungültige HTTPS-URL für den KI-Endpunkt.".into(),
-            ));
-        }
-        return Ok(sauber.to_string());
-    }
+    let parsed = reqwest::Url::parse(sauber).map_err(|_| {
+        AppError::Validierung("Ungültige URL für den KI-Endpunkt.".into())
+    })?;
 
-    if let Some(rest) = lower.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let ist_lokal = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
-            after_bracket.is_empty() || after_bracket.starts_with(':')
-        } else {
-            let host = authority.split(':').next().unwrap_or("");
-            host == "localhost" || host == "127.0.0.1"
-        };
-        if ist_lokal {
-            return Ok(sauber.to_string());
-        }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AppError::Validierung(
-            "Unverschlüsseltes http:// ist für den KI-Endpunkt nur lokal (localhost / 127.0.0.1) erlaubt. Bitte https:// verwenden."
-                .into(),
+            "Zugangsdaten (Benutzername/Passwort) in der KI-Basis-URL sind nicht erlaubt.".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::Validierung(
+            "Query-Parameter oder Fragmente sind in der KI-Basis-URL nicht erlaubt.".into(),
         ));
     }
 
-    Err(AppError::Validierung(
-        "Die KI-Basis-URL muss mit https:// (oder lokal http://localhost) beginnen.".into(),
-    ))
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| AppError::Validierung("Ungültiger Host in der KI-Basis-URL.".into()))?;
+
+    match parsed.scheme() {
+        "https" => Ok(parsed.as_str().trim_end_matches('/').to_string()),
+        "http" => {
+            if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+                Ok(parsed.as_str().trim_end_matches('/').to_string())
+            } else {
+                Err(AppError::Validierung(
+                    "Unverschlüsseltes http:// ist für den KI-Endpunkt nur lokal (localhost / 127.0.0.1 / [::1]) erlaubt. Bitte https:// verwenden."
+                        .into(),
+                ))
+            }
+        }
+        _ => Err(AppError::Validierung(
+            "Die KI-Basis-URL muss mit https:// (oder lokal http://localhost) beginnen.".into(),
+        )),
+    }
+}
+
+fn ki_http_client() -> AppResult<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let init = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    match init {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(AppError::Intern(format!(
+            "HTTP-Client konnte nicht initialisiert werden: {}",
+            msg
+        ))),
+    }
 }
 
 async fn sende_chat_completion(
@@ -656,9 +843,7 @@ async fn sende_chat_completion(
         ]
     });
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = ki_http_client()?;
 
     let resp = client
         .post(&url)
@@ -803,6 +988,121 @@ pub async fn ki_inseratstext_formulieren(
     .await?;
 
     parse_und_validiere_inserat_json(&antwort)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ki_grundriss_plan_erstellen(
+    state: State<'_, AppState>,
+    input: KiGrundrissPlanInput,
+) -> AppResult<GrundrissRenderErgebnis> {
+    let api_key = api_schluessel_pruefen_mit(api_schluessel_lesen)?;
+    let ki_konfig = state.einstellungen_kopie()?.ki_konfiguration;
+
+    let medium = state.with_conn(|conn| medium_lesen(conn, input.medium_id))?;
+    let datenordner = state.datenordner()?;
+    let voll_pfad = aufloesen_sicherer_medien_pfad(&datenordner, &medium.datei_relativ)?;
+
+    let hat_seiten_bilder = input
+        .seiten_bilder_base64
+        .as_ref()
+        .map(|bilder| bilder.iter().any(|b| !b.trim().is_empty()))
+        .unwrap_or(false);
+
+    let datei_input = KiDateiInput {
+        datei_pfad: if hat_seiten_bilder {
+            None
+        } else {
+            Some(voll_pfad.to_string_lossy().to_string())
+        },
+        seiten_bilder_base64: if hat_seiten_bilder {
+            input.seiten_bilder_base64.clone()
+        } else {
+            None
+        },
+        pdf_text: None,
+    };
+
+    let mut anweisung = format!(
+        "Erstelle für die Einheit '{}' einen präzisen strukturierten Grundriss-Bauplan im geforderten JSON-Format.",
+        input.einheit_name.trim()
+    );
+    if let Some(ref flaeche) = input.flaeche_qm_text {
+        let f = flaeche.trim();
+        if !f.is_empty() {
+            anweisung.push_str(&format!("\nBekannte Wohnfläche laut Stammdaten: ca. {}.", f));
+        }
+    }
+    if let Some(ref vorher) = input.vorheriger_plan_json {
+        let v = vorher.trim();
+        if !v.is_empty() {
+            anweisung.push_str("\n\nVorheriger Grundriss-Bauplan (JSON):\n");
+            anweisung.push_str(v);
+        }
+    }
+    if let Some(ref korrektur) = input.korrektur_hinweis {
+        let k = korrektur.trim();
+        if !k.is_empty() {
+            anweisung.push_str(&format!("\n\nKorrekturwunsch des Vermieters:\n{}", k));
+        }
+    }
+
+    let user_content = baue_user_content(&datei_input, &anweisung)?;
+    let antwort = sende_chat_completion(
+        &ki_konfig.base_url,
+        &ki_konfig.modell,
+        &api_key,
+        GRUNDRISS_SYSTEM_PROMPT,
+        user_content,
+    )
+    .await?;
+
+    let plan = parse_und_validiere_grundriss_json(&antwort)?;
+    let svg = rendere_grundriss_svg(&plan);
+    Ok(GrundrissRenderErgebnis { plan, svg })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn grundriss_plan_rendern(plan: GrundrissPlan) -> AppResult<String> {
+    validiere_grundriss_plan(&plan)?;
+    Ok(rendere_grundriss_svg(&plan))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn grundriss_als_inserat_speichern(
+    state: State<'_, AppState>,
+    input: GrundrissInseratSpeichernInput,
+) -> AppResult<Medium> {
+    let titel = input.titel.trim();
+    if titel.is_empty() {
+        return Err(AppError::Validierung(
+            "Der Titel für das Grundriss-Inserat darf nicht leer sein.".into(),
+        ));
+    }
+    if input.png_base64.trim().is_empty() {
+        return Err(AppError::Validierung(
+            "Die PNG-Bilddaten des Grundrisses dürfen nicht leer sein.".into(),
+        ));
+    }
+
+    let slug = normalisiere_ascii_slug(titel);
+    let med_input = MediumHinzufuegenInput {
+        objekt_id: Some(input.objekt_id),
+        einheit_id: input.einheit_id,
+        vertrag_id: None,
+        darlehen_id: None,
+        kategorie: "grundriss_inserat".to_string(),
+        titel: Some(titel.to_string()),
+        fuer_inserat: Some(true),
+        ist_titelbild: Some(false),
+        gueltig_bis: None,
+        quell_pfad: None,
+        datei_base64: Some(input.png_base64),
+        original_dateiname: format!("{}.png", slug),
+        mime_type: Some("image/png".to_string()),
+    };
+
+    let datenordner = state.datenordner()?;
+    state.with_conn_mut(|conn| medium_hinzufuegen_db(conn, &datenordner, &med_input))
 }
 
 // ============================================================================
@@ -990,6 +1290,63 @@ mod tests {
         assert!(validiere_ki_base_url("http://api.openai.com/v1").is_err());
         assert!(validiere_ki_base_url("http://localhost.evil.com/v1").is_err());
         assert!(validiere_ki_base_url("ftp://example.com").is_err());
+        // Security-Regression: Userinfo-Bypass (http://localhost:80@evil.com/v1) sowie Query/Fragment ablehnen!
+        assert!(validiere_ki_base_url("http://localhost:80@evil.com/v1").is_err());
+        assert!(validiere_ki_base_url("http://127.0.0.1@evil.com/v1").is_err());
+        assert!(validiere_ki_base_url("https://user:pass@api.openai.com/v1").is_err());
+        assert!(validiere_ki_base_url("https://api.openai.com/v1?leak=1").is_err());
+        assert!(validiere_ki_base_url("https://api.openai.com/v1#frag").is_err());
+    }
+
+    #[test]
+    fn ki_sicherheitsgrenzen_userinfo_klammertext_und_35a_zeitraum_regeln() {
+        // Prosa mit geschweiften Klammern VOR ```json ... ``` darf JSON-Extraktion nicht stören
+        let antwort_mit_prosa_klammern = r#"Hinweis {1} zur Rechnung:
+```json
+{
+  "aussteller": "Handwerker",
+  "rechnungsdatum": "2026-04-10",
+  "leistungszeitraum_von": "2026-05-01",
+  "leistungszeitraum_bis": "2026-04-01",
+  "betrag_brutto_cent": -10000,
+  "lohnanteil_35a_cent": 25000,
+  "kostenart": "instandhaltung",
+  "iban": null,
+  "verwendungszweck": null,
+  "hinweis": null
+}
+```"#;
+        let beleg = parse_und_validiere_beleg_json(antwort_mit_prosa_klammern).unwrap();
+        assert_eq!(beleg.aussteller, "Handwerker");
+        assert_eq!(beleg.lohnanteil_35a_cent, 10_000); // auf |betrag_brutto_cent| begrenzt!
+        assert_eq!(beleg.leistungszeitraum_bis, None); // rückläufiges Ende verworfen!
+        assert!(beleg.hinweis.is_some());
+
+        // Gutschrift erzwingt lohnanteil_35a_cent == 0
+        let gutschrift_35a = r#"{
+          "aussteller": "Stadtwerke",
+          "rechnungsdatum": "2026-04-10",
+          "leistungszeitraum_von": null,
+          "leistungszeitraum_bis": null,
+          "betrag_brutto_cent": 5000,
+          "lohnanteil_35a_cent": 1200,
+          "kostenart": "wasser_abwasser",
+          "iban": null,
+          "verwendungszweck": null,
+          "hinweis": null
+        }"#;
+        let gs = parse_und_validiere_beleg_json(gutschrift_35a).unwrap();
+        assert_eq!(gs.lohnanteil_35a_cent, 0);
+
+        // Vertrag mit vertragsende < vertragsbeginn verwirft ungültiges Ende
+        let vertrag_inv = r#"{
+          "mietername": "Max",
+          "vertragsbeginn": "2026-06-01",
+          "vertragsende": "2026-05-01",
+          "kaltmiete_cent": 70000
+        }"#;
+        let v = parse_und_validiere_vertrag_json(vertrag_inv).unwrap();
+        assert_eq!(v.vertragsende, None);
     }
 
     #[test]
@@ -1016,6 +1373,73 @@ mod tests {
         assert!(matches!(
             parse_und_validiere_inserat_json(r#"{"text": "falscher key"}"#),
             Err(AppError::KiFehler(_))
+        ));
+    }
+
+    #[test]
+    fn grundriss_json_validierung_mit_fences_und_fehlerfaellen() {
+        let antwort = r#"Hier ist der Bauplan:
+```json
+{
+  "titel": "EG links",
+  "untertitel": "2 Zimmer",
+  "gesamtflaeche_hundertstel_qm": 5400,
+  "nordpfeil_grad": 0,
+  "raeume": [
+    {
+      "name": "Wohnen",
+      "kategorie": "wohnen",
+      "polygon_cm": [[0, 0], [500, 0], [500, 400], [0, 400]],
+      "flaeche_hundertstel_qm": 2000
+    }
+  ],
+  "waende": [
+    { "x1_cm": 0, "y1_cm": 0, "x2_cm": 500, "y2_cm": 0, "typ": "aussen" }
+  ],
+  "oeffnungen": [
+    { "typ": "fenster", "x1_cm": 120, "y1_cm": 0, "x2_cm": 320, "y2_cm": 0 }
+  ],
+  "symbole": [
+    { "typ": "heizkoerper", "x_cm": 140, "y_cm": 10, "breite_cm": 120, "tiefe_cm": 15, "rotation_grad": 0 }
+  ]
+}
+```"#;
+        let plan = parse_und_validiere_grundriss_json(antwort).unwrap();
+        assert_eq!(plan.titel, "EG links");
+        assert_eq!(plan.raeume.len(), 1);
+        assert_eq!(plan.symbole[0].rotation_grad, 0);
+
+        // Floats bei Integer-Koordinaten müssen abgelehnt werden
+        let mit_float = r#"{
+          "titel": "EG links",
+          "raeume": [{ "name": "Wohnen", "kategorie": "wohnen", "polygon_cm": [[0.5, 0], [500, 0], [500, 400]] }],
+          "waende": [], "oeffnungen": [], "symbole": []
+        }"#;
+        assert!(matches!(
+            parse_und_validiere_grundriss_json(mit_float),
+            Err(AppError::KiFehler(_))
+        ));
+
+        // Ungültige Rotation wird bei Validierung abgelehnt
+        let bad_rot = r#"{
+          "titel": "EG links",
+          "raeume": [{ "name": "Wohnen", "kategorie": "wohnen", "polygon_cm": [[0, 0], [500, 0], [500, 400]] }],
+          "waende": [], "oeffnungen": [],
+          "symbole": [{ "typ": "wc", "x_cm": 20, "y_cm": 20, "breite_cm": 40, "tiefe_cm": 60, "rotation_grad": 45 }]
+        }"#;
+        assert!(matches!(
+            parse_und_validiere_grundriss_json(bad_rot),
+            Err(AppError::Validierung(_))
+        ));
+
+        // Leere Raumliste wird abgelehnt
+        let ohne_raeume = r#"{
+          "titel": "EG links",
+          "raeume": [], "waende": [], "oeffnungen": [], "symbole": []
+        }"#;
+        assert!(matches!(
+            parse_und_validiere_grundriss_json(ohne_raeume),
+            Err(AppError::Validierung(_))
         ));
     }
 }

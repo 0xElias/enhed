@@ -1,3 +1,4 @@
+import { useFocusTarget } from "../hooks/useFocusTarget";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
@@ -43,7 +44,14 @@ import {
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { MedienAkte } from "./MedienAkte";
+import { SegmentedControl } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
+import {
+  computeTickStep,
+  ResponsiveChartContainer,
+} from "./ui/ResponsiveChart";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 const TYP_LABEL: Record<DarlehenTyp, string> = {
   annuitaet: "Annuität",
@@ -51,6 +59,118 @@ const TYP_LABEL: Record<DarlehenTyp, string> = {
   bauspar: "Bauspar",
   privat: "Privat",
 };
+
+function RestschuldVerlauf({ daten }: { daten: FinanzierungenUebersicht }) {
+  const [auswahl, setAuswahl] = useState<string>();
+  const [vorschau, setVorschau] = useState<string>();
+  // Der Demo-Verlauf enthält nur Jahresenden. Den Stichtag genau einmal ergänzen.
+  const start = {
+    datum: daten.stichtag,
+    jahr: Number(daten.stichtag.slice(0, 4)),
+    gesamt_restschuld_cent: daten.gesamt_restschuld_cent,
+  };
+  const punkte = [start, ...daten.verlauf.filter((p) => p.datum > start.datum)];
+  const ende = punkte[punkte.length - 1];
+  const aktiv = punkte.find((p) => p.datum === (vorschau ?? auswahl)) ?? start;
+  const fristen = daten.darlehen.flatMap(({ darlehen: d }) => {
+    const datum = d.zinsbindung_ende;
+    return datum && d.status === "aktiv" && datum >= start.datum && datum <= ende.datum
+      ? [{ datum, id: d.id, name: d.bezeichnung }] : [];
+  }).sort((a, b) => a.datum.localeCompare(b.datum));
+  const max = Math.max(...punkte.map((p) => p.gesamt_restschuld_cent));
+  if (max === 0) return null;
+
+  return (
+    <section aria-label="Restschuld im Zeitverlauf" className="surface-panel min-w-0 space-y-3 p-4 tabular-nums">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="section-heading">Restschuld · Prognose bis {ende.jahr}</h2>
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <select className="input-field w-auto" aria-label="Restschuld am Stichtag oder Jahresende"
+            value={aktiv.datum} onChange={(e) => setAuswahl(e.target.value)}>
+            {punkte.map((p) => (
+              <option key={p.datum} value={p.datum}>
+                {p === start ? "Stand " : "Prognose "}{formatDatum(p.datum)}
+              </option>
+            ))}
+          </select>
+          <output className="text-base font-bold text-[var(--accent-text)]" aria-live={vorschau ? "off" : "polite"}>
+            {formatCent(aktiv.gesamt_restschuld_cent)}
+          </output>
+        </div>
+      </div>
+      <ResponsiveChartContainer className="h-48" onMouseLeave={() => setVorschau(undefined)}>
+        {({ width, height }) => {
+          const links = Math.max(70, formatCent(max).length * 9 + 12);
+          const rechts = width - 22;
+          const unten = height - 28;
+          const dauer = Math.max(1, Date.parse(ende.datum) - Date.parse(start.datum));
+          const x = (datum: string) => links + (rechts - links) * (Date.parse(datum) - Date.parse(start.datum)) / dauer;
+          const y = (cent: number) => unten - (unten - 16) * cent / max;
+          const werte = punkte.map((p) => ({ ...p, x: x(p.datum), y: y(p.gesamt_restschuld_cent) }));
+          const linie = werte.map((p) => `${p.x},${p.y}`).join(" ");
+          // Jahresende und Stichtag können wenige Tage auseinanderliegen.
+          const jahre = Array.from(new Map(werte.map((p) => [p.jahr, p])).values());
+          const schritt = computeTickStep(jahre.length, rechts - links, 52);
+          return (
+            <svg width={width} height={height} aria-hidden="true" className="block text-xs">
+              <polygon points={`${links},${unten} ${linie} ${x(ende.datum)},${unten}`} fill="var(--accent-soft)" />
+              {Array.from(new Set([max, Math.round(max / 2), 0])).map((wert) => (
+                <g key={wert}>
+                  <line x1={links} x2={rechts} y1={y(wert)} y2={y(wert)}
+                    stroke="var(--border-strong)" strokeDasharray={wert ? "3 4" : undefined} />
+                  <text x={links - 9} y={y(wert) + 4} textAnchor="end" fill="var(--text-secondary)">
+                    {formatCent(wert)}
+                  </text>
+                </g>
+              ))}
+              <polyline fill="none" stroke="var(--accent)" strokeWidth={2.5} strokeLinejoin="round" points={linie} />
+              {fristen.map((f) => (
+                <g key={f.id} className="text-amber-700 dark:text-amber-300">
+                  <line x1={x(f.datum)} x2={x(f.datum)} y1={8} y2={unten}
+                    stroke="currentColor" strokeWidth={1.5} strokeDasharray="4 3" />
+                  <circle cx={x(f.datum)} cy={8} r={3.5} fill="currentColor" />
+                </g>
+              ))}
+              {jahre.map((p, i) => (jahre.length - 1 - i) % schritt === 0 && (
+                <text key={p.jahr} x={p.x} y={height - 6} textAnchor="middle"
+                  fontWeight={aktiv.jahr === p.jahr ? 700 : 500} fill="var(--text-secondary)">
+                  {p.jahr}
+                </text>
+              ))}
+              {werte.map((p, i) => (i !== 0 || !werte[1] || werte[1].x - p.x > 9) && (
+                <circle key={p.datum} cx={p.x} cy={p.y} r={3.5} fill="var(--accent)" stroke="var(--bg-surface)" />
+              ))}
+              <circle cx={x(aktiv.datum)} cy={y(aktiv.gesamt_restschuld_cent)}
+                r={6} fill="var(--bg-surface)" stroke="var(--accent)" strokeWidth={3} />
+              {werte.map((p, i) => {
+                const von = i ? (werte[i - 1].x + p.x) / 2 : links - 14;
+                const bis = werte[i + 1] ? (p.x + werte[i + 1].x) / 2 : width;
+                return (
+                  <rect key={p.datum} x={von} width={bis - von} height={height}
+                    fill="transparent" className="cursor-pointer"
+                    onMouseEnter={() => setVorschau(p.datum)} onClick={() => setAuswahl(p.datum)} />
+                );
+              })}
+            </svg>
+          );
+        }}
+      </ResponsiveChartContainer>
+      {fristen.length > 0 && (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--border-hairline)] pt-3 text-sm text-[var(--text-secondary)]">
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <span className="h-4 border-r-2 border-dashed border-amber-700 dark:border-amber-300" />
+            Ende der Zinsbindung
+          </span>
+          {fristen.map((f) => (
+            <span key={f.id} className="[overflow-wrap:anywhere]">
+              <time dateTime={f.datum}>{formatDatum(f.datum)}</time> · {f.name}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
 
 function istZinsbindungBald(
   zinsbindungEnde: string | null,
@@ -61,26 +181,35 @@ function istZinsbindungBald(
   return zinsbindungEnde >= heuteIso && zinsbindungEnde <= grenzIso;
 }
 
-export function FinanzierungenView() {
+export function FinanzierungenView({ focusDarlehenId, onHandled }: {
+  focusDarlehenId?: number | null;
+  onHandled?: () => void;
+} = {}) {
   const heuteIso = useMemo(() => getHeuteIso(), []);
   const [objekte, setObjekte] = useState<Objekt[]>([]);
   const [objektFilterId, setObjektFilterId] = useState<number | null>(null);
+  const [statusFilter, setStatusFilter] = useState<
+    "alle" | "aktiv" | "abgeloest"
+  >("alle");
   const [uebersicht, setUebersicht] = useState<FinanzierungenUebersicht | null>(
     null,
   );
   const [docCounts, setDocCounts] = useState<Record<number, number>>({});
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
 
   // Detail-Aufklappzustand (standardmäßig eingeklappt)
   const [expandedId, setExpandedId] = useState<number | null>(null);
-
-  // Chart-Hover
-  const [hoveredJahr, setHoveredJahr] = useState<number | null>(null);
-  const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(
-    null,
-  );
-  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (focusDarlehenId == null) return;
+    setObjektFilterId(null);
+    setStatusFilter("alle");
+    setExpandedId(focusDarlehenId);
+  }, [focusDarlehenId]);
+  useFocusTarget(focusDarlehenId != null && expandedId === focusDarlehenId && objektFilterId === null
+    ? "darlehen-" + focusDarlehenId : null, onHandled);
 
   // Dokumente-Modal (MedienAkte)
   const [akteDarlehen, setAkteDarlehen] = useState<Darlehen | null>(null);
@@ -150,6 +279,7 @@ export function FinanzierungenView() {
       setObjekte(objs);
       setUebersicht(erg);
       setDocCounts(counts);
+      setHasLoaded(true);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(
@@ -390,116 +520,29 @@ export function FinanzierungenView() {
     }
   }
 
-  // SVG-Verlaufsdiagramm-Koordinaten (rein ganzzahlig)
-  const chartData = useMemo(() => {
-    const punkte = uebersicht?.verlauf ?? [];
-    if (punkte.length === 0) return null;
-
-    const padL = 78;
-    const padR = 24;
-    const padT = 24;
-    const padB = 30;
-    const width = 720;
-    const height = 190;
-    const innerW = width - padL - padR;
-    const innerH = height - padT - padB;
-
-    const maxRestschuld = Math.max(
-      1,
-      ...punkte.map((p) => p.gesamt_restschuld_cent),
-    );
-    const count = punkte.length;
-    const coords = punkte.map((p, idx) => {
-      const x =
-        count > 1
-          ? padL + Math.round((idx * innerW) / (count - 1))
-          : padL + Math.round(innerW / 2);
-      const y =
-        padT +
-        innerH -
-        Math.round((p.gesamt_restschuld_cent * innerH) / maxRestschuld);
-      return { ...p, x, y, idx };
-    });
-
-    const linePoints = coords.map((c) => `${c.x},${c.y}`).join(" ");
-    const firstX = coords[0].x;
-    const lastX = coords[coords.length - 1].x;
-    const baseY = padT + innerH;
-    const areaPoints = `${firstX},${baseY} ${linePoints} ${lastX},${baseY}`;
-
-    const minJahr = punkte[0].jahr;
-    const maxJahr = punkte[punkte.length - 1].jahr;
-    const zinsbindungsMarker: Array<{
-      id: number;
-      label: string;
-      datum: string;
-      x: number;
-    }> = [];
-
-    if (maxJahr > minJahr) {
-      for (const calc of uebersicht?.darlehen ?? []) {
-        const zb = calc.darlehen.zinsbindung_ende;
-        if (calc.darlehen.status !== "aktiv" || !zb) continue;
-        const zbJahr = Number.parseInt(zb.slice(0, 4), 10);
-        const zbMonat = Number.parseInt(zb.slice(5, 7), 10) || 12;
-        if (zbJahr < minJahr || zbJahr > maxJahr) continue;
-        // Position in Zwölftel-Jahren ohne Float-Rechnung
-        const monateAbStart = (zbJahr - minJahr) * 12 + zbMonat - 12;
-        const gesamtMonate = (maxJahr - minJahr) * 12;
-        const clampedMonate = Math.max(0, Math.min(gesamtMonate, monateAbStart));
-        const x =
-          padL + Math.round((clampedMonate * innerW) / Math.max(1, gesamtMonate));
-        zinsbindungsMarker.push({
-          id: calc.darlehen.id,
-          label: calc.darlehen.bezeichnung,
-          datum: zb,
-          x,
-        });
-      }
-    }
-
-    return {
-      width,
-      height,
-      padL,
-      padR,
-      padT,
-      padB,
-      innerW,
-      innerH,
-      baseY,
-      maxRestschuld,
-      coords,
-      linePoints,
-      areaPoints,
-      zinsbindungsMarker,
-    };
-  }, [uebersicht]);
-
-  function updateChartPointer(jahr: number, clientX: number, clientY: number) {
-    setHoveredJahr(jahr);
-    const box = chartBoxRef.current;
-    if (!box) return;
-    const rect = box.getBoundingClientRect();
-    const rawX = clientX - rect.left;
-    const rawY = clientY - rect.top;
-    const clampedX = Math.max(100, Math.min(rawX, rect.width - 100));
-    const clampedY = Math.max(6, rawY - 56);
-    setTooltipPos({ x: clampedX, y: clampedY });
-  }
-
-  const aktiverChartPunkt =
-    chartData?.coords.find((c) => c.jahr === hoveredJahr) ?? null;
-
   const naechsteZinsbBald = istZinsbindungBald(
     uebersicht?.naechste_zinsbindung ?? null,
     heuteIso,
   );
 
+  const alleDarlehen = uebersicht?.darlehen ?? [];
+  const anzahlAktiv = useMemo(
+    () => alleDarlehen.filter((c) => c.darlehen.status === "aktiv").length,
+    [alleDarlehen],
+  );
+  const anzahlAbgeloest = useMemo(
+    () => alleDarlehen.filter((c) => c.darlehen.status === "abgeloest").length,
+    [alleDarlehen],
+  );
+  const gefilterteDarlehen = useMemo(() => {
+    if (statusFilter === "alle") return alleDarlehen;
+    return alleDarlehen.filter((c) => c.darlehen.status === statusFilter);
+  }, [alleDarlehen, statusFilter]);
+
   return (
     <div className="w-full space-y-5">
       {/* Einheitlicher Seitenkopf */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
         <div>
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Finanzierungen
@@ -548,10 +591,12 @@ export function FinanzierungenView() {
         </div>
       )}
 
-      {loading && !uebersicht ? (
-        <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
-          Finanzierungsdaten werden berechnet …
-        </div>
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
+            Finanzierungsdaten werden berechnet …
+          </div>
+        ) : null
       ) : uebersicht ? (
         <>
           {/* Freistehende Kopf-KPIs */}
@@ -618,7 +663,7 @@ export function FinanzierungenView() {
                 <button
                   type="button"
                   onClick={openNeuesDarlehen}
-                  className="btn-primary"
+                  className="btn-secondary"
                 >
                   <Plus className="h-4 w-4" />
                   Erstes Darlehen anlegen
@@ -627,213 +672,50 @@ export function FinanzierungenView() {
             </div>
           ) : (
             <>
-              {/* SVG-Restschuld-Verlaufsdiagramm */}
-              {chartData && (
-                <section className="surface-panel p-5 space-y-3">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <h2 className="section-heading">
-                      Restschuld-Verlauf (Prognose über 10 Jahre)
-                    </h2>
-                    <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--text-muted)]">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="inline-block h-2 w-2 rounded-full bg-[var(--accent)]" />
-                        Restschuld zum Jahresende
-                      </span>
-                      {chartData.zinsbindungsMarker.length > 0 && (
-                        <span className="inline-flex items-center gap-1.5">
-                          <span className="inline-block h-3 w-0.5 bg-amber-600 dark:bg-amber-400" />
-                          Zinsbindungsende
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div
-                    ref={chartBoxRef}
-                    className="relative h-48 w-full"
-                    onMouseLeave={() => {
-                      setHoveredJahr(null);
-                      setTooltipPos(null);
-                    }}
-                  >
-                    <svg
-                      viewBox={`0 0 ${chartData.width} ${chartData.height}`}
-                      className="h-full w-full overflow-visible"
-                      role="img"
-                      aria-label="Restschuld-Verlaufsdiagramm"
-                    >
-                      {[0, 50, 100].map((pct) => {
-                        const y =
-                          chartData.padT +
-                          Math.round((pct * chartData.innerH) / 100);
-                        const wertCent = Math.round(
-                          (chartData.maxRestschuld * (100 - pct)) / 100,
-                        );
-                        return (
-                          <g key={pct}>
-                            <line
-                              x1={chartData.padL}
-                              y1={y}
-                              x2={chartData.width - chartData.padR}
-                              y2={y}
-                              stroke="var(--border-hairline)"
-                              strokeWidth="1"
-                              strokeDasharray={pct === 100 ? undefined : "3 4"}
-                            />
-                            <text
-                              x={chartData.padL - 8}
-                              y={y + 4}
-                              textAnchor="end"
-                              fontSize="10"
-                              fill="var(--text-muted)"
-                              className="tabular-nums"
-                            >
-                              {formatCent(wertCent)}
-                            </text>
-                          </g>
-                        );
-                      })}
-
-                      {/* Fläche & Linie */}
-                      <polygon
-                        points={chartData.areaPoints}
-                        fill="var(--accent-soft)"
-                        opacity="0.7"
-                      />
-                      <polyline
-                        fill="none"
-                        stroke="var(--accent)"
-                        strokeWidth="2.5"
-                        strokeLinejoin="round"
-                        strokeLinecap="round"
-                        points={chartData.linePoints}
-                      />
-
-                      {/* Zinsbindungsende-Markierungen */}
-                      {chartData.zinsbindungsMarker.map((m) => (
-                        <g key={`${m.id}-${m.datum}`}>
-                          <line
-                            x1={m.x}
-                            y1={chartData.padT}
-                            x2={m.x}
-                            y2={chartData.baseY}
-                            stroke="#D97706"
-                            strokeWidth="1.5"
-                            strokeDasharray="4 3"
-                          />
-                          <circle
-                            cx={m.x}
-                            cy={chartData.padT + 4}
-                            r="3.5"
-                            fill="#D97706"
-                          />
-                          <text
-                            x={m.x}
-                            y={chartData.padT - 6}
-                            textAnchor="middle"
-                            fontSize="10"
-                            fontWeight="600"
-                            fill="#B45309"
-                            className="tabular-nums"
-                          >
-                            ZB {m.datum.slice(0, 4)}
-                          </text>
-                        </g>
-                      ))}
-
-                      {/* Punkte & Trefferzonen */}
-                      {chartData.coords.map((c) => {
-                        const aktiv = hoveredJahr === c.jahr;
-                        const hitW = Math.round(
-                          chartData.innerW /
-                            Math.max(1, chartData.coords.length - 1),
-                        );
-                        return (
-                          <g
-                            key={c.jahr}
-                            className="cursor-pointer"
-                            onMouseEnter={(e) =>
-                              updateChartPointer(c.jahr, e.clientX, e.clientY)
-                            }
-                            onMouseMove={(e) =>
-                              updateChartPointer(c.jahr, e.clientX, e.clientY)
-                            }
-                          >
-                            <rect
-                              x={c.x - Math.round(hitW / 2)}
-                              y={chartData.padT}
-                              width={hitW}
-                              height={chartData.innerH + chartData.padB}
-                              fill="transparent"
-                            />
-                            <circle
-                              cx={c.x}
-                              cy={c.y}
-                              r={aktiv ? 5 : 3.5}
-                              fill="var(--accent)"
-                              stroke="var(--bg-surface)"
-                              strokeWidth="1.5"
-                              pointerEvents="none"
-                            />
-                            <text
-                              x={c.x}
-                              y={chartData.baseY + 18}
-                              textAnchor="middle"
-                              fontSize="11"
-                              fontWeight={aktiv ? "600" : "500"}
-                              fill={
-                                aktiv
-                                  ? "var(--text-primary)"
-                                  : "var(--text-muted)"
-                              }
-                              pointerEvents="none"
-                              className="tabular-nums"
-                            >
-                              {c.jahr}
-                            </text>
-                          </g>
-                        );
-                      })}
-                    </svg>
-
-                    {aktiverChartPunkt && tooltipPos && (
-                      <div
-                        role="tooltip"
-                        className="pointer-events-none absolute z-20 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2 shadow-lg text-xs tabular-nums whitespace-nowrap"
-                        style={{
-                          left: `${tooltipPos.x}px`,
-                          top: `${tooltipPos.y}px`,
-                          transform: "translateX(-50%)",
-                        }}
-                      >
-                        <div className="font-semibold text-[var(--text-primary)]">
-                          Ende {aktiverChartPunkt.jahr} (
-                          {formatDatum(aktiverChartPunkt.datum)})
-                        </div>
-                        <div className="text-[var(--accent-text)] font-medium mt-0.5">
-                          Restschuld:{" "}
-                          {formatCent(aktiverChartPunkt.gesamt_restschuld_cent)}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </section>
-              )}
+              {anzahlAktiv > 0 && <RestschuldVerlauf key={objektFilterId} daten={uebersicht} />}
 
               {/* Kompakte Darlehens-Liste */}
               <section className="space-y-2.5">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h2 className="section-heading">
-                    Darlehen ({uebersicht.darlehen.length})
-                  </h2>
-                  <span className="text-xs text-[var(--text-muted)]">
-                    Klick auf „Tilgungsplan“ zeigt Jahresverlauf &amp;
-                    Kontoauszüge
-                  </span>
+                <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
+                  <div className="flex flex-wrap items-baseline gap-3">
+                    <h2 className="section-heading">
+                      Darlehen ({gefilterteDarlehen.length})
+                    </h2>
+                    <span className="text-xs text-[var(--text-muted)]">
+                      Klick auf „Tilgungsplan“ zeigt Jahresverlauf &amp;
+                      Kontoauszüge
+                    </span>
+                  </div>
+                  <SegmentedControl<"alle" | "aktiv" | "abgeloest">
+                    ariaLabel="Darlehensstatus filtern"
+                    size="sm"
+                    value={statusFilter}
+                    onChange={setStatusFilter}
+                    options={[
+                      {
+                        value: "alle",
+                        label: "Alle",
+                        badge: alleDarlehen.length,
+                      },
+                      { value: "aktiv", label: "Aktiv", badge: anzahlAktiv },
+                      {
+                        value: "abgeloest",
+                        label: "Abgelöst",
+                        badge: anzahlAbgeloest,
+                      },
+                    ]}
+                  />
                 </div>
 
                 <div className="surface-panel divide-y divide-[var(--border-hairline)] overflow-hidden">
-                  {uebersicht.darlehen.map((calc: DarlehenBerechnung) => {
+                  {gefilterteDarlehen.length === 0 ? (
+                    <div className="p-6 text-center text-sm text-[var(--text-muted)]">
+                      Keine Darlehen mit Status „
+                      {statusFilter === "aktiv" ? "Aktiv" : "Abgelöst"}“
+                      vorhanden.
+                    </div>
+                  ) : (
+                    gefilterteDarlehen.map((calc: DarlehenBerechnung) => {
                     const d = calc.darlehen;
                     const isExpanded = expandedId === d.id;
                     const zinsbBald =
@@ -845,10 +727,57 @@ export function FinanzierungenView() {
                     );
 
                     return (
-                      <div key={d.id}>
+                      <div key={d.id} id={"darlehen-" + d.id} tabIndex={-1} className="search-target">
                         <div className="p-5 space-y-3.5">
-                          <div className="flex flex-wrap items-start justify-between gap-4">
-                            <div className="min-w-0 space-y-1.5">
+                          <ListCardHeader
+                            actions={
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setAkteDarlehen(d)}
+                                  className="btn-ghost text-xs px-2.5 py-1.5 tabular-nums"
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                  Dokumente ({docCounts[d.id] ?? 0})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedId((prev) =>
+                                      prev === d.id ? null : d.id,
+                                    )
+                                  }
+                                  aria-expanded={isExpanded}
+                                  className="btn-ghost text-xs px-2.5 py-1.5"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                  Tilgungsplan
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditDarlehen(d)}
+                                  className="btn-ghost text-xs px-2.5 py-1.5"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                  Bearbeiten
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteDarlehen(d)}
+                                  className="btn-destructive-outline text-xs px-2 py-1.5"
+                                  title="Darlehen löschen"
+                                  aria-label={`Darlehen ${d.bezeichnung} löschen`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            }
+                          >
+                            <div className="space-y-1.5">
                               <div className="flex flex-wrap items-center gap-2">
                                 <h3 className="text-base font-semibold text-[var(--text-primary)]">
                                   {d.bezeichnung}
@@ -928,52 +857,7 @@ export function FinanzierungenView() {
                                 </div>
                               )}
                             </div>
-
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => setAkteDarlehen(d)}
-                                className="btn-secondary text-xs px-2.5 py-1.5 tabular-nums"
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" />
-                                Dokumente ({docCounts[d.id] ?? 0})
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedId((prev) =>
-                                    prev === d.id ? null : d.id,
-                                  )
-                                }
-                                aria-expanded={isExpanded}
-                                className="btn-secondary text-xs px-2.5 py-1.5"
-                              >
-                                {isExpanded ? (
-                                  <ChevronDown className="h-3.5 w-3.5" />
-                                ) : (
-                                  <ChevronRight className="h-3.5 w-3.5" />
-                                )}
-                                Tilgungsplan
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => openEditDarlehen(d)}
-                                className="btn-secondary text-xs px-2.5 py-1.5"
-                              >
-                                <Edit3 className="h-3.5 w-3.5" />
-                                Bearbeiten
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setPendingDeleteDarlehen(d)}
-                                className="btn-secondary text-xs px-2 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                                title="Darlehen löschen"
-                                aria-label={`Darlehen ${d.bezeichnung} löschen`}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </div>
+                          </ListCardHeader>
 
                           {/* Fortschrittsbalken getilgt vs. offen */}
                           <div className="space-y-1.5">
@@ -992,32 +876,23 @@ export function FinanzierungenView() {
                                 getilgt
                               </span>
                             </div>
-                            <svg
-                              viewBox="0 0 1000 8"
-                              preserveAspectRatio="none"
-                              className="h-2 w-full overflow-hidden rounded-full"
-                              role="img"
+                            <div
+                              role="progressbar"
                               aria-label={`Tilgungsfortschritt ${formatZinssatzBp(calc.getilgt_prozent_bp)}`}
+                              aria-valuenow={Math.round(calc.getilgt_prozent_bp / 100)}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
                             >
-                              <rect
-                                x={0}
-                                y={0}
-                                width={1000}
-                                height={8}
-                                rx={4}
-                                fill="var(--bg-subtle)"
-                              />
                               {getilgtEinheiten > 0 && (
-                                <rect
-                                  x={0}
-                                  y={0}
-                                  width={getilgtEinheiten}
-                                  height={8}
-                                  rx={4}
-                                  fill="var(--accent)"
+                                <div
+                                  className="h-full rounded-full bg-[var(--accent)]"
+                                  style={{
+                                    width: `${(getilgtEinheiten / 10).toFixed(1)}%`,
+                                  }}
                                 />
                               )}
-                            </svg>
+                            </div>
                           </div>
                         </div>
 
@@ -1131,51 +1006,56 @@ export function FinanzierungenView() {
                               {d.staende.length > 0 && (
                                 <div className="divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
                                   {d.staende.map((s) => (
-                                    <div
-                                      key={s.id}
-                                      className="flex flex-wrap items-center justify-between gap-3 py-2 text-xs tabular-nums"
-                                    >
-                                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                                        <span className="font-semibold text-[var(--text-primary)]">
-                                          {formatDatum(s.stichtag)}
-                                        </span>
-                                        <span>
-                                          Restschuld:{" "}
-                                          <strong>
-                                            {formatCent(s.restschuld_cent)}
-                                          </strong>
-                                        </span>
-                                        <span>
-                                          Zinsen Jahr:{" "}
-                                          <strong>
-                                            {formatCent(s.zinsen_jahr_cent)}
-                                          </strong>
-                                        </span>
-                                        <span>
-                                          Tilgung Jahr:{" "}
-                                          <strong>
-                                            {formatCent(s.tilgung_jahr_cent)}
-                                          </strong>
-                                        </span>
-                                        {s.notiz && (
-                                          <span className="text-[var(--text-muted)]">
-                                            · {s.notiz}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setPendingDeleteStand({
-                                            id: s.id,
-                                            stichtag: s.stichtag,
-                                          })
+                                    <div key={s.id} className="py-2">
+                                      <ListCardHeader
+                                        stackBelow="md"
+                                        className="items-center"
+                                        actions={
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setPendingDeleteStand({
+                                                id: s.id,
+                                                stichtag: s.stichtag,
+                                              })
+                                            }
+                                            className="btn-destructive-outline px-2 py-1 text-xs"
+                                            title="Jahresstand löschen"
+                                            aria-label={`Jahresstand vom ${formatDatum(s.stichtag)} löschen`}
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                          </button>
                                         }
-                                        className="rounded p-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                                        title="Jahresstand löschen"
                                       >
-                                        <Trash2 className="h-3.5 w-3.5" />
-                                      </button>
+                                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums">
+                                          <span className="font-semibold text-[var(--text-primary)]">
+                                            {formatDatum(s.stichtag)}
+                                          </span>
+                                          <span>
+                                            Restschuld:{" "}
+                                            <strong>
+                                              {formatCent(s.restschuld_cent)}
+                                            </strong>
+                                          </span>
+                                          <span>
+                                            Zinsen Jahr:{" "}
+                                            <strong>
+                                              {formatCent(s.zinsen_jahr_cent)}
+                                            </strong>
+                                          </span>
+                                          <span>
+                                            Tilgung Jahr:{" "}
+                                            <strong>
+                                              {formatCent(s.tilgung_jahr_cent)}
+                                            </strong>
+                                          </span>
+                                          {s.notiz && (
+                                            <span className="text-[var(--text-muted)]">
+                                              · {s.notiz}
+                                            </span>
+                                          )}
+                                        </div>
+                                      </ListCardHeader>
                                     </div>
                                   ))}
                                 </div>
@@ -1270,7 +1150,8 @@ export function FinanzierungenView() {
                         )}
                       </div>
                     );
-                  })}
+                  })
+                  )}
                 </div>
               </section>
             </>

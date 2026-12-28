@@ -47,6 +47,7 @@ import {
   vertraege_liste,
 } from "../lib/tauri";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { CopyButton } from "./ui/CopyButton";
 
 export interface InseratModalProps {
   open: boolean;
@@ -164,6 +165,21 @@ function sortiereInseratMedien(medien: Medium[]): Medium[] {
   });
 }
 
+function waehleAktiveOderNaechsteKondition(
+  kondList: Mietkondition[],
+  heuteIso: string,
+): Mietkondition | null {
+  if (kondList.length === 0) return null;
+  const aktive = kondList
+    .filter((k) => k.gueltig_ab <= heuteIso)
+    .sort((a, b) => b.gueltig_ab.localeCompare(a.gueltig_ab));
+  if (aktive.length > 0) return aktive[0];
+  const kuenftige = [...kondList].sort((a, b) =>
+    a.gueltig_ab.localeCompare(b.gueltig_ab),
+  );
+  return kuenftige[0] ?? null;
+}
+
 export function buildInseratFaktenText(params: {
   objekt: Objekt;
   einheit: Einheit;
@@ -279,6 +295,7 @@ export function InseratModal({
     useState<InseratExportErgebnis | null>(null);
 
   const loadSeqRef = useRef(0);
+  const dialogBusyRef = useRef(false);
   const heuteIso = useMemo(() => getHeuteIso(), []);
   const istDemoModus = !isTauriRuntime();
 
@@ -332,12 +349,10 @@ export function InseratModal({
           }
           const kondList = await mietkonditionen_liste(aktivOderLetzter.id);
           if (seq !== loadSeqRef.current) return;
-          if (kondList.length > 0) {
-            const sorted = [...kondList].sort((a, b) =>
-              b.gueltig_ab.localeCompare(a.gueltig_ab),
-            );
-            effektiveKondition = sorted[0];
-          }
+          effektiveKondition = waehleAktiveOderNaechsteKondition(
+            kondList,
+            heuteIso,
+          );
         }
       }
 
@@ -475,7 +490,8 @@ export function InseratModal({
   }
 
   async function handleExportPaket() {
-    if (exportBusy) return;
+    if (exportBusy || dialogBusyRef.current) return;
+    dialogBusyRef.current = true;
     setError(null);
     setExportErgebnis(null);
     try {
@@ -496,6 +512,7 @@ export function InseratModal({
           : "Inserat-Paket konnte nicht exportiert werden.",
       );
     } finally {
+      dialogBusyRef.current = false;
       setExportBusy(false);
     }
   }
@@ -503,10 +520,6 @@ export function InseratModal({
   function handlePrintExpose() {
     document.body.classList.add("printing-expose");
     window.print();
-    // Sicherheits-Fallback falls afterprint im WebView nicht feuert
-    window.setTimeout(() => {
-      document.body.classList.remove("printing-expose");
-    }, 1000);
   }
 
   if (!open) return null;
@@ -770,10 +783,11 @@ export function InseratModal({
             </div>
             <button
               type="button"
+              disabled={kiBusy || exportBusy}
               onClick={() => {
                 if (!kiBusy && !exportBusy) onClose();
               }}
-              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
+              className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
               aria-label="Schließen"
             >
               <X className="h-5 w-5" />
@@ -961,6 +975,13 @@ export function InseratModal({
                       Anzeigentext
                     </label>
                     <div className="flex flex-wrap items-center gap-2">
+                      <CopyButton
+                        variant="secondary"
+                        value={inseratstext}
+                        label="Inseratstext kopieren"
+                        ariaLabel="Inseratstext kopieren"
+                        disabled={!inseratstext.trim() || kiBusy}
+                      />
                       <button
                         type="button"
                         onClick={resetFaktenText}

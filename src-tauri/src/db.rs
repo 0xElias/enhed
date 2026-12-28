@@ -34,53 +34,65 @@ const MIGRATIONEN: &[(i32, &str, &str)] = &[
     ),
 ];
 
+struct DatenbankState {
+    conn: Option<Connection>,
+    datenordner: Option<PathBuf>,
+    db_version: Option<i32>,
+    schreibgeschuetzt: bool,
+    letzter_fehler: Option<String>,
+}
+
 /// Zentraler Anwendungszustand (wird von `commands_core`, `csv_import` und `ki_client` genutzt).
 pub struct AppState {
-    conn: Mutex<Option<Connection>>,
-    datenordner: Mutex<Option<PathBuf>>,
-    db_version: Mutex<Option<i32>>,
-    schreibgeschuetzt: Mutex<bool>,
-    letzter_fehler: Mutex<Option<String>>,
+    db: Mutex<DatenbankState>,
     einstellungen: Mutex<Einstellungen>,
 }
 
 impl AppState {
     pub fn neu(einstellungen: Einstellungen) -> Self {
         Self {
-            conn: Mutex::new(None),
-            datenordner: Mutex::new(None),
-            db_version: Mutex::new(None),
-            schreibgeschuetzt: Mutex::new(false),
-            letzter_fehler: Mutex::new(None),
+            db: Mutex::new(DatenbankState {
+                conn: None,
+                datenordner: None,
+                db_version: None,
+                schreibgeschuetzt: false,
+                letzter_fehler: None,
+            }),
             einstellungen: Mutex::new(einstellungen),
         }
     }
 
     pub fn oeffne_datenordner(&self, pfad: &Path) -> AppResult<i32> {
         match datenbank_oeffnen_und_migrieren(pfad) {
-            Ok((neue_conn, version)) => {
-                *self
-                    .conn
+            Ok((mut neue_conn, version)) => {
+                if crate::demo_data::ist_beispiel_datenordner(pfad) {
+                    let hat_objekte: bool = neue_conn
+                        .query_row("SELECT COUNT(*) FROM objekte", [], |r| r.get::<_, i64>(0))
+                        .map(|n| n > 0)
+                        .unwrap_or(false);
+                    if hat_objekte {
+                        if let Err(err) = crate::demo_data::beispielbestand_ergaenzen_wenn_noetig(
+                            &mut neue_conn,
+                            pfad,
+                        ) {
+                            crate::error_log::log_fehler(
+                                "db::oeffne_datenordner",
+                                &format!("Beispielbestand-Ergänzung fehlgeschlagen: {}", err),
+                            );
+                        }
+                    }
+                }
+                let mut guard = self
+                    .db
                     .lock()
-                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))? = Some(neue_conn);
-                *self
-                    .datenordner
-                    .lock()
-                    .map_err(|_| AppError::Intern("Datenordner-Lock vergiftet".into()))? =
-                    Some(pfad.to_path_buf());
-                *self
-                    .db_version
-                    .lock()
-                    .map_err(|_| AppError::Intern("DB-Version-Lock vergiftet".into()))? =
-                    Some(version);
-                *self
-                    .schreibgeschuetzt
-                    .lock()
-                    .map_err(|_| AppError::Intern("Status-Lock vergiftet".into()))? = false;
-                *self
-                    .letzter_fehler
-                    .lock()
-                    .map_err(|_| AppError::Intern("Fehler-Lock vergiftet".into()))? = None;
+                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
+                *guard = DatenbankState {
+                    conn: Some(neue_conn),
+                    datenordner: Some(pfad.to_path_buf()),
+                    db_version: Some(version),
+                    schreibgeschuetzt: false,
+                    letzter_fehler: None,
+                };
                 Ok(version)
             }
             Err(AppError::DbZuNeu {
@@ -91,45 +103,31 @@ impl AppState {
                     db_version,
                     app_version,
                 };
-                *self
-                    .conn
+                let mut guard = self
+                    .db
                     .lock()
-                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))? = None;
-                *self
-                    .datenordner
-                    .lock()
-                    .map_err(|_| AppError::Intern("Datenordner-Lock vergiftet".into()))? =
-                    Some(pfad.to_path_buf());
-                *self
-                    .db_version
-                    .lock()
-                    .map_err(|_| AppError::Intern("DB-Version-Lock vergiftet".into()))? =
-                    Some(db_version);
-                *self
-                    .schreibgeschuetzt
-                    .lock()
-                    .map_err(|_| AppError::Intern("Status-Lock vergiftet".into()))? = true;
-                *self
-                    .letzter_fehler
-                    .lock()
-                    .map_err(|_| AppError::Intern("Fehler-Lock vergiftet".into()))? =
-                    Some(err.to_string());
+                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
+                *guard = DatenbankState {
+                    conn: None,
+                    datenordner: Some(pfad.to_path_buf()),
+                    db_version: Some(db_version),
+                    schreibgeschuetzt: true,
+                    letzter_fehler: Some(err.to_string()),
+                };
                 Err(err)
             }
             Err(err) => {
-                *self
-                    .conn
+                let mut guard = self
+                    .db
                     .lock()
-                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))? = None;
-                *self
-                    .schreibgeschuetzt
-                    .lock()
-                    .map_err(|_| AppError::Intern("Status-Lock vergiftet".into()))? = false;
-                *self
-                    .letzter_fehler
-                    .lock()
-                    .map_err(|_| AppError::Intern("Fehler-Lock vergiftet".into()))? =
-                    Some(err.to_string());
+                    .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
+                *guard = DatenbankState {
+                    conn: None,
+                    datenordner: None,
+                    db_version: None,
+                    schreibgeschuetzt: false,
+                    letzter_fehler: Some(err.to_string()),
+                };
                 Err(err)
             }
         }
@@ -137,23 +135,19 @@ impl AppState {
 
     pub fn datenordner_status(&self) -> AppResult<DatenordnerStatus> {
         let einstellungen = self.einstellungen_kopie()?;
-        let verbunden = self.ist_verbunden();
-        let schema_version = self.db_version().unwrap_or(AKTUELLE_DB_VERSION);
-        let schreibgeschuetzt = *self
-            .schreibgeschuetzt
+        let guard = self
+            .db
             .lock()
-            .map_err(|_| AppError::Intern("Status-Lock vergiftet".into()))?;
-        let fehler = self
-            .letzter_fehler
-            .lock()
-            .map_err(|_| AppError::Intern("Fehler-Lock vergiftet".into()))?
-            .clone();
-        let pfad = self
-            .datenordner
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|p| p.to_string_lossy().to_string()))
-            .or(einstellungen.datenordner);
+            .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
+        let verbunden = guard.conn.is_some();
+        let schema_version = guard.db_version.unwrap_or(AKTUELLE_DB_VERSION);
+        let schreibgeschuetzt = guard.schreibgeschuetzt;
+        let fehler = guard.letzter_fehler.clone();
+        let pfad = match &guard.datenordner {
+            Some(p) => Some(p.to_string_lossy().to_string()),
+            None if fehler.is_none() => einstellungen.datenordner,
+            None => None,
+        };
 
         Ok(DatenordnerStatus {
             datenordner: pfad,
@@ -169,10 +163,10 @@ impl AppState {
         F: FnOnce(&Connection) -> AppResult<T>,
     {
         let guard = self
-            .conn
+            .db
             .lock()
             .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
-        let conn = guard.as_ref().ok_or(AppError::KeinDatenordner)?;
+        let conn = guard.conn.as_ref().ok_or(AppError::KeinDatenordner)?;
         f(conn)
     }
 
@@ -181,30 +175,30 @@ impl AppState {
         F: FnOnce(&mut Connection) -> AppResult<T>,
     {
         let mut guard = self
-            .conn
+            .db
             .lock()
             .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
-        let conn = guard.as_mut().ok_or(AppError::KeinDatenordner)?;
+        let conn = guard.conn.as_mut().ok_or(AppError::KeinDatenordner)?;
         f(conn)
     }
 
     pub fn datenordner(&self) -> AppResult<PathBuf> {
         let guard = self
-            .datenordner
+            .db
             .lock()
-            .map_err(|_| AppError::Intern("Datenordner-Lock vergiftet".into()))?;
-        guard.clone().ok_or(AppError::KeinDatenordner)
+            .map_err(|_| AppError::Intern("DB-Lock vergiftet".into()))?;
+        guard.datenordner.clone().ok_or(AppError::KeinDatenordner)
     }
 
     pub fn ist_verbunden(&self) -> bool {
-        self.conn
+        self.db
             .lock()
-            .map(|g| g.is_some())
+            .map(|g| g.conn.is_some())
             .unwrap_or(false)
     }
 
     pub fn db_version(&self) -> Option<i32> {
-        self.db_version.lock().ok().and_then(|g| *g)
+        self.db.lock().ok().and_then(|g| g.db_version)
     }
 
     pub fn einstellungen_kopie(&self) -> AppResult<Einstellungen> {
@@ -229,13 +223,90 @@ impl AppState {
     }
 }
 
-/// Setzt verbindliche PRAGMAs auf jeder SQLite-Verbindung.
+unsafe extern "C" fn sqlite_unicode_lower(
+    ctx: *mut rusqlite::ffi::sqlite3_context,
+    argc: std::os::raw::c_int,
+    argv: *mut *mut rusqlite::ffi::sqlite3_value,
+) {
+    let res = std::panic::catch_unwind(|| {
+        if argc != 1 || argv.is_null() {
+            rusqlite::ffi::sqlite3_result_null(ctx);
+            return;
+        }
+        let val = *argv;
+        if val.is_null() || rusqlite::ffi::sqlite3_value_type(val) == rusqlite::ffi::SQLITE_NULL {
+            rusqlite::ffi::sqlite3_result_null(ctx);
+            return;
+        }
+        let ptr = rusqlite::ffi::sqlite3_value_text(val);
+        let len = rusqlite::ffi::sqlite3_value_bytes(val);
+        if ptr.is_null() || len < 0 {
+            rusqlite::ffi::sqlite3_result_null(ctx);
+            return;
+        }
+        if len == 0 {
+            rusqlite::ffi::sqlite3_result_text(
+                ctx,
+                b"\0".as_ptr().cast(),
+                0,
+                rusqlite::ffi::SQLITE_STATIC(),
+            );
+            return;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len as usize);
+        let lowered = String::from_utf8_lossy(slice).to_lowercase();
+        if lowered.len() > i32::MAX as usize {
+            rusqlite::ffi::sqlite3_result_error_toobig(ctx);
+            return;
+        }
+        rusqlite::ffi::sqlite3_result_text(
+            ctx,
+            lowered.as_ptr().cast(),
+            lowered.len() as std::os::raw::c_int,
+            rusqlite::ffi::SQLITE_TRANSIENT(),
+        );
+    });
+    if res.is_err() {
+        let msg = b"unicode_lower panic\0";
+        rusqlite::ffi::sqlite3_result_error(ctx, msg.as_ptr().cast(), -1);
+    }
+}
+
+fn registriere_sql_funktionen(conn: &Connection) -> AppResult<()> {
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_create_function_v2(
+            conn.handle(),
+            b"unicode_lower\0".as_ptr().cast(),
+            1,
+            rusqlite::ffi::SQLITE_UTF8 | rusqlite::ffi::SQLITE_DETERMINISTIC,
+            std::ptr::null_mut(),
+            Some(sqlite_unicode_lower),
+            None,
+            None,
+            None,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(AppError::Intern(format!(
+            "SQLite-Funktion unicode_lower konnte nicht registriert werden (Code {})",
+            rc
+        )));
+    }
+    Ok(())
+}
+
+/// Setzt verbindliche PRAGMAs und deterministische Hilfsfunktionen auf jeder SQLite-Verbindung.
 pub fn pragmas_setzen(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;
+         PRAGMA mmap_size = 67108864;",
     )?;
+    registriere_sql_funktionen(conn)?;
     Ok(())
 }
 
@@ -325,6 +396,21 @@ pub fn datenbank_migrieren_mit_liste(
     }
 
     let finale_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    if ziel_version >= 4 && finale_version >= 4 {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_buchungen_bankumsatz ON buchungen(bankumsatz_id);
+             CREATE INDEX IF NOT EXISTS idx_buchungen_einheit ON buchungen(einheit_id);
+             CREATE INDEX IF NOT EXISTS idx_buchungen_status_datum ON buchungen(zahlungsstatus, zahlungsdatum);
+             CREATE INDEX IF NOT EXISTS idx_buchungen_zahlungsdatum ON buchungen(zahlungsdatum);
+             CREATE INDEX IF NOT EXISTS idx_buchungen_kostenart ON buchungen(kostenart);
+             CREATE INDEX IF NOT EXISTS idx_vertraege_zeitraum ON vertraege(vertragsbeginn, vertragsende);
+             CREATE INDEX IF NOT EXISTS idx_bankumsaetze_buchungstag ON bankumsaetze(buchungstag DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_nk_abrechnungen_jahr_status ON nk_abrechnungen(jahr, status);
+             CREATE INDEX IF NOT EXISTS idx_zaehler_ersetzt_durch ON zaehler(ersetzt_durch_id);",
+        )?;
+    }
+
     Ok((conn, finale_version))
 }
 
@@ -462,6 +548,58 @@ mod tests {
         assert!(dir.path().join("medien").is_dir());
     }
 
+    fn lege_v1_testbestand_an(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO objekte (bezeichnung, strasse, plz, ort, notizen)
+             VALUES ('Lindenstraße 14', 'Lindenstraße 14', '80331', 'München', 'v1 Testbestand')",
+            [],
+        )
+        .unwrap();
+        let oid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'EG – Eigennutzung', 'eigengenutzt', 8500)",
+            params![oid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'OG links', 'vermietet', 6550)",
+            params![oid],
+        )
+        .unwrap();
+        let og_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'DG rechts', 'vermietet', 4950)",
+            params![oid],
+        )
+        .unwrap();
+        let dg_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, mietkonto_ab)
+             VALUES (?1, 'Anna Weber', '2023-05-01', '2025-01-01')",
+            params![og_id],
+        )
+        .unwrap();
+        let v1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, mietkonto_ab)
+             VALUES (?1, 'Lukas Hartmann', '2024-11-15', '2025-01-01')",
+            params![dg_id],
+        )
+        .unwrap();
+        for i in 1..=6 {
+            conn.execute(
+                "INSERT INTO buchungen (objekt_id, einheit_id, vertrag_id, buchungsart, zahlungsstatus, aussteller, zahlungsdatum, betrag_brutto_cent)
+                 VALUES (?1, ?2, ?3, 'miete_ist', 'bezahlt', 'Anna Weber', ?4, 98000)",
+                params![oid, og_id, v1, format!("2025-{:02}-03", i)],
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn upgrade_von_v1_auf_v2_mit_backup_und_datenintegritaet() {
         let dir = tempdir().unwrap();
@@ -485,9 +623,9 @@ mod tests {
 
         // 1. Frische Schema-v1-Datenbank anlegen und mit realistischem Beispielbestand füllen
         {
-            let (mut conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
+            let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
             assert_eq!(v, 1);
-            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+            lege_v1_testbestand_an(&conn);
         }
 
         // 2. Auf v2 migrieren
@@ -583,9 +721,9 @@ mod tests {
 
         // 1. Mit v1 + Beispielbestand starten
         {
-            let (mut conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
+            let (conn, v) = datenbank_migrieren_mit_liste(dir.path(), migs_v1, 1).unwrap();
             assert_eq!(v, 1);
-            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+            lege_v1_testbestand_an(&conn);
         }
 
         // 2. Auf v2 migrieren und ein Medium anlegen
@@ -662,10 +800,10 @@ mod tests {
 
         // 1. Mit v1 + Beispielbestand starten
         {
-            let (mut conn, v) =
+            let (conn, v) =
                 datenbank_migrieren_mit_liste(dir.path(), &MIGRATIONEN[..1], 1).unwrap();
             assert_eq!(v, 1);
-            crate::demo_data::beispielbestand_laden(&mut conn).unwrap();
+            lege_v1_testbestand_an(&conn);
         }
 
         // 2. Auf v2 und dann v3 migrieren, Darlehen anlegen
@@ -912,5 +1050,72 @@ mod tests {
         assert!(!status_ok.schreibgeschuetzt);
         assert_eq!(status_ok.schema_version, 4);
         assert!(status_ok.fehler.is_none());
+    }
+
+    #[test]
+    fn pragmas_unicode_lower_und_laufzeit_indizes_aktiv() {
+        let dir = tempdir().unwrap();
+        let (conn, version) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        assert_eq!(version, 4);
+
+        let lowered: String = conn
+            .query_row(
+                "SELECT unicode_lower('ÖKOSTROM MÜLLER ÄÖÜß')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(lowered, "ökostrom müller äöüß");
+
+        let null_lower: Option<String> = conn
+            .query_row("SELECT unicode_lower(NULL)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(null_lower, None);
+
+        let erwartete_indizes = [
+            "idx_buchungen_bankumsatz",
+            "idx_buchungen_einheit",
+            "idx_buchungen_status_datum",
+            "idx_buchungen_zahlungsdatum",
+            "idx_buchungen_kostenart",
+            "idx_vertraege_zeitraum",
+            "idx_bankumsaetze_buchungstag",
+            "idx_nk_abrechnungen_jahr_status",
+            "idx_zaehler_ersetzt_durch",
+        ];
+        for idx in erwartete_indizes {
+            let vorhanden: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vorhanden, 1, "Index fehlt: {}", idx);
+        }
+
+        let user_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_ver, 4);
+    }
+
+    #[test]
+    fn app_state_fehler_beim_wechsel_loescht_veralteten_datenordner_und_version() {
+        let dir_ok = tempdir().unwrap();
+        let dir_kaputt = tempdir().unwrap();
+        fs::write(dir_kaputt.path().join("datenbank.sqlite"), b"KEIN_SQLITE_HEADER_123456").unwrap();
+
+        let state = AppState::neu(Einstellungen::default());
+        assert_eq!(state.oeffne_datenordner(dir_ok.path()).unwrap(), 4);
+        assert!(state.ist_verbunden());
+        assert_eq!(state.db_version(), Some(4));
+
+        assert!(state.oeffne_datenordner(dir_kaputt.path()).is_err());
+        assert!(!state.ist_verbunden());
+        assert_eq!(state.db_version(), None);
+        assert!(state.datenordner().is_err());
+        let st = state.datenordner_status().unwrap();
+        assert!(!st.verbunden);
+        assert_eq!(st.datenordner, None);
+        assert!(st.fehler.is_some());
     }
 }

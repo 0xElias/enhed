@@ -51,6 +51,9 @@ import {
   objekte_liste,
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ActionDropdown, SegmentedControl } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 const SCHLUESSEL_LABEL: Record<NkSchluesselTyp, string> = {
   flaeche: "Wohnfläche (m²)",
@@ -102,6 +105,9 @@ export function NkAbrechnungView() {
   >({});
 
   const [loading, setLoading] = useState(true);
+  const [hasLoadedObjekte, setHasLoadedObjekte] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
   const [savingKonfig, setSavingKonfig] = useState(false);
   const [savingDirekt, setSavingDirekt] = useState(false);
   const [abschliessenConfirmOpen, setAbschliessenConfirmOpen] = useState(false);
@@ -140,12 +146,14 @@ export function NkAbrechnungView() {
       ]);
       setObjekte(objs);
       setEinheiten(einhs);
+      setHasLoadedObjekte(true);
       if (einst.vermieter_absender) {
         setAbsender(einst.vermieter_absender);
       }
       if (objs.length > 0) {
         setObjektId((prev) => (prev > 0 ? prev : objs[0].id));
       } else {
+        setHasLoaded(true);
         setLoading(false);
       }
     } catch (err) {
@@ -183,6 +191,7 @@ export function NkAbrechnungView() {
         }
         setDirektTextMap(dMap);
         setErgebnis(erg);
+        setHasLoaded(true);
       } catch (err) {
         if (seq !== loadSeqRef.current) return;
         setError(
@@ -590,10 +599,19 @@ export function NkAbrechnungView() {
         )
       : null;
 
+  const zeitraumPreset: "vorjahr" | "jahr" | "custom" =
+    zeitraumVon === `${aktuellesJahr - 1}-01-01` &&
+    zeitraumBis === `${aktuellesJahr - 1}-12-31`
+      ? "vorjahr"
+      : zeitraumVon === `${aktuellesJahr}-01-01` &&
+          zeitraumBis === `${aktuellesJahr}-12-31`
+        ? "jahr"
+        : "custom";
+
   return (
     <div className="w-full space-y-5">
       {/* Steuerleiste */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
         <div className="flex flex-wrap items-center gap-2.5">
           <label className="sr-only" htmlFor="nk-objekt">
             Objekt wählen
@@ -605,7 +623,9 @@ export function NkAbrechnungView() {
             className="input-field w-auto min-w-[13rem]"
             disabled={objekte.length === 0}
           >
-            {objekte.length === 0 ? (
+            {!hasLoadedObjekte ? (
+              <option value="">Objekt wählen …</option>
+            ) : objekte.length === 0 ? (
               <option value="">Kein Objekt vorhanden</option>
             ) : (
               objekte.map((o) => (
@@ -616,7 +636,7 @@ export function NkAbrechnungView() {
             )}
           </select>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <input
               type="date"
               aria-label="Abrechnungszeitraum von"
@@ -634,38 +654,25 @@ export function NkAbrechnungView() {
             />
           </div>
 
-          <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => {
+          <SegmentedControl<"vorjahr" | "jahr" | "custom">
+            ariaLabel="Abrechnungszeitraum Schnellwahl"
+            size="sm"
+            className="tabular-nums"
+            value={zeitraumPreset}
+            onChange={(next) => {
+              if (next === "vorjahr") {
                 setZeitraumVon(`${aktuellesJahr - 1}-01-01`);
                 setZeitraumBis(`${aktuellesJahr - 1}-12-31`);
-              }}
-              className={`rounded-md px-2.5 py-1 font-medium transition-colors tabular-nums ${
-                zeitraumVon === `${aktuellesJahr - 1}-01-01` &&
-                zeitraumBis === `${aktuellesJahr - 1}-12-31`
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Vorjahr {aktuellesJahr - 1}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
+              } else if (next === "jahr") {
                 setZeitraumVon(`${aktuellesJahr}-01-01`);
                 setZeitraumBis(`${aktuellesJahr}-12-31`);
-              }}
-              className={`rounded-md px-2.5 py-1 font-medium transition-colors tabular-nums ${
-                zeitraumVon === `${aktuellesJahr}-01-01` &&
-                zeitraumBis === `${aktuellesJahr}-12-31`
-                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Jahr {aktuellesJahr}
-            </button>
-          </div>
+              }
+            }}
+            options={[
+              { value: "vorjahr", label: `Vorjahr ${aktuellesJahr - 1}` },
+              { value: "jahr", label: `Jahr ${aktuellesJahr}` },
+            ]}
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -754,7 +761,7 @@ export function NkAbrechnungView() {
               type="button"
               onClick={() => void handleSaveSchluessel()}
               disabled={savingKonfig}
-              className="btn-primary text-xs py-1.5 px-3"
+              className="btn-secondary text-xs py-1.5 px-3"
             >
               <Save className="h-3.5 w-3.5" />
               {savingKonfig ? "Speichert …" : "Schlüssel speichern"}
@@ -901,10 +908,12 @@ export function NkAbrechnungView() {
         </section>
       )}
 
-      {loading && !ergebnis ? (
-        <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
-          Nebenkostenabrechnung wird berechnet …
-        </div>
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
+            Nebenkostenabrechnung wird berechnet …
+          </div>
+        ) : null
       ) : ergebnis ? (
         <>
           {/* Prüf-Hinweise (nur sichtbar wenn vorhanden) */}
@@ -1107,32 +1116,36 @@ export function NkAbrechnungView() {
                 Abrechnung je Mietvertrag ({ergebnis.mieter_abrechnungen.length})
               </h2>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    handlePrintAbrechnungen(
-                      ergebnis.mieter_abrechnungen.map((m) => m.vertrag_id),
-                    )
-                  }
-                  disabled={ergebnis.mieter_abrechnungen.length === 0}
-                  className="btn-secondary"
-                >
-                  <Printer className="h-4 w-4" />
-                  Alle Abrechnungen drucken
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAbschliessenConfirmOpen(true)}
-                  disabled={
-                    ergebnis.mieter_abrechnungen.length === 0 || abschliessenBusy
-                  }
-                  className="btn-primary"
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  Abschließen &amp; ins Mietkonto übernehmen
-                </button>
-              </div>
+              <ActionDropdown
+                variant="primary"
+                label="Abrechnung & Druck"
+                icon={<Printer className="h-4 w-4" />}
+                disabled={
+                  ergebnis.mieter_abrechnungen.length === 0 || abschliessenBusy
+                }
+                items={[
+                  {
+                    id: "alle-drucken",
+                    label: "Alle Abrechnungen drucken",
+                    description:
+                      "DIN-5008-Schreiben für alle Mieter dieses Zeitraums drucken oder als PDF speichern",
+                    icon: <Printer className="h-4 w-4" />,
+                    onSelect: () =>
+                      handlePrintAbrechnungen(
+                        ergebnis.mieter_abrechnungen.map((m) => m.vertrag_id),
+                      ),
+                  },
+                  {
+                    id: "abschliessen",
+                    label: "Abschließen & ins Mietkonto übernehmen",
+                    description:
+                      "Nachzahlungen und Guthaben als offene Posten ins Mietkonto buchen",
+                    icon: <CheckCircle2 className="h-4 w-4" />,
+                    disabled: abschliessenBusy,
+                    onSelect: () => setAbschliessenConfirmOpen(true),
+                  },
+                ]}
+              />
             </div>
 
             {ergebnis.mieter_abrechnungen.length === 0 ? (
@@ -1149,103 +1162,110 @@ export function NkAbrechnungView() {
 
                   return (
                     <div key={m.vertrag_id}>
-                      <div className="p-5 flex flex-wrap items-center justify-between gap-4">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-base font-semibold text-[var(--text-primary)]">
-                              {formatEmpfaengerName(m.mietername, m.mitmieter)}
-                            </h3>
-                            <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-                              {m.einheit_bezeichnung}
-                            </span>
-                            {m.bereits_abgeschlossen && (
-                              <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]">
-                                Im Mietkonto gebucht
+                      <div className="p-5">
+                        <ListCardHeader
+                          stackBelow="3xl"
+                          className="items-center"
+                          actionsClassName="gap-x-5 gap-y-2 tabular-nums"
+                          actions={
+                            <>
+                              <div className="text-left @3xl:text-right text-xs">
+                                <div className="text-[var(--text-muted)]">
+                                  Kosten / Vorauszahlung
+                                </div>
+                                <div className="font-medium text-[var(--text-primary)]">
+                                  {formatCent(m.summe_kosten_cent)} /{" "}
+                                  {formatCent(m.vorauszahlungen_cent)}
+                                </div>
+                              </div>
+
+                              <div className="text-left @3xl:text-right text-xs min-w-[7rem]">
+                                <div className="text-[var(--text-muted)]">
+                                  {istNachzahlung
+                                    ? "Nachzahlung"
+                                    : istGuthaben
+                                      ? "Guthaben"
+                                      : "Saldo"}
+                                </div>
+                                <div
+                                  className={`text-sm font-bold ${
+                                    istGuthaben
+                                      ? "text-[var(--accent-text)]"
+                                      : istNachzahlung
+                                        ? "text-amber-700 dark:text-amber-300"
+                                        : "text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  {formatCent(Math.abs(m.saldo_cent))}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedVertraege((prev) => ({
+                                      ...prev,
+                                      [m.vertrag_id]: !prev[m.vertrag_id],
+                                    }))
+                                  }
+                                  aria-expanded={isExpanded}
+                                  className="btn-ghost text-xs px-2.5 py-1.5"
+                                >
+                                  {isExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                  Positionen
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handlePrintAbrechnungen([m.vertrag_id])
+                                  }
+                                  className="btn-ghost text-xs px-2.5 py-1.5"
+                                >
+                                  <Printer className="h-3.5 w-3.5" />
+                                  Abrechnung drucken
+                                </button>
+                              </div>
+                            </>
+                          }
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-base font-semibold text-[var(--text-primary)]">
+                                {formatEmpfaengerName(m.mietername, m.mitmieter)}
+                              </h3>
+                              <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                                {m.einheit_bezeichnung}
                               </span>
-                            )}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
-                            <span>
-                              Zeitraum: {formatDatum(m.zeitraum_von)} –{" "}
-                              {formatDatum(m.zeitraum_bis)} ({m.aktive_tage} /{" "}
-                              {m.periode_tage} Tage)
-                            </span>
-                            <span>
-                              Fläche:{" "}
-                              {formatWohnflaeche(m.wohnflaeche_hundertstel)}
-                            </span>
-                            {m.lohnanteil_35a_cent > 0 && (
-                              <span className="text-[var(--accent-text)] font-medium">
-                                § 35a Lohnanteil:{" "}
-                                {formatCent(m.lohnanteil_35a_cent)}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-5 shrink-0 tabular-nums">
-                          <div className="text-right text-xs">
-                            <div className="text-[var(--text-muted)]">
-                              Kosten / Vorauszahlung
-                            </div>
-                            <div className="font-medium text-[var(--text-primary)]">
-                              {formatCent(m.summe_kosten_cent)} /{" "}
-                              {formatCent(m.vorauszahlungen_cent)}
-                            </div>
-                          </div>
-
-                          <div className="text-right text-xs min-w-[8rem]">
-                            <div className="text-[var(--text-muted)]">
-                              {istNachzahlung
-                                ? "Nachzahlung"
-                                : istGuthaben
-                                  ? "Guthaben"
-                                  : "Saldo"}
-                            </div>
-                            <div
-                              className={`text-sm font-bold ${
-                                istGuthaben
-                                  ? "text-[var(--accent-text)]"
-                                  : istNachzahlung
-                                    ? "text-amber-700 dark:text-amber-300"
-                                    : "text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {formatCent(Math.abs(m.saldo_cent))}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedVertraege((prev) => ({
-                                  ...prev,
-                                  [m.vertrag_id]: !prev[m.vertrag_id],
-                                }))
-                              }
-                              aria-expanded={isExpanded}
-                              className="btn-secondary text-xs px-2.5 py-1.5"
-                            >
-                              {isExpanded ? (
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              ) : (
-                                <ChevronRight className="h-3.5 w-3.5" />
+                              {m.bereits_abgeschlossen && (
+                                <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]">
+                                  Im Mietkonto gebucht
+                                </span>
                               )}
-                              Positionen
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handlePrintAbrechnungen([m.vertrag_id])
-                              }
-                              className="btn-secondary text-xs px-2.5 py-1.5"
-                            >
-                              <Printer className="h-3.5 w-3.5" />
-                              Abrechnung drucken
-                            </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
+                              <span>
+                                Zeitraum: {formatDatum(m.zeitraum_von)} –{" "}
+                                {formatDatum(m.zeitraum_bis)} ({m.aktive_tage} /{" "}
+                                {m.periode_tage} Tage)
+                              </span>
+                              <span>
+                                Fläche:{" "}
+                                {formatWohnflaeche(m.wohnflaeche_hundertstel)}
+                              </span>
+                              {m.lohnanteil_35a_cent > 0 && (
+                                <span className="text-[var(--accent-text)] font-medium">
+                                  § 35a Lohnanteil:{" "}
+                                  {formatCent(m.lohnanteil_35a_cent)}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        </ListCardHeader>
                       </div>
 
                       {isExpanded && (

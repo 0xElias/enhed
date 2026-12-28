@@ -1,14 +1,44 @@
 let aktiverBestandPfad: string | null = null;
 
-export function normalizeBestandScopeKey(pfad: string | null | undefined): string | null {
+type BestandWechselListener = (
+  neuerPfad: string | null,
+  alterPfad: string | null,
+) => void;
+
+const bestandWechselListeners = new Set<BestandWechselListener>();
+
+const TRAILING_SLASHES_RE = /[\\/]+$/;
+const PATH_SPLIT_RE = /[\\/]/;
+const BEISPIEL_NUM_RE = /^beispiel-\d+$/;
+
+export function normalizeBestandScopeKey(
+  pfad: string | null | undefined,
+): string | null {
   if (!pfad) return null;
-  const trimmed = pfad.trim().replace(/[\\/]+$/, "");
+  const trimmed = pfad.trim().replace(TRAILING_SLASHES_RE, "");
   if (!trimmed) return null;
   return trimmed.toLowerCase();
 }
 
+export function subscribeBestandWechsel(
+  listener: BestandWechselListener,
+): () => void {
+  bestandWechselListeners.add(listener);
+  return () => {
+    bestandWechselListeners.delete(listener);
+  };
+}
+
 export function setAktiverBestandPfad(pfad: string | null | undefined): void {
-  aktiverBestandPfad = normalizeBestandScopeKey(pfad);
+  const norm = normalizeBestandScopeKey(pfad);
+  if (norm === aktiverBestandPfad) {
+    return;
+  }
+  const prev = aktiverBestandPfad;
+  aktiverBestandPfad = norm;
+  for (const listener of Array.from(bestandWechselListeners)) {
+    listener(norm, prev);
+  }
 }
 
 export function getAktiverBestandPfad(): string | null {
@@ -90,10 +120,10 @@ export function istBeispielBestandPfad(
       return true;
     }
   }
-  const letztesSegment = norm.split(/[\\/]/).pop() ?? "";
+  const letztesSegment = norm.split(PATH_SPLIT_RE).pop() ?? "";
   return (
     letztesSegment === "beispiel" ||
-    /^beispiel-\d+$/.test(letztesSegment) ||
+    BEISPIEL_NUM_RE.test(letztesSegment) ||
     letztesSegment === "enhed-beispiel"
   );
 }

@@ -1,3 +1,4 @@
+import { useFocusTarget } from "../hooks/useFocusTarget";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -43,7 +44,10 @@ import {
   zaehlerstaende_stapel_speichern,
 } from "../lib/tauri";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ToggleSwitch } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 const ART_LABEL: Record<ZaehlerArt, string> = {
   kaltwasser: "Kaltwasser",
@@ -82,7 +86,13 @@ function pruefeEichfristStatus(
   return null;
 }
 
-export function ZaehlerView() {
+export interface ZaehlerViewProps {
+  focusZaehlerId?: number | null;
+  openStapelRequest?: boolean;
+  onHandled?: () => void;
+}
+
+export function ZaehlerView({ focusZaehlerId, openStapelRequest, onHandled }: ZaehlerViewProps = {}) {
   const heuteIso = useMemo(() => getHeuteIso(), []);
   const aktuellesJahr = useMemo(() => new Date().getFullYear(), []);
   const [jahr, setJahr] = useState<number>(aktuellesJahr);
@@ -94,6 +104,8 @@ export function ZaehlerView() {
   const [alleZaehler, setAlleZaehler] = useState<Zaehler[]>([]);
   const [zeilen, setZeilen] = useState<ZaehlerVerbrauchZeile[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
   const [error, setError] = useState<string | null>(null);
   const [infoHinweis, setInfoHinweis] = useState<string | null>(null);
   const [warnungBanner, setWarnungBanner] = useState<string | null>(null);
@@ -105,6 +117,15 @@ export function ZaehlerView() {
   const [historieByZaehler, setHistorieByZaehler] = useState<
     Record<number, Zaehlerstand[]>
   >({});
+  const [historieLoadingId, setHistorieLoadingId] = useState<number | null>(
+    null,
+  );
+  const showHistorieLoading = useDelayedLoading(
+    historieLoadingId !== null &&
+      historieLoadingId === expandedZaehlerId &&
+      historieByZaehler[expandedZaehlerId] === undefined,
+    150,
+  );
 
   // Zähler anlegen / bearbeiten
   const [zaehlerModalOpen, setZaehlerModalOpen] = useState(false);
@@ -166,6 +187,7 @@ export function ZaehlerView() {
   const [deleteBusy, setDeleteBusy] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const historieSeqRef = useRef(0);
 
   useEscapeKey(zaehlerModalOpen && !savingZaehler, () =>
     setZaehlerModalOpen(false),
@@ -194,6 +216,7 @@ export function ZaehlerView() {
       setEinheiten(einhs);
       setAlleZaehler(zListe);
       setZeilen(verbrauch.zeilen);
+      setHasLoaded(true);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(
@@ -228,21 +251,45 @@ export function ZaehlerView() {
     return zeilen.filter((z) => z.aktiv);
   }, [zeilen, zeigeInaktive]);
 
+  useEffect(() => {
+    if (focusZaehlerId != null) {
+      setObjektId(null);
+      if (zeilen.some(z => z.zaehler_id === focusZaehlerId && !z.aktiv)) setZeigeInaktive(true);
+      if (expandedZaehlerId !== focusZaehlerId) void toggleHistorie(focusZaehlerId);
+    } else if (openStapelRequest && hasLoaded && !loading) {
+      if (zeilen.some(z => z.aktiv)) openStapelModal();
+      else setInfoHinweis("Für die Ablesung muss ein aktiver Zähler vorhanden sein.");
+      onHandled?.();
+    }
+  }, [focusZaehlerId, openStapelRequest, hasLoaded, loading, zeilen, onHandled]);
+  useFocusTarget(focusZaehlerId != null && focusZaehlerId === expandedZaehlerId && objektId === null
+    ? "zaehler-" + focusZaehlerId : null, onHandled);
+
   async function toggleHistorie(zaehlerId: number) {
     if (expandedZaehlerId === zaehlerId) {
+      historieSeqRef.current += 1;
       setExpandedZaehlerId(null);
+      setHistorieLoadingId(null);
       return;
     }
+    const seq = ++historieSeqRef.current;
     setExpandedZaehlerId(zaehlerId);
+    setHistorieLoadingId(zaehlerId);
     try {
       const list = await zaehlerstaende_liste(zaehlerId);
+      if (seq !== historieSeqRef.current) return;
       setHistorieByZaehler((prev) => ({ ...prev, [zaehlerId]: list }));
     } catch (err) {
+      if (seq !== historieSeqRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Ablese-Historie konnte nicht geladen werden.",
       );
+    } finally {
+      if (seq === historieSeqRef.current) {
+        setHistorieLoadingId((prev) => (prev === zaehlerId ? null : prev));
+      }
     }
   }
 
@@ -566,7 +613,7 @@ export function ZaehlerView() {
   return (
     <div className="w-full space-y-5">
       {/* Einheitliche Steuerleiste */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
         <div className="flex flex-wrap items-center gap-2.5">
           <label className="sr-only" htmlFor="zaehler-objekt-filter">
             Objektfilter
@@ -603,22 +650,20 @@ export function ZaehlerView() {
             ))}
           </select>
 
-          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer pl-1">
-            <input
-              type="checkbox"
-              checked={zeigeInaktive}
-              onChange={(e) => setZeigeInaktive(e.target.checked)}
-              className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
-            />
-            <span>Gewechselte anzeigen</span>
-          </label>
+          <ToggleSwitch
+            checked={zeigeInaktive}
+            onChange={setZeigeInaktive}
+            label="Gewechselte anzeigen"
+            size="sm"
+            className="pl-1"
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={openStapelModal}
-            disabled={objekte.length === 0 || zeilen.filter((z) => z.aktiv).length === 0}
+            disabled={!hasLoaded || objekte.length === 0 || zeilen.filter((z) => z.aktiv).length === 0}
             className="btn-secondary"
           >
             <ClipboardList className="h-4 w-4" />
@@ -628,7 +673,7 @@ export function ZaehlerView() {
           <button
             type="button"
             onClick={openNeuerZaehler}
-            disabled={objekte.length === 0}
+            disabled={!hasLoaded || objekte.length === 0}
             className="btn-primary"
           >
             <Plus className="h-4 w-4" />
@@ -676,10 +721,12 @@ export function ZaehlerView() {
         </div>
       )}
 
-      {loading && zeilen.length === 0 ? (
-        <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
-          Zähler und Verbrauchsdaten werden geladen …
-        </div>
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
+            Zähler und Verbrauchsdaten werden geladen …
+          </div>
+        ) : null
       ) : sichtbareZeilen.length === 0 ? (
         <div className="surface-panel p-10 text-center space-y-3">
           <Gauge className="h-9 w-9 text-[var(--text-muted)] mx-auto" />
@@ -696,7 +743,7 @@ export function ZaehlerView() {
               <button
                 type="button"
                 onClick={openNeuerZaehler}
-                className="btn-primary"
+                className="btn-secondary"
               >
                 <Plus className="h-4 w-4" />
                 Ersten Zähler anlegen
@@ -712,7 +759,7 @@ export function ZaehlerView() {
               objekte.find((o) => o.id === z.objekt_id)?.bezeichnung ??
               `Objekt #${z.objekt_id}`;
             const isExpanded = expandedZaehlerId === z.zaehler_id;
-            const historie = historieByZaehler[z.zaehler_id] ?? [];
+            const historie = historieByZaehler[z.zaehler_id];
 
             const aktVal = Math.max(0, z.verbrauch_aktuell_tausendstel ?? 0);
             const vjVal = Math.max(0, z.verbrauch_vorjahr_tausendstel ?? 0);
@@ -727,9 +774,70 @@ export function ZaehlerView() {
                 : 0;
 
             return (
-              <div key={z.zaehler_id}>
+              <div key={z.zaehler_id} id={"zaehler-" + z.zaehler_id} tabIndex={-1} className="search-target">
                 <div className="p-5 space-y-3.5">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
+                  <ListCardHeader
+                    stackBelow="2xl"
+                    actions={
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openAblesungModal(z)}
+                          className="btn-ghost text-xs px-2.5 py-1.5"
+                        >
+                          <Plus className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                          Ablesung
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void toggleHistorie(z.zaehler_id)}
+                          aria-expanded={isExpanded}
+                          className="btn-ghost text-xs px-2.5 py-1.5"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                          Historie
+                        </button>
+                        {z.aktiv && (
+                          <button
+                            type="button"
+                            onClick={() => openWechselModal(z)}
+                            className="btn-ghost text-xs px-2.5 py-1.5"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Wechseln
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openEditZaehler(z.zaehler_id)}
+                          className="btn-ghost text-xs px-2 py-1.5"
+                          title="Zähler bearbeiten"
+                          aria-label={`Zähler ${z.bezeichnung} bearbeiten`}
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingDelete({
+                              kind: "zaehler",
+                              id: z.zaehler_id,
+                              label: `${z.bezeichnung} (${z.zaehlernummer})`,
+                            })
+                          }
+                          className="btn-destructive-outline text-xs px-2 py-1.5"
+                          title="Zähler löschen"
+                          aria-label={`Zähler ${z.bezeichnung} löschen`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    }
+                  >
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
@@ -794,63 +902,7 @@ export function ZaehlerView() {
                         )}
                       </div>
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => openAblesungModal(z)}
-                        className="btn-secondary text-xs px-2.5 py-1.5"
-                      >
-                        <Plus className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        Ablesung
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void toggleHistorie(z.zaehler_id)}
-                        aria-expanded={isExpanded}
-                        className="btn-secondary text-xs px-2.5 py-1.5"
-                      >
-                        {isExpanded ? (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5" />
-                        )}
-                        Historie
-                      </button>
-                      {z.aktiv && (
-                        <button
-                          type="button"
-                          onClick={() => openWechselModal(z)}
-                          className="btn-secondary text-xs px-2.5 py-1.5"
-                        >
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          Wechseln
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => openEditZaehler(z.zaehler_id)}
-                        className="btn-secondary text-xs px-2 py-1.5"
-                        title="Zähler bearbeiten"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPendingDelete({
-                            kind: "zaehler",
-                            id: z.zaehler_id,
-                            label: `${z.bezeichnung} (${z.zaehlernummer})`,
-                          })
-                        }
-                        className="btn-secondary text-xs px-2 py-1.5 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                        title="Zähler löschen"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                  </ListCardHeader>
 
                   {/* Horizontaler Vergleichsbalken Vorjahr vs. aktuelles Jahr */}
                   <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-3 items-center pt-1">
@@ -958,7 +1010,13 @@ export function ZaehlerView() {
                 {/* Aufklappbare Ablese-Historie (flache Hairline-Tabelle ohne inneren Kasten) */}
                 {isExpanded && (
                   <div className="border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)]/45 px-5 py-3.5">
-                    {historie.length === 0 ? (
+                    {historie === undefined ? (
+                      showHistorieLoading ? (
+                        <div className="text-xs text-[var(--text-muted)]">
+                          Ablese-Historie wird geladen …
+                        </div>
+                      ) : null
+                    ) : historie.length === 0 ? (
                       <div className="text-xs text-[var(--text-muted)]">
                         Noch keine Ablesungen für diesen Zähler gespeichert.
                       </div>
@@ -1004,8 +1062,9 @@ export function ZaehlerView() {
                                         datum: s.datum,
                                       })
                                     }
-                                    className="rounded p-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                                    className="btn-destructive-outline px-2 py-1 text-xs"
                                     title="Ablesung löschen"
+                                    aria-label={`Ablesung vom ${formatDatum(s.datum)} löschen`}
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
                                   </button>
@@ -1193,15 +1252,12 @@ export function ZaehlerView() {
               </div>
 
               {editingZaehler && (
-                <label className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={formAktiv}
-                    onChange={(e) => setFormAktiv(e.target.checked)}
-                    className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
-                  />
-                  <span>Zähler ist aktiv</span>
-                </label>
+                <ToggleSwitch
+                  checked={formAktiv}
+                  onChange={setFormAktiv}
+                  label="Zähler ist aktiv"
+                  size="sm"
+                />
               )}
 
               <div className="flex justify-end gap-2 pt-2">

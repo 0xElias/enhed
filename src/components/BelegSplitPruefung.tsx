@@ -477,7 +477,7 @@ export function BelegSplitPruefung({
           base64Daten={datei.base64}
           mimeType={datei.mimeType}
           dateiname={datei.dateiname}
-          className="h-[720px] sticky top-4"
+          className="h-[45rem] sticky top-4"
         />
 
         <form

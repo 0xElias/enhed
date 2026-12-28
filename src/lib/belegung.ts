@@ -76,6 +76,7 @@ export interface BelegungsSegment {
 }
 
 const MS_PER_DAY = 86_400_000;
+const ISO_DATE_EXACT_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 const MONAT_KURZ = [
   "Jan",
@@ -100,7 +101,7 @@ function pad2(n: number): string {
  * Parst ein ISO-Datum YYYY-MM-DD streng (inkl. Kalenderprüfung, z. B. Schaltjahre).
  */
 export function parseIsoParts(iso: string): [number, number, number] | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  const match = ISO_DATE_EXACT_RE.exec(iso.trim());
   if (!match) return null;
   const y = Number.parseInt(match[1], 10);
   const m = Number.parseInt(match[2], 10);
@@ -354,18 +355,38 @@ export function berechneBelegungsSegmente(
     endDay: number; // Number.POSITIVE_INFINITY für unbefristet
   }
 
-  const sichtbareVertraege: ParsedVertrag[] = [];
-
-  for (const v of einheitVertraege) {
-    const startDay = isoToUtcDay(v.vertragsbeginn);
-    const endDay =
+  const alleParsed: ParsedVertrag[] = einheitVertraege.map((v) => ({
+    vertrag: v,
+    startDay: isoToUtcDay(v.vertragsbeginn),
+    endDay:
       v.vertragsende !== null
         ? isoToUtcDay(v.vertragsende)
-        : Number.POSITIVE_INFINITY;
+        : Number.POSITIVE_INFINITY,
+  }));
 
-    if (endDay < fenster.startDay) {
-      if (lastEndedBeforeWindow === null || endDay > lastEndedBeforeWindow) {
-        lastEndedBeforeWindow = endDay;
+  const sichtbareVertraege: ParsedVertrag[] = [];
+
+  for (let i = 0; i < alleParsed.length; i++) {
+    const { vertrag: v, startDay, endDay } = alleParsed[i];
+    // Hat ein unbefristeter Vertrag einen später startenden Folgevertrag auf derselben Einheit,
+    // endet seine effektive Sichtbarkeit am Vortag des Folgevertrags, damit der Folgevertrag
+    // niemals hinter `cursor = fenster.endDay + 1` verdeckt wird.
+    let effectiveEndDay = endDay;
+    if (endDay === Number.POSITIVE_INFINITY) {
+      for (let j = i + 1; j < alleParsed.length; j++) {
+        if (alleParsed[j].startDay > startDay) {
+          effectiveEndDay = alleParsed[j].startDay - 1;
+          break;
+        }
+      }
+    }
+
+    if (effectiveEndDay < fenster.startDay) {
+      if (
+        lastEndedBeforeWindow === null ||
+        effectiveEndDay > lastEndedBeforeWindow
+      ) {
+        lastEndedBeforeWindow = effectiveEndDay;
       }
       continue;
     }
@@ -377,7 +398,11 @@ export function berechneBelegungsSegmente(
       continue;
     }
 
-    sichtbareVertraege.push({ vertrag: v, startDay, endDay });
+    sichtbareVertraege.push({
+      vertrag: v,
+      startDay,
+      endDay: effectiveEndDay,
+    });
   }
 
   const segmente: BelegungsSegment[] = [];
@@ -448,10 +473,13 @@ export function berechneBelegungsSegmente(
     const visStart = Math.max(clippedStart, cursor);
     if (visStart <= clippedEnd) {
       const sichtbareTage = clippedEnd - visStart + 1;
+      const echtEndeIso =
+        vertrag.vertragsende ??
+        (Number.isFinite(endDay) ? utcDayToIso(endDay) : null);
       const istGekuendigt =
         vertrag.vertragsende !== null && vertrag.vertragsende >= heuteIso;
       const istHistorisch =
-        vertrag.vertragsende !== null && vertrag.vertragsende < heuteIso;
+        echtEndeIso !== null && echtEndeIso < heuteIso;
       const istKuenftig = vertrag.vertragsbeginn > heuteIso;
       const kondition = getAktuelleMietkondition(
         konditionenByVertrag[vertrag.id] ?? [],
@@ -468,13 +496,13 @@ export function berechneBelegungsSegmente(
         istHistorisch,
         istKuenftig,
         echtStartIso: vertrag.vertragsbeginn,
-        echtEndeIso: vertrag.vertragsende,
+        echtEndeIso,
         sichtbarStartIso: utcDayToIso(visStart),
         sichtbarEndeIso: utcDayToIso(clippedEnd),
         sichtbareTage,
         gesamtTage:
-          vertrag.vertragsende !== null
-            ? diffDaysInclusive(vertrag.vertragsbeginn, vertrag.vertragsende)
+          echtEndeIso !== null
+            ? diffDaysInclusive(vertrag.vertragsbeginn, echtEndeIso)
             : null,
         fortgesetztLinks: startDay < fenster.startDay,
         fortgesetztRechts: endDay > fenster.endDay,

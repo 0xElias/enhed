@@ -248,6 +248,117 @@ fn format_tausendstel_mit_label(wert: i64, label: &str) -> String {
     format!("{}{},{:03} {}", vz, abs / 1000, abs % 1000, label)
 }
 
+fn datum_minus_ein_jahr(d: NaiveDate) -> Option<NaiveDate> {
+    if d.year() <= 1900 {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(d.year() - 1, d.month(), d.day())
+        .or_else(|| NaiveDate::from_ymd_opt(d.year() - 1, d.month(), 28))
+}
+
+fn buchung_schneidet_zeitraum(
+    b: &Buchung,
+    erstellt_am: &str,
+    r_von: NaiveDate,
+    r_bis: NaiveDate,
+) -> bool {
+    match (
+        b.leistungszeitraum_von.as_deref(),
+        b.leistungszeitraum_bis.as_deref(),
+    ) {
+        (Some(lz_von_str), Some(lz_bis_str))
+            if !lz_von_str.trim().is_empty() && !lz_bis_str.trim().is_empty() =>
+        {
+            let (Ok(lz_von), Ok(lz_bis)) = (parse_datum(lz_von_str), parse_datum(lz_bis_str)) else {
+                return false;
+            };
+            lz_bis >= lz_von && schnitt_tage(lz_von, lz_bis, r_von, r_bis) > 0
+        }
+        _ => {
+            let fallback_str = b
+                .leistungszeitraum_von
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(b.zahlungsdatum.as_deref())
+                .unwrap_or(erstellt_am);
+            let Ok(fb_datum) = parse_datum(fallback_str) else {
+                return false;
+            };
+            fb_datum >= r_von && fb_datum <= r_bis
+        }
+    }
+}
+
+fn nk_vorjahres_vollstaendigkeit_pruefen(
+    objekt_bezeichnung: &str,
+    p_von: NaiveDate,
+    p_bis: NaiveDate,
+    buchungen_mit_erstellt: &[(Buchung, String)],
+    schluessel_liste: &[NkUmlageschluessel],
+    ausgabe_anzahl_aktuell: &HashMap<String, usize>,
+    pruef_hinweise: &mut Vec<NkPruefHinweis>,
+) {
+    let (Some(vj_von), Some(vj_bis)) = (datum_minus_ein_jahr(p_von), datum_minus_ein_jahr(p_bis))
+    else {
+        return;
+    };
+
+    let mut ausgabe_anzahl_vorjahr: HashMap<String, usize> = HashMap::new();
+    for (b, erstellt_am) in buchungen_mit_erstellt {
+        if b.buchungsart != "ausgabe" {
+            continue;
+        }
+        let Some(ref ka) = b.kostenart else {
+            continue;
+        };
+        if ka == "instandhaltung" {
+            continue;
+        }
+        if buchung_schneidet_zeitraum(b, erstellt_am, vj_von, vj_bis) {
+            *ausgabe_anzahl_vorjahr.entry(ka.clone()).or_insert(0) += 1;
+        }
+    }
+
+    for ks in schluessel_liste {
+        if ks.kostenart == "instandhaltung" || ks.schluessel == "nicht_umlagefaehig" {
+            continue;
+        }
+        let anzahl_vorjahr = ausgabe_anzahl_vorjahr
+            .get(&ks.kostenart)
+            .copied()
+            .unwrap_or(0);
+        let anzahl_aktuell = ausgabe_anzahl_aktuell
+            .get(&ks.kostenart)
+            .copied()
+            .unwrap_or(0);
+
+        if anzahl_vorjahr >= 1 && anzahl_aktuell == 0 {
+            pruef_hinweise.push(NkPruefHinweis {
+                schweregrad: "hinweis".to_string(),
+                titel: format!("{} fehlt bisher im Zeitraum", ks.kostenart_bezeichnung),
+                beschreibung: format!(
+                    "{}: {} war im Vorjahreszeitraum ({}×) erfasst, fehlt im gewählten Zeitraum aber bisher vollständig.",
+                    objekt_bezeichnung, ks.kostenart_bezeichnung, anzahl_vorjahr
+                ),
+                buchung_id: None,
+            });
+        } else if anzahl_vorjahr >= 2 && anzahl_aktuell > 0 && anzahl_aktuell < anzahl_vorjahr {
+            pruef_hinweise.push(NkPruefHinweis {
+                schweregrad: "hinweis".to_string(),
+                titel: format!(
+                    "{} unvollständig ({} von {})",
+                    ks.kostenart_bezeichnung, anzahl_aktuell, anzahl_vorjahr
+                ),
+                beschreibung: format!(
+                    "{}: {} — bisher {} von {} Buchungen gegenüber dem Vorjahreszeitraum.",
+                    objekt_bezeichnung, ks.kostenart_bezeichnung, anzahl_aktuell, anzahl_vorjahr
+                ),
+                buchung_id: None,
+            });
+        }
+    }
+}
+
 fn schnitt_tage(a_von: NaiveDate, a_bis: NaiveDate, b_von: NaiveDate, b_bis: NaiveDate) -> i64 {
     let von = a_von.max(b_von);
     let bis = a_bis.min(b_bis);
@@ -592,9 +703,14 @@ fn berechne_personen_tage_fuer_einheit(
     total_tage
 }
 
+#[derive(Default)]
 struct KostenSammler {
     kosten_cent: i64,
     lohn_35a_cent: i64,
+    haus_kosten_cent: i64,
+    haus_lohn_35a_cent: i64,
+    einheit_kosten_cent: HashMap<i64, i64>,
+    einheit_lohn_35a_cent: HashMap<i64, i64>,
     anzahl_buchungen: usize,
 }
 
@@ -619,12 +735,12 @@ pub fn nk_abrechnung_berechnen_db(
     .collect::<Vec<_>>()
     .join(", ");
 
-    // Einheiten des Objekts (alle Einheiten im Nenner!)
+    // Bei gleichen Resten entscheidet die stabile ID, auch nach Umbenennen einer Einheit.
     let mut stmt_e = conn.prepare(
         "SELECT id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel,
                 zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
          FROM einheiten WHERE objekt_id = ?1
-         ORDER BY bezeichnung ASC, id ASC",
+         ORDER BY id ASC",
     )?;
     let einheiten = stmt_e
         .query_map(params![objekt_id], |r| {
@@ -783,9 +899,49 @@ pub fn nk_abrechnung_berechnen_db(
     }
 
     let mut pruef_hinweise: Vec<NkPruefHinweis> = Vec::new();
+    let einheiten_ids: HashSet<i64> = einheiten.iter().map(|e| e.id).collect();
+
+    // Vertragsüberlappungen auf derselben Einheit im Zeitraum prüfen
+    let mut vertraege_je_einheit: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, (v, _, _, _, _, _)) in vertraege_in_periode.iter().enumerate() {
+        vertraege_je_einheit
+            .entry(v.einheit_id)
+            .or_default()
+            .push(idx);
+    }
+    let mut ueberlappende_einheiten: HashSet<i64> = HashSet::new();
+    for (&eid, indices) in &vertraege_je_einheit {
+        if indices.len() >= 2 {
+            let mut zeitfenster: Vec<(NaiveDate, NaiveDate, &str)> = indices
+                .iter()
+                .map(|&i| {
+                    let (ref v, _, _, _, avon, abis) = vertraege_in_periode[i];
+                    (avon, abis, v.mietername.as_str())
+                })
+                .collect();
+            zeitfenster.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for paar in zeitfenster.windows(2) {
+                if paar[0].1 >= paar[1].0 {
+                    ueberlappende_einheiten.insert(eid);
+                    let einheit_bez = vertraege_in_periode[indices[0]].1.clone();
+                    pruef_hinweise.push(NkPruefHinweis {
+                        schweregrad: "warnung".to_string(),
+                        titel: format!("Überlappende Mietverträge ({})", einheit_bez),
+                        beschreibung: format!(
+                            "Auf Einheit '{}' überschneiden sich die Verträge von '{}' und '{}' im Abrechnungszeitraum. Bitte Vertragsdaten korrigieren.",
+                            einheit_bez, paar[0].2, paar[1].2
+                        ),
+                        buchung_id: None,
+                    });
+                    break;
+                }
+            }
+        }
+    }
 
     // 1. Kostenabgrenzung nach Leistungszeitraum (§ 556 BGB)
     let mut sammler_je_ka: HashMap<String, KostenSammler> = HashMap::new();
+    let mut ausgabe_anzahl_aktuell: HashMap<String, usize> = HashMap::new();
     let mut vorauszahlungen_je_vertrag: HashMap<i64, i64> = HashMap::new();
 
     for (b, erstellt_am) in &buchungen_mit_erstellt {
@@ -797,24 +953,61 @@ pub fn nk_abrechnung_berechnen_db(
                 let Some(vid) = b.vertrag_id else {
                     continue;
                 };
-                let ref_datum = b
-                    .leistungszeitraum_von
-                    .as_deref()
-                    .or(b.zahlungsdatum.as_deref());
-                let Some(ref_str) = ref_datum else {
-                    continue;
-                };
-                if ref_str >= von_str.as_str() && ref_str <= bis_str.as_str() {
-                    let kond = kondition_fuer_buchung(&konditionen_nach_vertrag, vid, ref_str);
-                    let (_, nk_cent) = teile_miete_ist_cent(b.betrag_brutto_cent, kond);
-                    *vorauszahlungen_je_vertrag.entry(vid).or_insert(0) += nk_cent;
+                match (
+                    b.leistungszeitraum_von.as_deref(),
+                    b.leistungszeitraum_bis.as_deref(),
+                ) {
+                    (Some(lz_von_str), Some(lz_bis_str))
+                        if !lz_von_str.trim().is_empty() && !lz_bis_str.trim().is_empty() =>
+                    {
+                        let (Ok(lz_von), Ok(lz_bis)) =
+                            (parse_datum(lz_von_str), parse_datum(lz_bis_str))
+                        else {
+                            continue;
+                        };
+                        if lz_bis < lz_von {
+                            continue;
+                        }
+                        let gesamt_tage = (lz_bis - lz_von).num_days() + 1;
+                        let schnitt = schnitt_tage(lz_von, lz_bis, p_von, p_bis);
+                        if schnitt <= 0 {
+                            continue;
+                        }
+                        let stichtag_kond = lz_von.max(p_von).format("%Y-%m-%d").to_string();
+                        let kond =
+                            kondition_fuer_buchung(&konditionen_nach_vertrag, vid, &stichtag_kond);
+                        let (_, nk_cent) = teile_miete_ist_cent(b.betrag_brutto_cent, kond);
+                        let anteilig_nk = anteilig_i64(nk_cent, schnitt, gesamt_tage);
+                        *vorauszahlungen_je_vertrag.entry(vid).or_insert(0) += anteilig_nk;
+                    }
+                    _ => {
+                        let ref_datum = b
+                            .leistungszeitraum_von
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(b.zahlungsdatum.as_deref());
+                        let Some(ref_str) = ref_datum else {
+                            continue;
+                        };
+                        let Ok(fb_datum) = parse_datum(ref_str) else {
+                            continue;
+                        };
+                        if fb_datum >= p_von && fb_datum <= p_bis {
+                            let kond =
+                                kondition_fuer_buchung(&konditionen_nach_vertrag, vid, ref_str);
+                            let (_, nk_cent) = teile_miete_ist_cent(b.betrag_brutto_cent, kond);
+                            *vorauszahlungen_je_vertrag.entry(vid).or_insert(0) += nk_cent;
+                        }
+                    }
                 }
             }
             "ausgabe" | "gutschrift" => {
                 // Betrag als positive Kosten (Ausgaben negativ in DB -> positiv; Gutschrift positiv -> mindert Kosten)
-                let roh_kosten_cent = -b.betrag_brutto_cent;
+                let roh_kosten_cent = b.betrag_brutto_cent.saturating_neg();
                 let roh_35a_cent = if b.buchungsart == "ausgabe" {
                     b.lohnanteil_35a_cent
+                        .max(0)
+                        .min(roh_kosten_cent.max(0))
                 } else {
                     0
                 };
@@ -829,7 +1022,19 @@ pub fn nk_abrechnung_berechnen_db(
                         let lz_von = parse_datum(lz_von_str)?;
                         let lz_bis = parse_datum(lz_bis_str)?;
                         if lz_bis < lz_von {
-                            (0, 0, false)
+                            pruef_hinweise.push(NkPruefHinweis {
+                                schweregrad: "warnung".to_string(),
+                                titel: "Ungültiger Leistungszeitraum (Ende vor Beginn)".to_string(),
+                                beschreibung: format!(
+                                    "{} ({}) hat einen rückläufigen Leistungszeitraum ({} bis {}) und konnte nicht abgegrenzt werden.",
+                                    b.aussteller.as_deref().unwrap_or("Buchung"),
+                                    b.beschreibung.as_deref().unwrap_or("ohne Beschreibung"),
+                                    lz_von_str,
+                                    lz_bis_str,
+                                ),
+                                buchung_id: Some(b.id),
+                            });
+                            continue;
                         } else {
                             let gesamt_tage = (lz_bis - lz_von).num_days() + 1;
                             let schnitt = schnitt_tage(lz_von, lz_bis, p_von, p_bis);
@@ -904,14 +1109,33 @@ pub fn nk_abrechnung_berechnen_db(
                     continue;
                 };
 
-                let entry = sammler_je_ka.entry(ka.clone()).or_insert(KostenSammler {
-                    kosten_cent: 0,
-                    lohn_35a_cent: 0,
-                    anzahl_buchungen: 0,
-                });
+                let entry = sammler_je_ka.entry(ka.clone()).or_default();
                 entry.kosten_cent += anteil_kosten;
                 entry.lohn_35a_cent += anteil_35a;
                 entry.anzahl_buchungen += 1;
+                if let Some(eid) = b.einheit_id {
+                    if einheiten_ids.contains(&eid) {
+                        *entry.einheit_kosten_cent.entry(eid).or_insert(0) += anteil_kosten;
+                        *entry.einheit_lohn_35a_cent.entry(eid).or_insert(0) += anteil_35a;
+                    } else {
+                        pruef_hinweise.push(NkPruefHinweis {
+                            schweregrad: "warnung".to_string(),
+                            titel: "Buchung mit fremder Einheit".to_string(),
+                            beschreibung: format!(
+                                "{} ({}) verweist auf eine Einheit außerhalb dieses Objekts und verbleibt beim Vermieter.",
+                                b.aussteller.as_deref().unwrap_or("Buchung"),
+                                b.beschreibung.as_deref().unwrap_or("ohne Beschreibung"),
+                            ),
+                            buchung_id: Some(b.id),
+                        });
+                    }
+                } else {
+                    entry.haus_kosten_cent += anteil_kosten;
+                    entry.haus_lohn_35a_cent += anteil_35a;
+                }
+                if b.buchungsart == "ausgabe" {
+                    *ausgabe_anzahl_aktuell.entry(ka.clone()).or_insert(0) += 1;
+                }
             }
             _ => {}
         }
@@ -919,20 +1143,30 @@ pub fn nk_abrechnung_berechnen_db(
 
     // 2. Umlageschlüssel & Direktzuordnungen laden
     let schluessel_liste = nk_umlageschluessel_liste_db(conn, objekt_id)?;
+
+    nk_vorjahres_vollstaendigkeit_pruefen(
+        &objekt.bezeichnung,
+        p_von,
+        p_bis,
+        &buchungen_mit_erstellt,
+        &schluessel_liste,
+        &ausgabe_anzahl_aktuell,
+        &mut pruef_hinweise,
+    );
     let direkt_liste = nk_direktzuordnungen_liste_db(conn, objekt_id, &von_str, &bis_str)?;
     let mut direkt_map: HashMap<(String, i64), i64> = HashMap::new();
     for d in direkt_liste {
         direkt_map.insert((d.kostenart, d.einheit_id), d.betrag_cent);
     }
 
-    // Zähler für verbrauch_zaehler laden (nur Endpunkte der Kette: ersetzt_durch_id IS NULL,
-    // damit bei Zählerwechsel nichts doppelt gezählt wird)
+    // Zähler für verbrauch_zaehler laden (nur aktive Endpunkte der Kette: ersetzt_durch_id IS NULL AND aktiv = 1,
+    // damit deaktivierte Zähler ignoriert und Wechselketten nicht doppelt gezählt werden)
     let mut zaehler_nach_art: HashMap<String, Vec<(Option<i64>, i64, String)>> = HashMap::new();
     {
         let mut stmt_z = conn.prepare(
             "SELECT id, einheit_id, art, bezeichnung
              FROM zaehler
-             WHERE objekt_id = ?1 AND ersetzt_durch_id IS NULL
+             WHERE objekt_id = ?1 AND ersetzt_durch_id IS NULL AND aktiv = 1
              ORDER BY id ASC",
         )?;
         let rows_z = stmt_z.query_map(params![objekt_id], |r| {
@@ -964,6 +1198,8 @@ pub fn nk_abrechnung_berechnen_db(
         let sammler = sammler_je_ka.get(&ks.kostenart);
         let gesamt_kosten_cent = sammler.map(|s| s.kosten_cent).unwrap_or(0);
         let gesamt_35a_cent = sammler.map(|s| s.lohn_35a_cent).unwrap_or(0);
+        let haus_kosten_cent = sammler.map(|s| s.haus_kosten_cent).unwrap_or(0);
+        let haus_35a_cent = sammler.map(|s| s.haus_lohn_35a_cent).unwrap_or(0);
         let anzahl_buchungen = sammler.map(|s| s.anzahl_buchungen).unwrap_or(0);
 
         let hat_direkt_eintraege = ks.schluessel == "direkt"
@@ -999,6 +1235,7 @@ pub fn nk_abrechnung_berechnen_db(
         let mut einheit_anteile_cent: HashMap<i64, i64> = HashMap::new();
         let mut einheit_anteile_35a_cent: HashMap<i64, i64> = HashMap::new();
         let mut einheit_labels: HashMap<i64, String> = HashMap::new();
+        let mut einheit_personen_tage_map: HashMap<i64, i64> = HashMap::new();
         let mut verteilungsbasis_label = String::new();
 
         match ks.schluessel.as_str() {
@@ -1009,16 +1246,16 @@ pub fn nk_abrechnung_berechnen_db(
                     .collect();
                 let nenner: i64 = gewichte.iter().sum();
                 verteilungsbasis_label = format_flaeche(nenner);
-                if nenner <= 0 {
+                if nenner <= 0 && haus_kosten_cent != 0 {
                     pruef_hinweise.push(NkPruefHinweis {
                         schweregrad: "warnung".to_string(),
                         titel: format!("Keine Wohnfläche für {}", ks.kostenart_bezeichnung),
                         beschreibung: "Die Gesamtwohnfläche des Objekts ist 0 m². Kosten bleiben beim Vermieter.".into(),
                         buchung_id: None,
                     });
-                } else {
-                    let anteile_k = verteile_nach_gewichten(gesamt_kosten_cent, &gewichte, nenner);
-                    let anteile_35 = verteile_nach_gewichten(gesamt_35a_cent, &gewichte, nenner);
+                } else if nenner > 0 {
+                    let anteile_k = verteile_nach_gewichten(haus_kosten_cent, &gewichte, nenner);
+                    let anteile_35 = verteile_nach_gewichten(haus_35a_cent, &gewichte, nenner);
                     for (idx, e) in einheiten.iter().enumerate() {
                         einheit_anteile_cent.insert(e.id, anteile_k[idx]);
                         einheit_anteile_35a_cent.insert(e.id, anteile_35[idx]);
@@ -1031,8 +1268,8 @@ pub fn nk_abrechnung_berechnen_db(
                 let nenner = gewichte.len() as i64;
                 verteilungsbasis_label = format!("{} Einheiten", nenner);
                 if nenner > 0 {
-                    let anteile_k = verteile_nach_gewichten(gesamt_kosten_cent, &gewichte, nenner);
-                    let anteile_35 = verteile_nach_gewichten(gesamt_35a_cent, &gewichte, nenner);
+                    let anteile_k = verteile_nach_gewichten(haus_kosten_cent, &gewichte, nenner);
+                    let anteile_35 = verteile_nach_gewichten(haus_35a_cent, &gewichte, nenner);
                     for (idx, e) in einheiten.iter().enumerate() {
                         einheit_anteile_cent.insert(e.id, anteile_k[idx]);
                         einheit_anteile_35a_cent.insert(e.id, anteile_35[idx]);
@@ -1047,20 +1284,21 @@ pub fn nk_abrechnung_berechnen_db(
                         .get(&e.id)
                         .map(|liste| berechne_personen_tage_fuer_einheit(liste, p_von, p_bis))
                         .unwrap_or(0);
+                    einheit_personen_tage_map.insert(e.id, pt);
                     gewichte.push(pt);
                 }
                 let nenner: i64 = gewichte.iter().sum();
                 verteilungsbasis_label = format!("{} Personentage", nenner);
-                if nenner <= 0 {
+                if nenner <= 0 && haus_kosten_cent != 0 {
                     pruef_hinweise.push(NkPruefHinweis {
                         schweregrad: "warnung".to_string(),
                         titel: format!("Keine Personentage für {}", ks.kostenart_bezeichnung),
                         beschreibung: "Für keine Einheit sind Personenzahlen im Abrechnungszeitraum hinterlegt. Kosten bleiben beim Vermieter.".into(),
                         buchung_id: None,
                     });
-                } else {
-                    let anteile_k = verteile_nach_gewichten(gesamt_kosten_cent, &gewichte, nenner);
-                    let anteile_35 = verteile_nach_gewichten(gesamt_35a_cent, &gewichte, nenner);
+                } else if nenner > 0 {
+                    let anteile_k = verteile_nach_gewichten(haus_kosten_cent, &gewichte, nenner);
+                    let anteile_35 = verteile_nach_gewichten(haus_35a_cent, &gewichte, nenner);
                     for (idx, e) in einheiten.iter().enumerate() {
                         einheit_anteile_cent.insert(e.id, anteile_k[idx]);
                         einheit_anteile_35a_cent.insert(e.id, anteile_35[idx]);
@@ -1072,24 +1310,31 @@ pub fn nk_abrechnung_berechnen_db(
                 let z_art = ks.zaehler_art.as_deref().unwrap_or("");
                 let z_liste = zaehler_nach_art.get(z_art).cloned().unwrap_or_default();
                 let mut verbrauch_je_einheit: HashMap<i64, i64> = HashMap::new();
-                let mut allgemein_verbrauch: i64 = 0;
+                let mut einheiten_mit_zaehler: HashSet<i64> = HashSet::new();
                 let mut fehlende_ablesungen: Vec<String> = Vec::new();
                 let mut einheit_label_str = "Einheiten".to_string();
 
-                if let Some((_, zid, _)) = z_liste.first() {
+                let erster_einheits_zaehler = z_liste
+                    .iter()
+                    .find(|(eid_opt, _, _)| eid_opt.is_some())
+                    .or_else(|| z_liste.first());
+                if let Some((_, zid, _)) = erster_einheits_zaehler {
                     if let Ok(z_obj) = crate::zaehler::zaehler_lesen(conn, *zid) {
                         einheit_label_str = z_obj.einheit_label;
                     }
                 }
 
+                // Nur Einheits-Unterzähler (einheit_id IS NOT NULL) bilden die Verteilungsbasis;
+                // ein Gebäude-Hauptzähler (einheit_id IS NULL) misst bereits die Summe des Hauses
+                // und darf den Nenner niemals verdoppeln!
                 for (eid_opt, zid, z_bez) in &z_liste {
+                    let Some(eid) = *eid_opt else {
+                        continue;
+                    };
+                    einheiten_mit_zaehler.insert(eid);
                     match berechne_periodenverbrauch_tausendstel(conn, *zid, &von_str, &bis_str)? {
                         Some(v) if v >= 0 => {
-                            if let Some(eid) = eid_opt {
-                                *verbrauch_je_einheit.entry(*eid).or_insert(0) += v;
-                            } else {
-                                allgemein_verbrauch += v;
-                            }
+                            *verbrauch_je_einheit.entry(eid).or_insert(0) += v;
                         }
                         Some(_) => {
                             fehlende_ablesungen.push(format!("{} (negativer Verbrauch)", z_bez));
@@ -1100,22 +1345,34 @@ pub fn nk_abrechnung_berechnen_db(
                     }
                 }
 
-                if z_liste.is_empty() || !fehlende_ablesungen.is_empty() {
-                    let grund = if z_liste.is_empty() {
-                        format!("Keine Zähler der Art '{}' im Objekt vorhanden.", z_art)
-                    } else {
-                        format!(
-                            "Fehlende Verbrauchsdaten für Zähler: {}.",
+                let ungemessene_einheiten: Vec<String> = einheiten
+                    .iter()
+                    .filter(|e| !einheiten_mit_zaehler.contains(&e.id))
+                    .map(|e| e.bezeichnung.clone())
+                    .collect();
+
+                if !ungemessene_einheiten.is_empty() || !fehlende_ablesungen.is_empty() {
+                    let mut gruende = Vec::new();
+                    if !ungemessene_einheiten.is_empty() {
+                        gruende.push(format!(
+                            "Einheiten ohne aktiven Zähler ({}): {}.",
+                            z_art,
+                            ungemessene_einheiten.join(", ")
+                        ));
+                    }
+                    if !fehlende_ablesungen.is_empty() {
+                        gruende.push(format!(
+                            "Fehlende oder ungültige Verbrauchsdaten für Zähler: {}.",
                             fehlende_ablesungen.join(", ")
-                        )
-                    };
+                        ));
+                    }
                     pruef_hinweise.push(NkPruefHinweis {
-                        schweregrad: "hinweis".to_string(),
+                        schweregrad: "warnung".to_string(),
                         titel: format!(
                             "Zählerdaten unvollständig ({})",
                             ks.kostenart_bezeichnung
                         ),
-                        beschreibung: grund,
+                        beschreibung: gruende.join(" "),
                         buchung_id: None,
                     });
                 }
@@ -1124,14 +1381,13 @@ pub fn nk_abrechnung_berechnen_db(
                     .iter()
                     .map(|e| verbrauch_je_einheit.get(&e.id).copied().unwrap_or(0))
                     .collect();
-                let summe_einheiten_verbrauch: i64 = gewichte.iter().sum();
-                let nenner = summe_einheiten_verbrauch + allgemein_verbrauch;
+                let nenner: i64 = gewichte.iter().sum();
                 verteilungsbasis_label =
                     format_tausendstel_mit_label(nenner, &einheit_label_str);
 
                 if nenner > 0 {
-                    let anteile_k = verteile_nach_gewichten(gesamt_kosten_cent, &gewichte, nenner);
-                    let anteile_35 = verteile_nach_gewichten(gesamt_35a_cent, &gewichte, nenner);
+                    let anteile_k = verteile_nach_gewichten(haus_kosten_cent, &gewichte, nenner);
+                    let anteile_35 = verteile_nach_gewichten(haus_35a_cent, &gewichte, nenner);
                     for (idx, e) in einheiten.iter().enumerate() {
                         einheit_anteile_cent.insert(e.id, anteile_k[idx]);
                         einheit_anteile_35a_cent.insert(e.id, anteile_35[idx]);
@@ -1140,11 +1396,11 @@ pub fn nk_abrechnung_berechnen_db(
                             format_tausendstel_mit_label(gewichte[idx], &einheit_label_str),
                         );
                     }
-                } else {
+                } else if haus_kosten_cent != 0 {
                     pruef_hinweise.push(NkPruefHinweis {
                         schweregrad: "warnung".to_string(),
                         titel: format!("Kein Zählerverbrauch für {}", ks.kostenart_bezeichnung),
-                        beschreibung: "Gesamtverbrauch ist 0; Kosten bleiben beim Vermieter.".into(),
+                        beschreibung: "Gesamtverbrauch der Einheitszähler ist 0; Kosten bleiben beim Vermieter.".into(),
                         buchung_id: None,
                     });
                 }
@@ -1182,35 +1438,176 @@ pub fn nk_abrechnung_berechnen_db(
             _ => {}
         }
 
-        // Zeitanteilige Umlegung auf Verträge innerhalb des Abrechnungszeitraums
-        for (v, _, _, aktive_tage, _, _) in &vertraege_in_periode {
-            let anteil_einheit_cent = einheit_anteile_cent.get(&v.einheit_id).copied().unwrap_or(0);
-            let anteil_einheit_35a = einheit_anteile_35a_cent
-                .get(&v.einheit_id)
-                .copied()
-                .unwrap_or(0);
-            let mieter_betrag_cent = anteilig_i64(anteil_einheit_cent, *aktive_tage, periode_tage);
-            let lohnanteil_35a_cent = anteilig_i64(anteil_einheit_35a, *aktive_tage, periode_tage);
+        // Direkt auf eine Einheit gebuchte Ausgaben/Gutschriften (b.einheit_id == Some(eid))
+        // bei Verteilungsschlüsseln unmittelbar dieser Einheit zuschlagen (nicht auf andere Einheiten streuen).
+        if ks.schluessel != "direkt" {
+            if let Some(s) = sammler {
+                for e in &einheiten {
+                    if let Some(&ek) = s.einheit_kosten_cent.get(&e.id) {
+                        *einheit_anteile_cent.entry(e.id).or_insert(0) += ek;
+                        einheit_labels
+                            .entry(e.id)
+                            .or_insert_with(|| "Direktbuchung Einheit".to_string());
+                    }
+                    if let Some(&el) = s.einheit_lohn_35a_cent.get(&e.id) {
+                        *einheit_anteile_35a_cent.entry(e.id).or_insert(0) += el;
+                    }
+                }
+            }
+        }
 
-            umgelegt_mieter_ka += mieter_betrag_cent;
+        // Umlegung je Einheit auf die aktiven Verträge im Abrechnungszeitraum
+        // (rundungstreu über verteile_nach_gewichten, ohne doppelte Zeit-Kürzung bei personen_tage!)
+        for e in &einheiten {
+            let Some(v_indices) = vertraege_je_einheit.get(&e.id) else {
+                continue;
+            };
+            let anteil_einheit_cent = einheit_anteile_cent.get(&e.id).copied().unwrap_or(0);
+            let anteil_einheit_35a = einheit_anteile_35a_cent.get(&e.id).copied().unwrap_or(0);
+            let ist_ueberlappend = ueberlappende_einheiten.contains(&e.id);
 
-            if let Some(pos_vec) = positionen_je_vertrag.get_mut(&v.id) {
-                pos_vec.push(NkMieterKostenPosition {
-                    kostenart: ks.kostenart.clone(),
-                    kostenart_bezeichnung: ks.kostenart_bezeichnung.clone(),
-                    schluessel: ks.schluessel.clone(),
-                    gesamtkosten_cent: gesamt_kosten_cent,
-                    verteilungsbasis_label: verteilungsbasis_label.clone(),
-                    einheit_anteil_label: einheit_labels
-                        .get(&v.einheit_id)
-                        .cloned()
-                        .unwrap_or_else(|| "—".to_string()),
-                    anteil_einheit_cent,
-                    zeitanteil_tage: *aktive_tage,
-                    periode_tage,
-                    mieter_betrag_cent,
-                    lohnanteil_35a_cent,
-                });
+            let (vertrags_betraege, vertrags_35a, vertrags_labels): (
+                Vec<i64>,
+                Vec<i64>,
+                Vec<String>,
+            ) = if ks.schluessel == "personen_tage" {
+                let pt_einheit = einheit_personen_tage_map.get(&e.id).copied().unwrap_or(0);
+                let pt_je_vertrag: Vec<i64> = v_indices
+                    .iter()
+                    .map(|&idx| {
+                        let (_, _, _, _, avon, abis) = vertraege_in_periode[idx];
+                        personen_nach_einheit
+                            .get(&e.id)
+                            .map(|liste| berechne_personen_tage_fuer_einheit(liste, avon, abis))
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let labels: Vec<String> = pt_je_vertrag
+                    .iter()
+                    .map(|pt| format!("{} P-Tage", pt))
+                    .collect();
+
+                if pt_einheit <= 0 {
+                    if anteil_einheit_cent == 0 && anteil_einheit_35a == 0 {
+                        (
+                            vec![0; v_indices.len()],
+                            vec![0; v_indices.len()],
+                            labels,
+                        )
+                    } else {
+                        let tage_vec: Vec<i64> = v_indices
+                            .iter()
+                            .map(|&idx| vertraege_in_periode[idx].3)
+                            .collect();
+                        let sum_t: i64 = tage_vec.iter().sum();
+                        if !ist_ueberlappend && sum_t <= periode_tage {
+                            let mut gew = tage_vec;
+                            if sum_t < periode_tage {
+                                gew.push(periode_tage - sum_t);
+                            }
+                            let mut bk =
+                                verteile_nach_gewichten(anteil_einheit_cent, &gew, periode_tage);
+                            let mut b35 =
+                                verteile_nach_gewichten(anteil_einheit_35a, &gew, periode_tage);
+                            bk.truncate(v_indices.len());
+                            b35.truncate(v_indices.len());
+                            (bk, b35, labels)
+                        } else {
+                            let bk = tage_vec
+                                .iter()
+                                .map(|&t| anteilig_i64(anteil_einheit_cent, t, periode_tage))
+                                .collect();
+                            let b35 = tage_vec
+                                .iter()
+                                .map(|&t| anteilig_i64(anteil_einheit_35a, t, periode_tage))
+                                .collect();
+                            (bk, b35, labels)
+                        }
+                    }
+                } else {
+                    let sum_pt: i64 = pt_je_vertrag.iter().sum();
+                    if !ist_ueberlappend && sum_pt <= pt_einheit {
+                        let mut gew = pt_je_vertrag;
+                        if sum_pt < pt_einheit {
+                            gew.push(pt_einheit - sum_pt);
+                        }
+                        let mut bk =
+                            verteile_nach_gewichten(anteil_einheit_cent, &gew, pt_einheit);
+                        let mut b35 =
+                            verteile_nach_gewichten(anteil_einheit_35a, &gew, pt_einheit);
+                        bk.truncate(v_indices.len());
+                        b35.truncate(v_indices.len());
+                        (bk, b35, labels)
+                    } else {
+                        let bk = pt_je_vertrag
+                            .iter()
+                            .map(|&pt| anteilig_i64(anteil_einheit_cent, pt, pt_einheit))
+                            .collect();
+                        let b35 = pt_je_vertrag
+                            .iter()
+                            .map(|&pt| anteilig_i64(anteil_einheit_35a, pt, pt_einheit))
+                            .collect();
+                        (bk, b35, labels)
+                    }
+                }
+            } else {
+                let tage_vec: Vec<i64> = v_indices
+                    .iter()
+                    .map(|&idx| vertraege_in_periode[idx].3)
+                    .collect();
+                let sum_tage: i64 = tage_vec.iter().sum();
+                let basis_label = einheit_labels
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or_else(|| "—".to_string());
+                let labels = vec![basis_label; v_indices.len()];
+
+                if !ist_ueberlappend && sum_tage <= periode_tage {
+                    let mut gew = tage_vec;
+                    if sum_tage < periode_tage {
+                        gew.push(periode_tage - sum_tage);
+                    }
+                    let mut bk =
+                        verteile_nach_gewichten(anteil_einheit_cent, &gew, periode_tage);
+                    let mut b35 =
+                        verteile_nach_gewichten(anteil_einheit_35a, &gew, periode_tage);
+                    bk.truncate(v_indices.len());
+                    b35.truncate(v_indices.len());
+                    (bk, b35, labels)
+                } else {
+                    let bk = tage_vec
+                        .iter()
+                        .map(|&t| anteilig_i64(anteil_einheit_cent, t, periode_tage))
+                        .collect();
+                    let b35 = tage_vec
+                        .iter()
+                        .map(|&t| anteilig_i64(anteil_einheit_35a, t, periode_tage))
+                        .collect();
+                    (bk, b35, labels)
+                }
+            };
+
+            for (pos_i, &v_idx) in v_indices.iter().enumerate() {
+                let (ref v, _, _, aktive_tage, _, _) = vertraege_in_periode[v_idx];
+                let mieter_betrag_cent = vertrags_betraege[pos_i];
+                let lohnanteil_35a_cent = vertrags_35a[pos_i];
+                umgelegt_mieter_ka += mieter_betrag_cent;
+
+                if let Some(pos_vec) = positionen_je_vertrag.get_mut(&v.id) {
+                    pos_vec.push(NkMieterKostenPosition {
+                        kostenart: ks.kostenart.clone(),
+                        kostenart_bezeichnung: ks.kostenart_bezeichnung.clone(),
+                        schluessel: ks.schluessel.clone(),
+                        gesamtkosten_cent: gesamt_kosten_cent,
+                        verteilungsbasis_label: verteilungsbasis_label.clone(),
+                        einheit_anteil_label: vertrags_labels[pos_i].clone(),
+                        anteil_einheit_cent,
+                        zeitanteil_tage: aktive_tage,
+                        periode_tage,
+                        mieter_betrag_cent,
+                        lohnanteil_35a_cent,
+                    });
+                }
             }
         }
 
@@ -1333,10 +1730,89 @@ pub fn nk_abrechnung_abschliessen_db(
     zeitraum_bis: &str,
 ) -> AppResult<NkAbschliessenErgebnis> {
     let ergebnis = nk_abrechnung_berechnen_db(conn, objekt_id, zeitraum_von, zeitraum_bis)?;
+
+    // Abschluss blockieren, falls sich Verträge auf derselben Einheit im Zeitraum überschneiden
+    let mut zeitfenster_je_einheit: HashMap<i64, Vec<(NaiveDate, NaiveDate, &str, &str)>> =
+        HashMap::new();
+    for m in &ergebnis.mieter_abrechnungen {
+        let avon = parse_datum(&m.zeitraum_von)?;
+        let abis = parse_datum(&m.zeitraum_bis)?;
+        zeitfenster_je_einheit
+            .entry(m.einheit_id)
+            .or_default()
+            .push((avon, abis, m.mietername.as_str(), m.einheit_bezeichnung.as_str()));
+    }
+    for liste in zeitfenster_je_einheit.values_mut() {
+        if liste.len() >= 2 {
+            liste.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for paar in liste.windows(2) {
+                if paar[0].1 >= paar[1].0 {
+                    return Err(AppError::Validierung(format!(
+                        "Die Abrechnung kann nicht abgeschlossen werden, da sich auf Einheit '{}' die Verträge von '{}' und '{}' zeitlich überschneiden.",
+                        paar[0].3, paar[0].2, paar[1].2
+                    )));
+                }
+            }
+        }
+    }
+
     let (p_von, _, _) = validiere_zeitraum(zeitraum_von, zeitraum_bis)?;
     let jahr = p_von.year();
 
     let tx = conn.transaction()?;
+
+    // Bestehende Abrechnungsbuchungen dieses Objekts und Zeitraums prüfen
+    let aktive_salden: HashMap<i64, i64> = ergebnis
+        .mieter_abrechnungen
+        .iter()
+        .filter(|m| m.saldo_cent != 0)
+        .map(|m| (m.vertrag_id, m.saldo_cent))
+        .collect();
+
+    {
+        let mut stmt_alt = tx.prepare(
+            "SELECT id, vertrag_id, zahlungsstatus, betrag_brutto_cent
+             FROM buchungen
+             WHERE buchungsart = 'nk_abrechnung_vorjahr'
+               AND objekt_id = ?1
+               AND leistungszeitraum_von = ?2
+               AND leistungszeitraum_bis = ?3",
+        )?;
+        let alt_zeilen: Vec<(i64, Option<i64>, String, i64)> = stmt_alt
+            .query_map(
+                params![objekt_id, &ergebnis.zeitraum_von, &ergebnis.zeitraum_bis],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt_alt);
+
+        for (bid, vid_opt, z_status, alt_betrag) in alt_zeilen {
+            let ziel_saldo = vid_opt.and_then(|vid| aktive_salden.get(&vid).copied());
+            match ziel_saldo {
+                None => {
+                    if z_status == "bezahlt" && alt_betrag != 0 {
+                        return Err(AppError::Validierung(
+                            "Eine bereits als bezahlt markierte NK-Abrechnungsbuchung dieses Zeitraums hat nun einen Saldo von 0,00 € oder gehört zu keinem aktiven Vertrag mehr. Bitte Zahlung/Bankzuordnung zuerst zurücksetzen."
+                                .into(),
+                        ));
+                    }
+                    if z_status != "bezahlt" {
+                        tx.execute(
+                            "DELETE FROM buchungen WHERE id = ?1 AND zahlungsstatus = 'offen'",
+                            params![bid],
+                        )?;
+                    }
+                }
+                Some(neu_saldo) if z_status == "bezahlt" && alt_betrag != neu_saldo => {
+                    return Err(AppError::Validierung(
+                        "Für mindestens einen Vertrag existiert bereits eine als bezahlt markierte NK-Abrechnungsbuchung mit abweichendem Betrag. Bitte setzen Sie die Zahlung bzw. Bankzuordnung zuerst zurück, bevor Sie den Abschluss mit geändertem Saldo erneuern."
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
 
     tx.execute(
         "INSERT INTO nk_abrechnungen (objekt_id, jahr, zeitraum_von, zeitraum_bis, status, abgeschlossen_am)
@@ -1361,35 +1837,38 @@ pub fn nk_abrechnung_abschliessen_db(
             ergebnis.zeitraum_von, ergebnis.zeitraum_bis, m.einheit_bezeichnung
         );
 
-        let bestehend_id: Option<i64> = tx
+        let bestehend: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM buchungen
+                "SELECT id, zahlungsstatus FROM buchungen
                  WHERE buchungsart = 'nk_abrechnung_vorjahr'
                    AND vertrag_id = ?1
                    AND leistungszeitraum_von = ?2
                    AND leistungszeitraum_bis = ?3
                  LIMIT 1",
                 params![m.vertrag_id, &ergebnis.zeitraum_von, &ergebnis.zeitraum_bis],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
 
-        if let Some(bid) = bestehend_id {
-            tx.execute(
-                "UPDATE buchungen SET
-                    betrag_brutto_cent = ?1,
-                    lohnanteil_35a_cent = ?2,
-                    aussteller = ?3,
-                    beschreibung = ?4
-                 WHERE id = ?5",
-                params![
-                    m.saldo_cent,
-                    m.lohnanteil_35a_cent,
-                    &m.mietername,
-                    &beschreibung,
-                    bid,
-                ],
-            )?;
+        if let Some((bid, z_status)) = bestehend {
+            // lohnanteil_35a_cent bleibt auf nk_abrechnung_vorjahr stets 0, damit § 35a in Anlage V
+            // niemals doppelt (auf Ursprungs-Ausgabe UND Mieter-Nachzahlung) gezählt wird!
+            if z_status != "bezahlt" {
+                tx.execute(
+                    "UPDATE buchungen SET
+                        betrag_brutto_cent = ?1,
+                        lohnanteil_35a_cent = 0,
+                        aussteller = ?2,
+                        beschreibung = ?3
+                     WHERE id = ?4",
+                    params![m.saldo_cent, &m.mietername, &beschreibung, bid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE buchungen SET lohnanteil_35a_cent = 0 WHERE id = ?1",
+                    params![bid],
+                )?;
+            }
             aktualisierte_buchungen += 1;
         } else {
             tx.execute(
@@ -1404,7 +1883,7 @@ pub fn nk_abrechnung_abschliessen_db(
                     'nk_abrechnung_vorjahr', 'offen', NULL, ?4, NULL,
                     NULL, ?5, NULL,
                     ?6, ?7,
-                    ?8, ?9
+                    ?8, 0
                  )",
                 params![
                     objekt_id,
@@ -1415,7 +1894,6 @@ pub fn nk_abrechnung_abschliessen_db(
                     &ergebnis.zeitraum_von,
                     &ergebnis.zeitraum_bis,
                     m.saldo_cent,
-                    m.lohnanteil_35a_cent,
                 ],
             )?;
             erzeugte_buchungen += 1;
@@ -1907,5 +2385,311 @@ mod tests {
         assert_eq!(m_neu.aktive_tage, 184);
         assert!(m_alt.summe_kosten_cent + m_neu.summe_kosten_cent >= 79_995);
         assert!(m_alt.summe_kosten_cent + m_neu.summe_kosten_cent <= 80_005);
+    }
+
+    #[test]
+    fn vorjahres_vollstaendigkeitspruefung_erkennt_fehlende_und_unvollstaendige_kostenarten() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        let (oid, _, _, _) = lege_test_objekt_mit_drei_einheiten_an(&conn);
+
+        // Umlageschlüssel: Allgemeinstrom explizit nicht umlagefähig machen
+        nk_umlageschluessel_speichern_db(
+            &mut conn,
+            oid,
+            &[NkUmlageschluesselInput {
+                objekt_id: oid,
+                kostenart: "allgemeinstrom".into(),
+                schluessel: "nicht_umlagefaehig".into(),
+                zaehler_art: None,
+            }],
+        )
+        .unwrap();
+
+        // Vorjahreszeitraum 2024:
+        // - versicherung: 1x (fehlt 2025 komplett -> Hinweis)
+        // - grundsteuer: 4x (2025 nur 2x -> Hinweis unvollständig 2 von 4)
+        // - instandhaltung: 1x (muss ignoriert werden)
+        // - allgemeinstrom (nicht_umlagefaehig): 1x (muss ignoriert werden)
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent)
+             VALUES
+               (?1, 'ausgabe', 'bezahlt', 'versicherung', '2024-03-01', '2024-01-01', '2024-12-31', -38000),
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2024-02-15', '2024-01-01', '2024-03-31', -12000),
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2024-05-15', '2024-04-01', '2024-06-30', -12000),
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2024-08-15', '2024-07-01', '2024-09-30', -12000),
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2024-11-15', '2024-10-01', '2024-12-31', -12000),
+               (?1, 'ausgabe', 'bezahlt', 'instandhaltung', '2024-07-01', '2024-07-01', '2024-07-01', -95000),
+               (?1, 'ausgabe', 'bezahlt', 'allgemeinstrom', '2024-06-01', '2024-01-01', '2024-12-31', -15000)",
+            params![oid],
+        )
+        .unwrap();
+
+        // Aktueller Zeitraum 2025: nur 2 von 4 Grundsteuer-Buchungen
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent)
+             VALUES
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2025-02-15', '2025-01-01', '2025-03-31', -12500),
+               (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2025-05-15', '2025-04-01', '2025-06-30', -12500)",
+            params![oid],
+        )
+        .unwrap();
+
+        let erg = nk_abrechnung_berechnen_db(&conn, oid, "2025-01-01", "2025-12-31").unwrap();
+
+        assert_eq!(erg.pruef_hinweise.len(), 2);
+        assert!(erg.pruef_hinweise.iter().all(|h| h.schweregrad == "hinweis" && h.buchung_id.is_none()));
+        assert!(erg.pruef_hinweise.iter().any(|h| {
+            h.titel == "Gebäude- & Haftpflichtversicherung fehlt bisher im Zeitraum"
+                && h.beschreibung.contains("1×")
+        }));
+        assert!(erg.pruef_hinweise.iter().any(|h| {
+            h.titel == "Grundsteuer unvollständig (2 von 4)"
+                && h.beschreibung.contains("2 von 4")
+        }));
+    }
+
+    #[test]
+    fn personen_tage_ohne_doppelkuerzung_mieterwechsel_centgenau_und_abschluss_schutz() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Testobjekt')", [])
+            .unwrap();
+        let oid = conn.last_insert_rowid();
+
+        // Einheit 1: ganzjährig vermietet mit 1 Person (365 P-Tage)
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'EG', 'vermietet', 5000)",
+            params![oid],
+        )
+        .unwrap();
+        let e1 = conn.last_insert_rowid();
+
+        // Einheit 2: Leerstand 01.01.–14.11. (0 Personen), Einzug am 15.11.2025 mit 1 Person (47 P-Tage)
+        conn.execute(
+            "INSERT INTO einheiten (objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (?1, 'DG', 'vermietet', 5000)",
+            params![oid],
+        )
+        .unwrap();
+        let e2 = conn.last_insert_rowid();
+
+        // Mieterwechsel auf EG: Alt (181 Tage) + Neu (184 Tage) = 365 Tage
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, vertragsende, mietkonto_ab)
+             VALUES (?1, 'EG Alt', '2024-01-01', '2025-06-30', '2024-01-01')",
+            params![e1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, mietkonto_ab)
+             VALUES (?1, 'EG Neu', '2025-07-01', '2025-07-01')",
+            params![e1],
+        )
+        .unwrap();
+        // Unterjähriger Einzug auf DG am 15.11.2025 (47 Tage)
+        conn.execute(
+            "INSERT INTO vertraege (einheit_id, mietername, vertragsbeginn, mietkonto_ab)
+             VALUES (?1, 'DG Einzug', '2025-11-15', '2025-11-15')",
+            params![e2],
+        )
+        .unwrap();
+        let v_dg = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl) VALUES (?1, '2024-01-01', 1)",
+            params![e1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl) VALUES (?1, '2025-11-15', 1)",
+            params![e2],
+        )
+        .unwrap();
+
+        nk_umlageschluessel_speichern_db(
+            &mut conn,
+            oid,
+            &[
+                NkUmlageschluesselInput {
+                    objekt_id: oid,
+                    kostenart: "muell_strassenreinigung".into(),
+                    schluessel: "personen_tage".into(),
+                    zaehler_art: None,
+                },
+                NkUmlageschluesselInput {
+                    objekt_id: oid,
+                    kostenart: "wasser_abwasser".into(),
+                    schluessel: "verbrauch_zaehler".into(),
+                    zaehler_art: Some("kaltwasser".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+        // Müll: 41.200 Cent bei (365 + 47 = 412 P-Tage) -> exakt 100 Cent pro Personentag!
+        // DG Einzug (47 P-Tage) MUSS exakt 4.700 Cent erhalten (NICHT 4.700 * 47 / 365 = 605 Cent!),
+        // EG Alt (181 P-Tage) + EG Neu (184 P-Tage) MÜSSEN exakt 18.100 + 18.400 = 36.500 Cent ergeben!
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent, lohnanteil_35a_cent)
+             VALUES (?1, 'ausgabe', 'bezahlt', 'muell_strassenreinigung', '2025-05-01', '2025-01-01', '2025-12-31', -41200, 8240)",
+            params![oid],
+        )
+        .unwrap();
+
+        // Ungerade Grundsteuer (10.001 Cent -> 5.001 EG, 5.000 DG): EG Alt + EG Neu muss exakt 5.001 ergeben (0 Cent Drift!)
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent)
+             VALUES (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2025-05-01', '2025-01-01', '2025-12-31', -10001)",
+            params![oid],
+        )
+        .unwrap();
+
+        // Wasser: Gebäude-Hauptzähler (einheit_id = NULL, 100 m³) darf den Nenner der Einheitszähler (40 + 60 = 100 m³) NICHT verdoppeln!
+        let z_haupt = zaehler_speichern_db(
+            &conn,
+            None,
+            &ZaehlerInput {
+                objekt_id: oid,
+                einheit_id: None,
+                art: "kaltwasser".into(),
+                zaehlernummer: "HW-1".into(),
+                bezeichnung: "Hauptwasserzähler".into(),
+                einheit_label: "m³".into(),
+                eichfrist_bis: None,
+                aktiv: true,
+            },
+        )
+        .unwrap();
+        let z_eg = zaehler_speichern_db(
+            &conn,
+            None,
+            &ZaehlerInput {
+                objekt_id: oid,
+                einheit_id: Some(e1),
+                art: "kaltwasser".into(),
+                zaehlernummer: "KW-EG".into(),
+                bezeichnung: "Wasser EG".into(),
+                einheit_label: "m³".into(),
+                eichfrist_bis: None,
+                aktiv: true,
+            },
+        )
+        .unwrap();
+        let z_dg = zaehler_speichern_db(
+            &conn,
+            None,
+            &ZaehlerInput {
+                objekt_id: oid,
+                einheit_id: Some(e2),
+                art: "kaltwasser".into(),
+                zaehlernummer: "KW-DG".into(),
+                bezeichnung: "Wasser DG".into(),
+                einheit_label: "m³".into(),
+                eichfrist_bis: None,
+                aktiv: true,
+            },
+        )
+        .unwrap();
+        for (zid, ende) in [(z_haupt.id, 100_000), (z_eg.id, 40_000), (z_dg.id, 60_000)] {
+            for (d, st) in [("2024-12-31", 0), ("2025-12-31", ende)] {
+                zaehlerstand_speichern_db(
+                    &conn,
+                    &ZaehlerstandInput {
+                        zaehler_id: zid,
+                        datum: d.into(),
+                        stand_tausendstel: st,
+                        anlass: "jahresablesung".into(),
+                        notiz: None,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent)
+             VALUES (?1, 'ausgabe', 'bezahlt', 'wasser_abwasser', '2025-11-01', '2025-01-01', '2025-12-31', -10000)",
+            params![oid],
+        )
+        .unwrap();
+
+        let erg = nk_abrechnung_berechnen_db(&conn, oid, "2025-01-01", "2025-12-31").unwrap();
+        let m_alt = erg
+            .mieter_abrechnungen
+            .iter()
+            .find(|m| m.mietername == "EG Alt")
+            .unwrap();
+        let m_neu = erg
+            .mieter_abrechnungen
+            .iter()
+            .find(|m| m.mietername == "EG Neu")
+            .unwrap();
+        let m_dg = erg
+            .mieter_abrechnungen
+            .iter()
+            .find(|m| m.mietername == "DG Einzug")
+            .unwrap();
+
+        let muell_dg = m_dg
+            .positionen
+            .iter()
+            .find(|p| p.kostenart == "muell_strassenreinigung")
+            .unwrap();
+        assert_eq!(muell_dg.mieter_betrag_cent, 4_700);
+
+        let gs_alt = m_alt
+            .positionen
+            .iter()
+            .find(|p| p.kostenart == "grundsteuer")
+            .unwrap();
+        let gs_neu = m_neu
+            .positionen
+            .iter()
+            .find(|p| p.kostenart == "grundsteuer")
+            .unwrap();
+        assert_eq!(gs_alt.mieter_betrag_cent + gs_neu.mieter_betrag_cent, 5_001);
+
+        let wasser_alt = m_alt
+            .positionen
+            .iter()
+            .find(|p| p.kostenart == "wasser_abwasser")
+            .unwrap();
+        let wasser_neu = m_neu
+            .positionen
+            .iter()
+            .find(|p| p.kostenart == "wasser_abwasser")
+            .unwrap();
+        assert_eq!(
+            wasser_alt.mieter_betrag_cent + wasser_neu.mieter_betrag_cent,
+            4_000
+        );
+
+        // Abschluss erzeugt nk_abrechnung_vorjahr mit lohnanteil_35a_cent = 0
+        nk_abrechnung_abschliessen_db(&mut conn, oid, "2025-01-01", "2025-12-31").unwrap();
+        let max_35a_nk: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(lohnanteil_35a_cent), 0) FROM buchungen WHERE buchungsart = 'nk_abrechnung_vorjahr'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(max_35a_nk, 0);
+
+        // Bezahlte Abrechnungsbuchung darf bei geändertem Saldo nicht still überschrieben werden
+        conn.execute(
+            "UPDATE buchungen SET zahlungsstatus = 'bezahlt', zahlungsdatum = '2026-03-01'
+             WHERE buchungsart = 'nk_abrechnung_vorjahr' AND vertrag_id = ?1",
+            params![v_dg],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, zahlungsdatum, leistungszeitraum_von, leistungszeitraum_bis, betrag_brutto_cent)
+             VALUES (?1, 'ausgabe', 'bezahlt', 'grundsteuer', '2025-11-15', '2025-10-01', '2025-12-31', -5000)",
+            params![oid],
+        )
+        .unwrap();
+        assert!(nk_abrechnung_abschliessen_db(&mut conn, oid, "2025-01-01", "2025-12-31").is_err());
     }
 }

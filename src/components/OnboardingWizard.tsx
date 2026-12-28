@@ -1,12 +1,5 @@
-import { useState } from "react";
-import {
-  ArrowRight,
-  CheckCircle2,
-  FolderOpen,
-  KeyRound,
-  Sparkles,
-  Wand2,
-} from "lucide-react";
+import { useRef, useState } from "react";
+import { ArrowRight, FolderOpen } from "lucide-react";
 import type { DatenordnerStatus, Einstellungen } from "../types/domain";
 import {
   beispielbestand_laden,
@@ -16,8 +9,8 @@ import {
   einstellungen_laden,
   einstellungen_speichern,
   ki_api_schluessel_speichern,
+  isTauriRuntime,
 } from "../lib/tauri";
-import { formatDatum } from "../lib/format";
 import { WindowTitlebar } from "./WindowTitlebar";
 
 interface OnboardingWizardProps {
@@ -29,180 +22,79 @@ export function OnboardingWizard({
   initialEinstellungen,
   onComplete,
 }: OnboardingWizardProps) {
-  const [schritt, setSchritt] = useState<1 | 2 | 3>(1);
-  const [aktuelleEinstellungen, setAktuelleEinstellungen] = useState<Einstellungen>(
-    initialEinstellungen,
-  );
   const [ordnerPfad, setOrdnerPfad] = useState(
     initialEinstellungen.datenordner ?? "",
   );
   const [ordnerOptionOffen, setOrdnerOptionOffen] = useState(
     Boolean(initialEinstellungen.datenordner),
   );
-  const [status, setStatus] = useState<DatenordnerStatus | null>(null);
-  const [baseUrl, setBaseUrl] = useState(
-    initialEinstellungen.ki_konfiguration.base_url || "https://api.openai.com/v1",
-  );
-  const [modell, setModell] = useState(
-    initialEinstellungen.ki_konfiguration.modell || "gpt-4o-mini",
-  );
-  const [apiKey, setApiKey] = useState("");
-  const [hatApiKey, setHatApiKey] = useState(
-    initialEinstellungen.hat_api_schluessel,
-  );
-  const [stichtag, setStichtag] = useState(
-    initialEinstellungen.stichtag_standard,
-  );
+  const [start, setStart] = useState<{ status: DatenordnerStatus; einstellungen: Einstellungen }>();
+  const [mitKi, setMitKi] = useState(false);
+  const [stichtag, setStichtag] = useState("");
   const [laedt, setLaedt] = useState(false);
   const [fehler, setFehler] = useState<string | null>(null);
+  const dialogBusyRef = useRef(false);
 
   async function handleOrdnerDialog() {
+    if (laedt || dialogBusyRef.current) return;
+    dialogBusyRef.current = true;
     setFehler(null);
-    const pfad = await dialog_ordner_waehlen();
-    if (pfad) {
-      setOrdnerPfad(pfad);
+    try {
+      const pfad = await dialog_ordner_waehlen();
+      if (pfad) {
+        setOrdnerPfad(pfad);
+      }
+    } catch {
+      setFehler("Der Ordnerdialog konnte nicht geöffnet werden. Geben Sie den Pfad direkt ein.");
+    } finally {
+      dialogBusyRef.current = false;
     }
   }
 
-  async function syncEinstellungenNachSchritt1() {
-    const geladen = await einstellungen_laden();
-    setAktuelleEinstellungen(geladen);
-    setBaseUrl(geladen.ki_konfiguration.base_url || "https://api.openai.com/v1");
-    setModell(geladen.ki_konfiguration.modell || "gpt-4o-mini");
-    setHatApiKey(geladen.hat_api_schluessel);
-    setStichtag(geladen.stichtag_standard);
-  }
-
-  async function handleEigenenBestandStarten() {
+  async function starten(art: "neu" | "ordner" | "beispiel") {
+    if (laedt) return;
     setLaedt(true);
     setFehler(null);
     try {
-      const res = await bestand_neu_anlegen("Mein Bestand");
-      if (!res.verbunden) {
-        setFehler(res.fehler ?? "Bestand konnte nicht angelegt werden.");
+      const status = await (art === "beispiel" ? beispielbestand_laden(null)
+        : art === "neu" ? bestand_neu_anlegen("Mein Bestand")
+        : datenordner_waehlen_und_oeffnen(ordnerPfad.trim()));
+      if (!status.verbunden && !status.schreibgeschuetzt) {
+        setFehler(status.fehler ?? "Der Bestand konnte nicht geöffnet werden.");
         return;
       }
-      if (res.datenordner) {
-        setOrdnerPfad(res.datenordner);
-      }
-      setStatus(res);
-      await syncEinstellungenNachSchritt1();
-      setSchritt(2);
+      const einstellungen = await einstellungen_laden();
+      if (art === "beispiel" || status.schreibgeschuetzt) return onComplete(status, einstellungen);
+      setStichtag(einstellungen.stichtag_standard);
+      setStart({ status, einstellungen });
     } catch (err) {
-      setFehler(
-        err instanceof Error
-          ? err.message
-          : "Fehler beim Anlegen des Bestands.",
-      );
+      setFehler(err instanceof Error ? err.message : "Der Bestand konnte nicht geöffnet werden.");
     } finally {
       setLaedt(false);
     }
   }
 
-  async function handleOrdnerVerbinden() {
-    const ziel = ordnerPfad.trim();
-    if (!ziel) {
-      setFehler("Bitte wählen oder erfassen Sie zuerst einen Datenordner.");
-      return;
-    }
+  async function abschliessen(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (laedt || !start) return;
     setLaedt(true);
     setFehler(null);
     try {
-      const res = await datenordner_waehlen_und_oeffnen(ziel);
-      if (!res.verbunden) {
-        setFehler(res.fehler ?? "Datenordner konnte nicht geöffnet werden.");
-        return;
-      }
-      setStatus(res);
-      await syncEinstellungenNachSchritt1();
-      setSchritt(2);
-    } catch (err) {
-      setFehler(
-        err instanceof Error ? err.message : "Fehler beim Öffnen des Ordners.",
-      );
-    } finally {
-      setLaedt(false);
-    }
-  }
-
-  async function handleBeispielbestand() {
-    setLaedt(true);
-    setFehler(null);
-    try {
-      const res = await beispielbestand_laden(null);
-      if (!res.verbunden) {
-        setFehler(res.fehler ?? "Beispielbestand konnte nicht geladen werden.");
-        return;
-      }
-      const geladen = await einstellungen_laden();
-      onComplete(res, geladen);
-    } catch (err) {
-      setFehler(
-        err instanceof Error
-          ? err.message
-          : "Fehler beim Laden des Beispielbestands.",
-      );
-    } finally {
-      setLaedt(false);
-    }
-  }
-
-  async function handleKiSchrittWeiter(mitSpeichern: boolean) {
-    setLaedt(true);
-    setFehler(null);
-    try {
-      if (mitSpeichern && apiKey.trim()) {
-        await ki_api_schluessel_speichern(apiKey.trim());
-        setHatApiKey(true);
-        setApiKey("");
-      }
+      const { status, einstellungen } = start;
+      const form = new FormData(event.currentTarget);
+      const feld = (name: string) => String(form.get(name) ?? "").trim();
+      if (mitKi && feld("schluessel")) await ki_api_schluessel_speichern(feld("schluessel"));
       const gespeichert = await einstellungen_speichern({
-        ...aktuelleEinstellungen,
-        datenordner: status?.datenordner ?? ordnerPfad.trim(),
-        ki_konfiguration: {
-          base_url: baseUrl.trim() || "https://api.openai.com/v1",
-          modell: modell.trim() || "gpt-4o-mini",
-        },
+        ...einstellungen,
+        datenordner: status.datenordner,
         stichtag_standard: stichtag,
+        ki_konfiguration: mitKi
+          ? { base_url: feld("endpunkt"), modell: feld("modell") }
+          : einstellungen.ki_konfiguration,
       });
-      setAktuelleEinstellungen(gespeichert);
-      setSchritt(3);
+      onComplete(status, gespeichert);
     } catch (err) {
-      setFehler(
-        err instanceof Error
-          ? err.message
-          : "KI-Konfiguration konnte nicht gespeichert werden.",
-      );
-    } finally {
-      setLaedt(false);
-    }
-  }
-
-  async function handleAbschluss() {
-    setLaedt(true);
-    setFehler(null);
-    try {
-      const gespeichert = await einstellungen_speichern({
-        ...aktuelleEinstellungen,
-        datenordner: status?.datenordner ?? ordnerPfad.trim(),
-        ki_konfiguration: {
-          base_url: baseUrl.trim() || "https://api.openai.com/v1",
-          modell: modell.trim() || "gpt-4o-mini",
-        },
-        stichtag_standard: stichtag,
-      });
-      const finalStatus: DatenordnerStatus = status ?? {
-        datenordner: gespeichert.datenordner,
-        verbunden: true,
-        schema_version: 1,
-        schreibgeschuetzt: false,
-        fehler: null,
-      };
-      onComplete(finalStatus, gespeichert);
-    } catch (err) {
-      setFehler(
-        err instanceof Error ? err.message : "Start fehlgeschlagen.",
-      );
+      setFehler(err instanceof Error ? err.message : "Die Einstellungen konnten nicht gespeichert werden.");
     } finally {
       setLaedt(false);
     }
@@ -211,107 +103,58 @@ export function OnboardingWizard({
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <WindowTitlebar title="Enhed einrichten" />
-      <div className="flex flex-1 items-center justify-center overflow-y-auto p-6">
-        <div className="card w-full max-w-2xl p-8">
+      <div className="flex min-h-0 flex-1 overflow-y-auto p-6">
+        <div className="card m-auto w-full max-w-2xl p-7">
         <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-5">
           <div>
             <h1 className="text-xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
               Enhed einrichten
             </h1>
             <p className="mt-0.5 text-sm text-[var(--text-secondary)]">
-              Lokale Vermietungsverwaltung
+              {isTauriRuntime() ? "Lokale Vermietungsverwaltung" : "Browser-Demo · Änderungen gehen beim Neuladen verloren"}
             </p>
           </div>
           <div className="text-xs font-medium text-[var(--text-muted)]">
-            Schritt {schritt} von 3
+            Schritt {start ? 2 : 1} von 2
           </div>
         </div>
 
-        <div className="mt-4 flex gap-2">
-          {[1, 2, 3].map((step) => (
-            <div
-              key={step}
-              className={`h-1.5 flex-1 rounded-full ${
-                step <= schritt ? "bg-[var(--accent)]" : "bg-[var(--bg-hover)]"
-              }`}
-            />
-          ))}
-        </div>
-
         {fehler && (
-          <div className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
+          <div role="alert" className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
             {fehler}
           </div>
         )}
 
-        {schritt === 1 && (
-          <div className="mt-6 space-y-5">
-            <div>
-              <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                1. Mit Enhed starten
-              </h2>
-              <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                Alle Datenbankdateien, Originalbelege und Sicherungen werden
-                automatisch lokal in Ihrem Benutzerordner abgelegt – ohne
-                Ordner-Einrichtung.
+        {!start ? (
+          <div className="mt-6 space-y-6">
+            <section>
+              <h2 className="text-lg font-semibold">Ihre Vermietung einrichten</h2>
+              <p className="mt-1 mb-4 text-sm text-[var(--text-secondary)]">
+                {isTauriRuntime()
+                  ? "Enhed speichert Ihre Wohnungen, Verträge und Belege auf diesem Computer. Den Ordner legt Enhed für Sie an."
+                  : "Testen Sie Enhed mit leeren Formularen oder den Beispieldaten. Verwenden Sie für Ihre echten Daten die Desktop-App."}
               </p>
-            </div>
-
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-5 space-y-3">
-              <div>
-                <div className="text-sm font-semibold text-[var(--text-primary)]">
-                  Eigener Bestand
-                </div>
-                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Legt Ihre eigene lokale Datenbank automatisch im
-                  Standard-Datenordner an.
+              <button type="button" className="btn-primary" disabled={laedt} onClick={() => starten("neu")}>
+                Mit eigenem Bestand starten <ArrowRight className="size-4" />
+              </button>
+            </section>
+            <section className="flex flex-wrap items-center justify-between gap-4 border-y border-[var(--border-hairline)] py-5">
+              <div className="min-w-[14rem] flex-1">
+                <h2 className="font-semibold">Erst einmal ausprobieren</h2>
+                <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                  Üben Sie mit erfundenen Mietverträgen und Zahlungen. Ihre eigenen Daten bleiben getrennt.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleEigenenBestandStarten}
-                  disabled={laedt}
-                  className="btn-primary"
-                >
-                  Mit eigenem Bestand starten
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--accent-soft)] p-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <div>
-                  <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--accent-text)]">
-                    <Wand2 className="h-4 w-4" />
-                    Erst einmal gefahrlos ausprobieren?
-                  </div>
-                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Öffnet direkt den fertig ausgefüllten Beispielbestand –
-                    später mit einem Klick in Ihren eigenen Bestand wechseln.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleBeispielbestand}
-                  disabled={laedt}
-                  className="btn-secondary shrink-0"
-                >
-                  Beispiel ansehen
-                </button>
-              </div>
-            </div>
-
-            <div className="border-t border-[var(--border-hairline)] pt-3">
-              <button
-                type="button"
-                onClick={() => setOrdnerOptionOffen((prev) => !prev)}
-                className="text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {ordnerOptionOffen
-                  ? "Bestehenden Datenordner ausblenden"
-                  : "Oder bestehenden Datenordner verbinden …"}
+              <button type="button" className="btn-secondary" disabled={laedt} onClick={() => starten("beispiel")}>
+                Beispiel ansehen
+              </button>
+            </section>
+            <div>
+              <button type="button" aria-expanded={ordnerOptionOffen}
+                onClick={() => setOrdnerOptionOffen(prev => !prev)}
+                className="flex items-center gap-2 text-sm font-semibold text-[var(--accent-text)] hover:underline">
+                <FolderOpen className="size-4" />
+                {ordnerOptionOffen ? "Ordnerauswahl schließen" : "Vorhandenen Enhed-Ordner öffnen"}
               </button>
 
               {ordnerOptionOffen && (
@@ -319,6 +162,7 @@ export function OnboardingWizard({
                   <div className="flex gap-2">
                     <input
                       type="text"
+                      aria-label="Datenordner"
                       value={ordnerPfad}
                       onChange={(e) => setOrdnerPfad(e.target.value)}
                       placeholder="z. B. C:\Users\Name\AppData\Local\Enhed\bestaende\mein-bestand"
@@ -326,7 +170,8 @@ export function OnboardingWizard({
                     />
                     <button
                       type="button"
-                      onClick={handleOrdnerDialog}
+                      onClick={() => void handleOrdnerDialog()}
+                      disabled={laedt}
                       className="btn-secondary shrink-0"
                     >
                       <FolderOpen className="h-4 w-4" />
@@ -336,11 +181,11 @@ export function OnboardingWizard({
                   <div className="flex justify-end">
                     <button
                       type="button"
-                      onClick={handleOrdnerVerbinden}
+                      onClick={() => starten("ordner")}
                       disabled={laedt || !ordnerPfad.trim()}
                       className="btn-secondary"
                     >
-                      Bestehenden Ordner öffnen &amp; weiter
+                      Ordner öffnen
                       <ArrowRight className="h-4 w-4" />
                     </button>
                   </div>
@@ -348,149 +193,57 @@ export function OnboardingWizard({
               )}
             </div>
           </div>
-        )}
-
-        {schritt === 2 && (
-          <div className="mt-6 space-y-5">
+        ) : (
+          <form onSubmit={abschliessen} className="mt-6 space-y-5">
             <div>
-              <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                2. Optional: KI-Belegauslesung einrichten
-              </h2>
+              <h2 className="text-lg font-semibold">Ab wann möchten Sie Mieten erfassen?</h2>
               <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                Mit einem eigenen API-Schlüssel kann Enhed Belege (PDF/Foto)
-                und Mietverträge vorbefüllen. Der Schlüssel wird ausschließlich
-                im Windows-Schlüsselbund gespeichert. Sie können diesen Schritt
-                auch überspringen und alles manuell erfassen.
+                Dieses Datum schlägt Enhed für neue Mietkonten vor. Sie können es für jeden Vertrag ändern.
+                Frühere Rückstände oder Guthaben tragen Sie als Anfangsstand ein.
               </p>
             </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-sm font-medium text-[var(--text-secondary)]">
-                  API-Endpunkt (OpenAI-kompatibel)
-                </label>
-                <input
-                  type="url"
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  className="input-field"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-sm font-medium text-[var(--text-secondary)]">
-                  Modellname
-                </label>
-                <input
-                  type="text"
-                  value={modell}
-                  onChange={(e) => setModell(e.target.value)}
-                  className="input-field"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-sm font-medium text-[var(--text-secondary)]">
-                Eigener API-Schlüssel (optional)
-              </label>
-              <div className="relative">
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  placeholder={
-                    hatApiKey
-                      ? "Bereits im Schlüsselbund gespeichert"
-                      : "sk-..."
-                  }
-                  className="input-field pr-10"
-                />
-                <KeyRound className="pointer-events-none absolute right-3 top-2.5 h-4 w-4 text-[var(--text-muted)]" />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between pt-2">
-              <button
-                type="button"
-                onClick={() => handleKiSchrittWeiter(false)}
-                disabled={laedt}
-                className="btn-secondary"
-              >
-                Ohne KI-Schlüssel fortfahren
+            <label className="block text-sm font-medium">
+              Startdatum
+              <input type="date" required min="1900-01-01" max="2200-12-31" value={stichtag}
+                onChange={event => setStichtag(event.target.value)} className="input-field mt-1 block max-w-56 tabular-nums" />
+            </label>
+            <p className="text-sm text-[var(--text-secondary)]">
+              Speicherort <span className="block break-all font-mono text-xs">{start.status.datenordner}</span>
+            </p>
+            <div className="space-y-3 border-y border-[var(--border-hairline)] py-4 text-sm">
+              <button type="button" className="font-semibold text-[var(--accent-text)] hover:underline"
+                aria-expanded={mitKi} onClick={() => setMitKi(!mitKi)}>
+                {mitKi ? "Ohne Änderungen an der KI fortfahren" : "Belege mit KI auslesen (optional)"}
               </button>
-              <button
-                type="button"
-                onClick={() => handleKiSchrittWeiter(true)}
-                disabled={laedt}
-                className="btn-primary"
-              >
-                <Sparkles className="h-4 w-4" />
-                Speichern &amp; weiter
-              </button>
+              {mitKi ? (
+                <>
+                  <p>{isTauriRuntime()
+                    ? "Beim Auslesen sendet Enhed das Dokument an den eingestellten Anbieter. Den Schlüssel speichert Enhed im Windows-Schlüsselbund."
+                    : "Die Browser-Demo simuliert das Auslesen. Bitte keinen echten Schlüssel eingeben."}</p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label>API-Endpunkt (OpenAI-kompatibel)
+                      <input className="input-field" type="url" required name="endpunkt"
+                        defaultValue={start.einstellungen.ki_konfiguration.base_url || "https://api.openai.com/v1"} />
+                    </label>
+                    <label>Modell
+                      <input className="input-field" required name="modell"
+                        defaultValue={start.einstellungen.ki_konfiguration.modell || "gpt-4o-mini"} />
+                    </label>
+                  </div>
+                  <label className="block">API-Schlüssel
+                    <input className="input-field" type="password" autoComplete="off" name="schluessel"
+                      placeholder={start.einstellungen.hat_api_schluessel ? "Bereits gespeichert" : "Optional"} />
+                  </label>
+                </>
+              ) : <p className="text-[var(--text-secondary)]">Sie können Belege von Hand erfassen und die KI später in den Einstellungen einrichten.</p>}
             </div>
-          </div>
-        )}
-
-        {schritt === 3 && (
-          <div className="mt-6 space-y-5">
-            <div>
-              <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                3. Stichtags-Prinzip &amp; Start
-              </h2>
-              <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                Sie müssen keine vergangenen Jahre abtippen. Alle laufenden
-                Mietkonten und Buchungen beginnen ab Ihrem gewählten Stichtag –
-                ältere Bestände starten mit einem einfachen Startsaldo.
-              </p>
-            </div>
-
-            <div className="grid gap-4 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-                  Standard-Stichtag für neue Verträge
-                </label>
-                <input
-                  type="date"
-                  value={stichtag}
-                  onChange={(e) => setStichtag(e.target.value)}
-                  className="input-field"
-                />
-              </div>
-              <div className="text-xs text-[var(--text-secondary)] space-y-1.5">
-                <div className="font-semibold text-[var(--text-primary)]">
-                  Bereits eingerichtet:
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                  Ordner: <span className="font-mono truncate">{ordnerPfad}</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                  Stichtag: {formatDatum(stichtag)}
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-              <strong className="text-[var(--text-primary)]">Hinweis zur Nutzung:</strong>{" "}
-              Quelloffene Verwaltungssoftware (MIT-Lizenz) für den privaten
-              Eigenbetrieb. Die Bereitstellung erfolgt unentgeltlich und ohne
-              Gewähr; steuerliche und mietrechtliche Prüfungen verbleiben beim
-              Nutzer.
-            </div>
-
-            <div className="flex justify-end pt-2">
-              <button
-                type="button"
-                onClick={handleAbschluss}
-                disabled={laedt}
-                className="btn-primary"
-              >
-                Enhed jetzt starten
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Enhed ist freie Software unter der MIT-Lizenz, ohne Gewähr. Bitte prüfen Sie steuerliche und mietrechtliche Angaben selbst.
+            </p>
+            <button type="submit" className="btn-primary" disabled={laedt}>
+              {laedt ? "Speichert …" : "Enhed starten"} <ArrowRight className="size-4" />
+            </button>
+          </form>
         )}
         </div>
       </div>

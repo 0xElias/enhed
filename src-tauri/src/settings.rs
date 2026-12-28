@@ -10,6 +10,26 @@ use crate::error::{AppError, AppResult};
 
 pub const KEYRING_SERVICE: &str = "app.enhed.desktop";
 pub const KEYRING_USER_KI_API_KEY: &str = "ki_api_key";
+pub const STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM: i64 = 1000;
+pub const MAX_INSTANDHALTUNG_SATZ_CENT_PRO_QM: i64 = 1_000_000;
+
+pub fn standard_instandhaltung_satz_cent_pro_qm() -> i64 {
+    STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM
+}
+
+pub fn validiere_instandhaltung_satz(satz_cent_pro_qm: i64) -> AppResult<i64> {
+    if satz_cent_pro_qm < 0 {
+        return Err(AppError::Validierung(
+            "Der Instandhaltungssatz darf nicht negativ sein.".into(),
+        ));
+    }
+    if satz_cent_pro_qm > MAX_INSTANDHALTUNG_SATZ_CENT_PRO_QM {
+        return Err(AppError::Validierung(
+            "Der Instandhaltungssatz darf 10.000,00 €/m² nicht überschreiten.".into(),
+        ));
+    }
+    Ok(satz_cent_pro_qm)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KiKonfiguration {
@@ -78,6 +98,10 @@ struct EinstellungenDatei {
     pub stichtag_standard: String,
     #[serde(default)]
     pub vermieter_absender: VermieterAbsender,
+    #[serde(default)]
+    pub instandhaltung_ruecklage_aktiv: bool,
+    #[serde(default = "standard_instandhaltung_satz_cent_pro_qm")]
+    pub instandhaltung_satz_cent_pro_qm: i64,
 }
 
 /// Laufzeit-/IPC-Repräsentation der Einstellungen (entspricht `src/types/domain.ts`).
@@ -97,6 +121,10 @@ pub struct Einstellungen {
     pub stichtag_standard: String,
     #[serde(default)]
     pub vermieter_absender: VermieterAbsender,
+    #[serde(default)]
+    pub instandhaltung_ruecklage_aktiv: bool,
+    #[serde(default = "standard_instandhaltung_satz_cent_pro_qm")]
+    pub instandhaltung_satz_cent_pro_qm: i64,
 }
 
 pub fn standard_stichtag() -> String {
@@ -169,6 +197,8 @@ impl Default for Einstellungen {
             csv_profile: Vec::new(),
             stichtag_standard: standard_stichtag(),
             vermieter_absender: VermieterAbsender::default(),
+            instandhaltung_ruecklage_aktiv: false,
+            instandhaltung_satz_cent_pro_qm: STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
         }
     }
 }
@@ -209,6 +239,10 @@ pub fn einstellungen_laden_aus_pfad(pfad: &Path) -> AppResult<Einstellungen> {
         csv_profile: datei.csv_profile,
         stichtag_standard: datei.stichtag_standard,
         vermieter_absender: datei.vermieter_absender,
+        instandhaltung_ruecklage_aktiv: datei.instandhaltung_ruecklage_aktiv,
+        instandhaltung_satz_cent_pro_qm: datei
+            .instandhaltung_satz_cent_pro_qm
+            .clamp(0, MAX_INSTANDHALTUNG_SATZ_CENT_PRO_QM),
     })
 }
 
@@ -218,6 +252,11 @@ pub fn einstellungen_speichern(einstellungen: &Einstellungen) -> AppResult<()> {
 }
 
 pub fn einstellungen_speichern_nach_pfad(pfad: &Path, einstellungen: &Einstellungen) -> AppResult<()> {
+    validiere_instandhaltung_satz(einstellungen.instandhaltung_satz_cent_pro_qm)?;
+    let stichtag_trimmed = einstellungen.stichtag_standard.trim();
+    if !stichtag_trimmed.is_empty() {
+        crate::mietkonto::parse_datum(stichtag_trimmed)?;
+    }
     if let Some(eltern) = pfad.parent() {
         fs::create_dir_all(eltern)?;
     }
@@ -232,6 +271,8 @@ pub fn einstellungen_speichern_nach_pfad(pfad: &Path, einstellungen: &Einstellun
         csv_profile: einstellungen.csv_profile.clone(),
         stichtag_standard: einstellungen.stichtag_standard.clone(),
         vermieter_absender: einstellungen.vermieter_absender.clone(),
+        instandhaltung_ruecklage_aktiv: einstellungen.instandhaltung_ruecklage_aktiv,
+        instandhaltung_satz_cent_pro_qm: einstellungen.instandhaltung_satz_cent_pro_qm,
     };
     let json = serde_json::to_string_pretty(&datei)?;
     let mut tmp_pfad = pfad.to_path_buf();
@@ -316,16 +357,23 @@ mod tests {
     fn einstellungen_roundtrip_ohne_api_schluessel_auf_festplatte() {
         let dir = tempdir().unwrap();
         let pfad = dir.path().join("einstellungen.json");
-        let mut e = Einstellungen::default();
-        e.datenordner = Some("C:\\Daten\\Enhed".to_string());
-        e.hat_api_schluessel = true;
-        e.ki_konfiguration.modell = "gpt-4.1-mini".to_string();
-        e.vermieter_absender = VermieterAbsender {
-            name: "Maria Muster".into(),
-            strasse: "Hauptstr. 1".into(),
-            plz_ort: "80331 München".into(),
-            iban: "DE89 3704 0044 0532 0130 00".into(),
-            kontakt: "maria@beispiel.de".into(),
+        let mut e = Einstellungen {
+            datenordner: Some("C:\\Daten\\Enhed".to_string()),
+            hat_api_schluessel: true,
+            ki_konfiguration: KiKonfiguration {
+                modell: "gpt-4.1-mini".to_string(),
+                ..KiKonfiguration::default()
+            },
+            instandhaltung_ruecklage_aktiv: true,
+            instandhaltung_satz_cent_pro_qm: 1250,
+            vermieter_absender: VermieterAbsender {
+                name: "Maria Muster".into(),
+                strasse: "Hauptstr. 1".into(),
+                plz_ort: "80331 München".into(),
+                iban: "DE89 3704 0044 0532 0130 00".into(),
+                kontakt: "maria@beispiel.de".into(),
+            },
+            ..Einstellungen::default()
         };
         bestand_in_liste_registrieren(
             &mut e.bekannte_bestaende,
@@ -357,6 +405,47 @@ mod tests {
         assert_eq!(geladen.vermieter_absender, e.vermieter_absender);
         assert_eq!(geladen.bekannte_bestaende.len(), 1);
         assert_eq!(geladen.bekannte_bestaende[0].name, "Hauptbestand");
+        assert!(geladen.instandhaltung_ruecklage_aktiv);
+        assert_eq!(geladen.instandhaltung_satz_cent_pro_qm, 1250);
         assert!(!geladen.hat_api_schluessel);
+    }
+
+    #[test]
+    fn ruecklagen_konfiguration_defaults_und_validierung() {
+        let dir = tempdir().unwrap();
+        let pfad = dir.path().join("einstellungen_alt.json");
+        // Älteres JSON ohne Rücklagen-Felder -> abwärtskompatible Defaults
+        fs::write(
+            &pfad,
+            r#"{
+                "datenordner": null,
+                "bekannte_bestaende": [],
+                "stichtag_standard": "2026-01-01"
+            }"#,
+        )
+        .unwrap();
+
+        let geladen = einstellungen_laden_aus_pfad(&pfad).unwrap();
+        assert!(!geladen.instandhaltung_ruecklage_aktiv);
+        assert_eq!(geladen.instandhaltung_satz_cent_pro_qm, 1000);
+
+        let mut ungueltig = Einstellungen {
+            instandhaltung_satz_cent_pro_qm: -1,
+            ..Einstellungen::default()
+        };
+        assert!(einstellungen_speichern_nach_pfad(&pfad, &ungueltig).is_err());
+
+        ungueltig.instandhaltung_satz_cent_pro_qm = MAX_INSTANDHALTUNG_SATZ_CENT_PRO_QM + 1;
+        assert!(einstellungen_speichern_nach_pfad(&pfad, &ungueltig).is_err());
+
+        ungueltig.instandhaltung_satz_cent_pro_qm = 1000;
+        ungueltig.stichtag_standard = "kein-datum".into();
+        assert!(einstellungen_speichern_nach_pfad(&pfad, &ungueltig).is_err());
+
+        ungueltig.stichtag_standard = "2026-01-01".into();
+        ungueltig.instandhaltung_satz_cent_pro_qm = 0;
+        einstellungen_speichern_nach_pfad(&pfad, &ungueltig).unwrap();
+        let null_geladen = einstellungen_laden_aus_pfad(&pfad).unwrap();
+        assert_eq!(null_geladen.instandhaltung_satz_cent_pro_qm, 0);
     }
 }

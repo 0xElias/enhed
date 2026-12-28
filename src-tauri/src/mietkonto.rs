@@ -24,21 +24,43 @@ const MONATSNAMEN: [&str; 12] = [
 ];
 
 pub fn parse_datum(s: &str) -> AppResult<NaiveDate> {
-    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-        .map_err(|_| AppError::Validierung(format!("Ungültiges Datum '{}' (erwartet YYYY-MM-DD)", s)))
+    let d = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| {
+        AppError::Validierung(format!("Ungültiges Datum '{}' (erwartet YYYY-MM-DD)", s))
+    })?;
+    if !(1900..=2200).contains(&d.year()) {
+        return Err(AppError::Validierung(format!(
+            "Datum '{}' liegt außerhalb des zulässigen Jahresbereichs (1900–2200).",
+            s.trim()
+        )));
+    }
+    Ok(d)
 }
 
-/// Anzahl der echten Kalendertage im Monat (28, 29, 30 oder 31).
+pub fn ist_schaltjahr(jahr: i32) -> bool {
+    (jahr % 4 == 0 && jahr % 100 != 0) || (jahr % 400 == 0)
+}
+
+/// Anzahl der echten Kalendertage im Monat (28, 29, 30 oder 31) ohne Panic-Risiko.
 pub fn tage_im_monat(jahr: i32, monat: u32) -> u32 {
-    let (naechstes_jahr, naechster_monat) = if monat == 12 {
-        (jahr + 1, 1)
+    match monat {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if ist_schaltjahr(jahr) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn runde_monats_zaehler(zaehler: i128, monats_tage: u32) -> i64 {
+    if monats_tage == 0 || zaehler == 0 {
+        return 0;
+    }
+    let t = monats_tage as i128;
+    if zaehler >= 0 {
+        ((zaehler + t / 2) / t) as i64
     } else {
-        (jahr, monat + 1)
-    };
-    let erster = NaiveDate::from_ymd_opt(jahr, monat, 1).expect("gültiger Monatsanfang");
-    let naechster =
-        NaiveDate::from_ymd_opt(naechstes_jahr, naechster_monat, 1).expect("gültiger Folgemonat");
-    (naechster - erster).num_days() as u32
+        ((zaehler - t / 2) / t) as i64
+    }
 }
 
 /// Deterministische taggenaue Anteilrechnung in ganzen Cent (reine Ganzzahlen, keine Floats!).
@@ -99,6 +121,13 @@ pub fn mietkonto_berechnen(
     buchungen: &[Buchung],
     bis_datum: NaiveDate,
 ) -> AppResult<MietkontoUebersicht> {
+    if !(1900..=2200).contains(&bis_datum.year()) {
+        return Err(AppError::Validierung(format!(
+            "Stichtag '{}' liegt außerhalb des zulässigen Jahresbereichs (1900–2200).",
+            bis_datum
+        )));
+    }
+
     let vertragsbeginn = parse_datum(&vertrag.vertragsbeginn)?;
     let mietkonto_ab = parse_datum(&vertrag.mietkonto_ab)?;
     let vertragsende = match &vertrag.vertragsende {
@@ -115,7 +144,7 @@ pub fn mietkonto_berechnen(
         bis_datum.month(),
         tage_im_monat(bis_datum.year(), bis_datum.month()),
     )
-    .expect("gültiges Monatsende");
+    .ok_or_else(|| AppError::Validierung(format!("Ungültiges Monatsende für '{}'.", bis_datum)))?;
     let effektiv_ende = match vertragsende {
         Some(ende) => ende.min(bis_monatsende),
         None => bis_monatsende,
@@ -151,11 +180,29 @@ pub fn mietkonto_berechnen(
             }
             "kaution" => {
                 if b.zahlungsstatus == "bezahlt" {
-                    kaution_buchungen_cent += b.betrag_brutto_cent;
+                    if let Some(ref z_str) = b.zahlungsdatum {
+                        let z_datum = parse_datum(z_str)?;
+                        if z_datum >= mietkonto_ab && z_datum <= bis_datum {
+                            kaution_buchungen_cent += b.betrag_brutto_cent;
+                        }
+                    }
                 }
             }
             "nk_abrechnung_vorjahr" => {
-                nk_vorjahr_buchungen.push(b.clone());
+                let im_zeitraum = if let Some(ref z_str) = b.zahlungsdatum {
+                    parse_datum(z_str)? <= bis_datum
+                } else if let Some(ref lz_von) = b.leistungszeitraum_von {
+                    if lz_von.trim().is_empty() {
+                        true
+                    } else {
+                        parse_datum(lz_von)? <= bis_datum
+                    }
+                } else {
+                    true
+                };
+                if im_zeitraum {
+                    nk_vorjahr_buchungen.push(b.clone());
+                }
             }
             _ => {}
         }
@@ -181,8 +228,12 @@ pub fn mietkonto_berechnen(
 
     for (jahr, monat) in monats_menge.keys().copied() {
         let t_monat = tage_im_monat(jahr, monat);
-        let m_erster = NaiveDate::from_ymd_opt(jahr, monat, 1).expect("Monatsanfang");
-        let m_letzter = NaiveDate::from_ymd_opt(jahr, monat, t_monat).expect("Monatsende");
+        let m_erster = NaiveDate::from_ymd_opt(jahr, monat, 1).ok_or_else(|| {
+            AppError::Validierung(format!("Ungültiger Monatsanfang {:04}-{:02}", jahr, monat))
+        })?;
+        let m_letzter = NaiveDate::from_ymd_opt(jahr, monat, t_monat).ok_or_else(|| {
+            AppError::Validierung(format!("Ungültiges Monatsende {:04}-{:02}", jahr, monat))
+        })?;
 
         let mut aktive_tage: u32 = 0;
         let mut soll_kalt: i64 = 0;
@@ -204,19 +255,27 @@ pub fn mietkonto_berechnen(
             schnittpunkte.sort();
             schnittpunkte.dedup();
 
+            let mut zaehler_kalt: i128 = 0;
+            let mut zaehler_nk: i128 = 0;
+
             for i in 0..schnittpunkte.len() {
                 let seg_von = schnittpunkte[i];
                 let seg_bis = if i + 1 < schnittpunkte.len() {
-                    schnittpunkte[i + 1].pred_opt().expect("Vortag")
+                    schnittpunkte[i + 1].pred_opt().ok_or_else(|| {
+                        AppError::Validierung("Ungültiger Vortag bei Konditionswechsel.".into())
+                    })?
                 } else {
                     bis
                 };
                 let seg_tage = ((seg_bis - seg_von).num_days() + 1) as u32;
                 if let Some(k) = kondition_fuer_tag(&konditionen_sortiert, seg_von) {
-                    soll_kalt += anteilig_cent(k.kaltmiete_cent, seg_tage, t_monat);
-                    soll_nk += anteilig_cent(k.nk_vorauszahlung_cent, seg_tage, t_monat);
+                    zaehler_kalt += (k.kaltmiete_cent as i128) * (seg_tage as i128);
+                    zaehler_nk += (k.nk_vorauszahlung_cent as i128) * (seg_tage as i128);
                 }
             }
+
+            soll_kalt = runde_monats_zaehler(zaehler_kalt, t_monat);
+            soll_nk = runde_monats_zaehler(zaehler_nk, t_monat);
         }
 
         let soll_gesamt = soll_kalt + soll_nk;
@@ -266,16 +325,51 @@ pub fn mietkonto_berechnen(
     })
 }
 
+fn verteile_hamilton(gesamt_ziel: i64, gewichte: &[i64], gesamt_gewicht: i64) -> Vec<i64> {
+    if gesamt_gewicht <= 0 || gewichte.is_empty() {
+        return vec![0; gewichte.len()];
+    }
+    let vorzeichen: i128 = if gesamt_ziel < 0 { -1 } else { 1 };
+    let abs_ziel = (gesamt_ziel as i128).abs();
+    let g = gesamt_gewicht as i128;
+
+    let mut basis: Vec<i128> = Vec::with_capacity(gewichte.len());
+    let mut reste: Vec<(usize, i128)> = Vec::with_capacity(gewichte.len());
+    let mut verteilt: i128 = 0;
+
+    for (idx, &w) in gewichte.iter().enumerate() {
+        let w_pos = w.max(0) as i128;
+        let zaehler = abs_ziel * w_pos;
+        let ganz = zaehler / g;
+        let rest = zaehler % g;
+        basis.push(ganz);
+        reste.push((idx, rest));
+        verteilt += ganz;
+    }
+
+    let fehlend = (abs_ziel - verteilt).max(0) as usize;
+    reste.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (idx, _) in reste.into_iter().take(fehlend) {
+        basis[idx] += 1;
+    }
+
+    basis.into_iter().map(|v| (v * vorzeichen) as i64).collect()
+}
+
 /// Berechnet die Wohnflächen-Aufteilung (Eigennutzung / Vermietet / Leerstand)
 /// auf Basis von `wohnflaeche_hundertstel` ausschließlich mit Ganzzahlen.
-/// Optional wird ein Kostenbetrag (`betrag_cent`) cent-genau nach dem
-/// Höchstzahl-/Restverfahren (Hamilton) auf alle Einheiten verteilt.
+/// Sowohl Basispunkte (`10_000` bp) als auch ein optionaler Kostenbetrag (`betrag_cent`)
+/// werden summengenau nach dem Höchstzahl-/Restverfahren (Hamilton) verteilt.
 pub fn flaechen_aufteilung_berechnen(
     objekt_id: i64,
     einheiten: &[Einheit],
     betrag_cent: Option<i64>,
 ) -> FlaechenAufteilung {
-    let gesamt: i64 = einheiten.iter().map(|e| e.wohnflaeche_hundertstel).sum();
+    let flaechen: Vec<i64> = einheiten
+        .iter()
+        .map(|e| e.wohnflaeche_hundertstel)
+        .collect();
+    let gesamt: i64 = flaechen.iter().sum();
     let vermietet: i64 = einheiten
         .iter()
         .filter(|e| e.nutzungsart == "vermietet")
@@ -292,54 +386,33 @@ pub fn flaechen_aufteilung_berechnen(
         .map(|e| e.wohnflaeche_hundertstel)
         .sum();
 
-    let anteil_bp = |teil: i64| -> i64 {
-        if gesamt <= 0 {
-            0
-        } else {
-            (((teil as i128) * 10_000 + (gesamt as i128) / 2) / (gesamt as i128)) as i64
-        }
-    };
+    let verteilte_bp = verteile_hamilton(10_000, &flaechen, gesamt);
+    let verteilte_cent: Option<Vec<i64>> =
+        betrag_cent.map(|gesamt_betrag| verteile_hamilton(gesamt_betrag, &flaechen, gesamt));
 
-    let verteilte_cent: Option<Vec<i64>> = betrag_cent.map(|gesamt_betrag| {
-        if gesamt <= 0 || einheiten.is_empty() {
-            return vec![0; einheiten.len()];
-        }
-        let vorzeichen: i128 = if gesamt_betrag < 0 { -1 } else { 1 };
-        let abs_betrag = (gesamt_betrag as i128).abs();
-        let g = gesamt as i128;
-
-        let mut basis: Vec<i128> = Vec::with_capacity(einheiten.len());
-        let mut reste: Vec<(usize, i128)> = Vec::with_capacity(einheiten.len());
-        let mut verteilt: i128 = 0;
-
-        for (idx, e) in einheiten.iter().enumerate() {
-            let zaehler = abs_betrag * (e.wohnflaeche_hundertstel as i128);
-            let ganz = zaehler / g;
-            let rest = zaehler % g;
-            basis.push(ganz);
-            reste.push((idx, rest));
-            verteilt += ganz;
-        }
-
-        let fehlende_cents = (abs_betrag - verteilt) as usize;
-        reste.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        for (idx, _) in reste.into_iter().take(fehlende_cents) {
-            basis[idx] += 1;
-        }
-
-        basis.into_iter().map(|v| (v * vorzeichen) as i64).collect()
-    });
+    let mut vermietet_bp: i64 = 0;
+    let mut eigengenutzt_bp: i64 = 0;
+    let mut leerstand_bp: i64 = 0;
 
     let einheiten_anteile = einheiten
         .iter()
         .enumerate()
-        .map(|(i, e)| EinheitFlaechenAnteil {
-            einheit_id: e.id,
-            bezeichnung: e.bezeichnung.clone(),
-            nutzungsart: e.nutzungsart.clone(),
-            wohnflaeche_hundertstel: e.wohnflaeche_hundertstel,
-            anteil_basispunkte: anteil_bp(e.wohnflaeche_hundertstel),
-            betrag_anteil_cent: verteilte_cent.as_ref().map(|v| v[i]),
+        .map(|(i, e)| {
+            let bp = verteilte_bp[i];
+            match e.nutzungsart.as_str() {
+                "vermietet" => vermietet_bp += bp,
+                "eigengenutzt" => eigengenutzt_bp += bp,
+                "leerstand" => leerstand_bp += bp,
+                _ => {}
+            }
+            EinheitFlaechenAnteil {
+                einheit_id: e.id,
+                bezeichnung: e.bezeichnung.clone(),
+                nutzungsart: e.nutzungsart.clone(),
+                wohnflaeche_hundertstel: e.wohnflaeche_hundertstel,
+                anteil_basispunkte: bp,
+                betrag_anteil_cent: verteilte_cent.as_ref().map(|v| v[i]),
+            }
         })
         .collect();
 
@@ -349,9 +422,9 @@ pub fn flaechen_aufteilung_berechnen(
         vermietet_hundertstel: vermietet,
         eigengenutzt_hundertstel: eigengenutzt,
         leerstand_hundertstel: leerstand,
-        vermietet_basispunkte: anteil_bp(vermietet),
-        eigengenutzt_basispunkte: anteil_bp(eigengenutzt),
-        leerstand_basispunkte: anteil_bp(leerstand),
+        vermietet_basispunkte: vermietet_bp,
+        eigengenutzt_basispunkte: eigengenutzt_bp,
+        leerstand_basispunkte: leerstand_bp,
         einheiten: einheiten_anteile,
     }
 }
@@ -602,9 +675,118 @@ mod tests {
         .unwrap();
 
         assert_eq!(erg.monate.len(), 1);
+        let vorher = mietkonto_berechnen(
+            &vertrag, "EG".into(), "Haus".into(), &konditionen, &buchungen,
+            NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+        ).unwrap();
+        assert_eq!(vorher.summe_soll_cent, 81_000);
+        assert_eq!(vorher.summe_ist_cent, 0);
         assert_eq!(erg.monate[0].aktive_tage, 31);
         assert!(!erg.monate[0].ist_teilmonat);
         assert_eq!(erg.monate[0].soll_gesamt_cent, 81_000);
         assert_eq!(erg.aktueller_saldo_cent, 0);
+    }
+
+    #[test]
+    fn untermonatlicher_nk_wechsel_ohne_cent_drift_und_hamilton_basispunkte() {
+        let mut vertrag = muster_vertrag();
+        vertrag.startsaldo_cent = 0;
+        vertrag.mietkonto_ab = "2026-04-01".into();
+
+        // Kaltmiete bleibt unverändert bei 1000,01 € (100_001 Cent); nur NK ändert sich am 16.04. (15 + 15 Tage).
+        // Ohne gemeinsame Zähler-Akkumulation ergäbe 15/30 + 15/30 = 50_001 + 50_001 = 100_002 Cent (+1 Cent Drift!).
+        let konditionen = vec![
+            Mietkondition {
+                id: 1,
+                vertrag_id: 1,
+                gueltig_ab: "2026-04-01".into(),
+                kaltmiete_cent: 100_001,
+                nk_vorauszahlung_cent: 20_000,
+            },
+            Mietkondition {
+                id: 2,
+                vertrag_id: 1,
+                gueltig_ab: "2026-04-16".into(),
+                kaltmiete_cent: 100_001,
+                nk_vorauszahlung_cent: 26_000,
+            },
+        ];
+
+        // Kaution vor mietkonto_ab (darf nicht doppelt zu kaution_erhalten_cent gezählt werden) + Zukunftskaution
+        let buchungen = vec![
+            buchung_helper(1, "kaution", "bezahlt", Some("2025-05-01"), 50_000),
+            buchung_helper(2, "kaution", "bezahlt", Some("2026-04-10"), 40_000),
+            buchung_helper(3, "kaution", "bezahlt", Some("2026-08-01"), 99_000),
+            buchung_helper(4, "nk_abrechnung_vorjahr", "bezahlt", Some("2026-09-01"), 12_000),
+        ];
+
+        let bis = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        let erg = mietkonto_berechnen(
+            &vertrag,
+            "EG".into(),
+            "Haus".into(),
+            &konditionen,
+            &buchungen,
+            bis,
+        )
+        .unwrap();
+
+        assert_eq!(erg.monate[0].soll_kaltmiete_cent, 100_001);
+        assert_eq!(erg.monate[0].soll_nk_cent, 23_000);
+        assert_eq!(erg.kaution_buchungen_cent, 40_000);
+        assert_eq!(erg.kaution_erhalten_gesamt_cent, 240_000);
+        assert!(erg.nk_vorjahr_buchungen.is_empty());
+
+        // 3 gleich große Einheiten müssen in Basispunkten exakt 10_000 ergeben (nicht 9_999)
+        let einheiten = vec![
+            Einheit {
+                id: 1,
+                objekt_id: 1,
+                bezeichnung: "E1".into(),
+                nutzungsart: "vermietet".into(),
+                wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
+            },
+            Einheit {
+                id: 2,
+                objekt_id: 1,
+                bezeichnung: "E2".into(),
+                nutzungsart: "eigengenutzt".into(),
+                wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
+            },
+            Einheit {
+                id: 3,
+                objekt_id: 1,
+                bezeichnung: "E3".into(),
+                nutzungsart: "leerstand".into(),
+                wohnflaeche_hundertstel: 10_000,
+                zimmerzahl_zehntel: None,
+                etage: None,
+                balkon_terrasse: None,
+                stellplatz: None,
+                ausstattung_kurz: None,
+            },
+        ];
+        let aufteilung = flaechen_aufteilung_berechnen(1, &einheiten, None);
+        let bp_summe: i64 = aufteilung.einheiten.iter().map(|e| e.anteil_basispunkte).sum();
+        assert_eq!(bp_summe, 10_000);
+        assert_eq!(
+            aufteilung.vermietet_basispunkte
+                + aufteilung.eigengenutzt_basispunkte
+                + aufteilung.leerstand_basispunkte,
+            10_000
+        );
+
+        assert!(parse_datum("1899-12-31").is_err());
+        assert!(parse_datum("2201-01-01").is_err());
     }
 }

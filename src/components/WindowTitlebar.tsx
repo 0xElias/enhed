@@ -6,6 +6,7 @@ import {
   Copy,
   Minus,
   PanelLeft,
+  Search,
   Square,
   X,
 } from "lucide-react";
@@ -20,6 +21,7 @@ export interface WindowTitlebarProps {
   canGoForward?: boolean;
   onBack?: () => void;
   onForward?: () => void;
+  onOpenSearch?: () => void;
   istBeispielBestand?: boolean;
   onZuEigenemBestandWechseln?: () => void;
   wechselLaedt?: boolean;
@@ -34,6 +36,7 @@ export function WindowTitlebar({
   canGoForward = false,
   onBack,
   onForward,
+  onOpenSearch,
   istBeispielBestand = false,
   onZuEigenemBestandWechseln,
   wechselLaedt = false,
@@ -100,8 +103,8 @@ export function WindowTitlebar({
                 }
                 title={
                   sidebarCollapsed
-                    ? "Seitenleiste einblenden"
-                    : "Seitenleiste ausblenden"
+                    ? "Seitenleiste einblenden (Strg+B)"
+                    : "Seitenleiste ausblenden (Strg+B)"
                 }
                 className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
@@ -114,7 +117,7 @@ export function WindowTitlebar({
                 onClick={onBack}
                 disabled={!canGoBack}
                 aria-label="Zurück"
-                title="Zurück"
+                title="Zurück (Alt+←)"
                 className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -126,7 +129,7 @@ export function WindowTitlebar({
                 onClick={onForward}
                 disabled={!canGoForward}
                 aria-label="Vorwärts"
-                title="Vorwärts"
+                title="Vorwärts (Alt+→)"
                 className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -152,8 +155,24 @@ export function WindowTitlebar({
         )}
       </div>
 
-      {/* Rechter Bereich: Beispielbestand-Hinweis & Fenstersteuerung */}
+      {/* Rechter Bereich: Schnellsuche, Beispielbestand-Hinweis & Fenstersteuerung */}
       <div className="flex h-full items-center shrink-0">
+        {onOpenSearch && (
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="Schnellsuche öffnen (Strg+K)"
+            title="Schnellsuche & Aktionen (Strg+K)"
+            className="mr-2 inline-flex h-7 items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 px-2.5 text-xs text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <Search className="h-3 w-3 shrink-0" />
+            <span>Suchen & Aktionen</span>
+            <kbd className="hidden sm:inline-block rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 font-mono text-xs leading-4 text-[var(--text-muted)]">
+              Strg+K
+            </kbd>
+          </button>
+        )}
+
         {istBeispielBestand && (
           <div className="flex items-center gap-2 pr-2.5 text-xs">
             <span className="hidden sm:inline text-[var(--text-muted)]">
@@ -164,7 +183,7 @@ export function WindowTitlebar({
                 type="button"
                 onClick={onZuEigenemBestandWechseln}
                 disabled={wechselLaedt}
-                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-55"
+                className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-55"
               >
                 {wechselLaedt ? "Wechselt …" : "In eigenen Bestand wechseln"}
               </button>

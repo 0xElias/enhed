@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,6 +17,7 @@ import {
   FileText,
   Image as ImageIcon,
   Plus,
+  Sparkles,
   Star,
   Trash2,
   Upload,
@@ -24,6 +33,7 @@ import type {
 import {
   formatDateigroesse,
   formatDatum,
+  formatWohnflaeche,
   getHeuteIso,
 } from "../lib/format";
 import { addDaysIso, diffDaysInclusive } from "../lib/belegung";
@@ -36,8 +46,17 @@ import {
   medium_hinzufuegen,
   medium_loeschen,
 } from "../lib/tauri";
-import { PdfPreview } from "./PdfPreview";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
+
+const LazyPdfPreview = lazy(() =>
+  import("./PdfPreview").then((m) => ({ default: m.PdfPreview })),
+);
+const LazyGrundrissOptimiererModal = lazy(() =>
+  import("./GrundrissOptimiererModal").then((m) => ({
+    default: m.GrundrissOptimiererModal,
+  })),
+);
 
 const MAX_BYTES = 25 * 1024 * 1024;
 
@@ -149,11 +168,13 @@ export function MedienAkte({
 
   // Thumbnails & Vorschau
   const [thumbCache, setThumbCache] = useState<Record<number, string>>({});
+  const thumbCacheRef = useRef<Record<number, string>>({});
   const [previewMedium, setPreviewMedium] = useState<{
     medium: Medium;
     base64: string;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [optimiererMedium, setOptimiererMedium] = useState<Medium | null>(null);
 
   // Inline-Bearbeitung & Inline-Löschbestätigung
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -163,6 +184,7 @@ export function MedienAkte({
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dialogBusyRef = useRef(false);
   const loadSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
   const heuteIso = useMemo(() => getHeuteIso(), []);
@@ -173,7 +195,11 @@ export function MedienAkte({
     setPreviewMedium(null);
   });
   useEscapeKey(
-    open && !previewLoading && previewMedium === null && !busy,
+    open &&
+      !previewLoading &&
+      previewMedium === null &&
+      optimiererMedium === null &&
+      !busy,
     onClose,
   );
 
@@ -200,29 +226,34 @@ export function MedienAkte({
             );
       setMedien(gefiltert);
 
-      // Bild-Thumbnails leise nachladen
-      const bilder = gefiltert.filter((m) => istBildMime(m.mime_type));
-      const eintraege = await Promise.all(
-        bilder.map(async (m) => {
-          try {
-            const inhalt = await medium_datei_lesen(m.id);
-            return [
-              m.id,
-              `data:${inhalt.mime_type};base64,${inhalt.base64_daten}`,
-            ] as const;
-          } catch {
-            return null;
-          }
-        }),
+      // Bild-Thumbnails nur für noch nicht gecachte Bilder nachladen
+      const fehlendeBilder = gefiltert.filter(
+        (m) => istBildMime(m.mime_type) && !thumbCacheRef.current[m.id],
       );
-      if (seq !== loadSeqRef.current) return;
-      setThumbCache((prev) => {
-        const next = { ...prev };
-        for (const item of eintraege) {
-          if (item) next[item[0]] = item[1];
-        }
-        return next;
-      });
+      if (fehlendeBilder.length > 0) {
+        const eintraege = await Promise.all(
+          fehlendeBilder.map(async (m) => {
+            try {
+              const inhalt = await medium_datei_lesen(m.id);
+              return [
+                m.id,
+                `data:${inhalt.mime_type};base64,${inhalt.base64_daten}`,
+              ] as const;
+            } catch {
+              return null;
+            }
+          }),
+        );
+        if (seq !== loadSeqRef.current) return;
+        setThumbCache((prev) => {
+          const next = { ...prev };
+          for (const item of eintraege) {
+            if (item) next[item[0]] = item[1];
+          }
+          thumbCacheRef.current = next;
+          return next;
+        });
+      }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(
@@ -246,6 +277,7 @@ export function MedienAkte({
     setEditingId(null);
     setConfirmDeleteId(null);
     setPreviewMedium(null);
+    setOptimiererMedium(null);
     void ladeMedien();
   }, [open, einheit, darlehen, ladeMedien]);
 
@@ -334,8 +366,9 @@ export function MedienAkte({
   }
 
   async function handleAddFilesClick() {
-    if (busy) return;
+    if (busy || dialogBusyRef.current) return;
     if (isTauriRuntime()) {
+      dialogBusyRef.current = true;
       setError(null);
       try {
         const pfade = await dialog_medien_waehlen();
@@ -366,6 +399,7 @@ export function MedienAkte({
             : "Datei konnte nicht hinzugefügt werden.",
         );
       } finally {
+        dialogBusyRef.current = false;
         setBusy(false);
       }
     } else {
@@ -429,41 +463,44 @@ export function MedienAkte({
 
   async function handleMove(index: number, delta: -1 | 1) {
     const targetIdx = index + delta;
-    if (
-      busy ||
-      targetIdx < 0 ||
-      targetIdx >= sichtbareMedien.length
-    ) {
+    if (busy || targetIdx < 0 || targetIdx >= sichtbareMedien.length) {
       return;
     }
     const a = sichtbareMedien[index];
     const b = sichtbareMedien[targetIdx];
-    const sortA = a.sortierung === b.sortierung ? index : a.sortierung;
-    const sortB = a.sortierung === b.sortierung ? targetIdx : b.sortierung;
+    const fullAIdx = medien.findIndex((m) => m.id === a.id);
+    const fullBIdx = medien.findIndex((m) => m.id === b.id);
+    if (fullAIdx < 0 || fullBIdx < 0) return;
+
+    const nextList = [...medien];
+    nextList[fullAIdx] = medien[fullBIdx];
+    nextList[fullBIdx] = medien[fullAIdx];
+
+    const updates = nextList
+      .map((item, normIdx) => ({ item, normIdx }))
+      .filter(({ item, normIdx }) => item.sortierung !== normIdx);
 
     setBusy(true);
     setError(null);
     try {
-      await medium_aktualisieren(a.id, {
-        titel: a.titel,
-        kategorie: a.kategorie,
-        fuer_inserat: a.fuer_inserat,
-        ist_titelbild: a.ist_titelbild,
-        sortierung: sortB,
-        gueltig_bis: a.gueltig_bis,
-      });
-      await medium_aktualisieren(b.id, {
-        titel: b.titel,
-        kategorie: b.kategorie,
-        fuer_inserat: b.fuer_inserat,
-        ist_titelbild: b.ist_titelbild,
-        sortierung: sortA,
-        gueltig_bis: b.gueltig_bis,
-      });
+      await Promise.all(
+        updates.map(({ item, normIdx }) =>
+          medium_aktualisieren(item.id, {
+            titel: item.titel,
+            kategorie: item.kategorie,
+            fuer_inserat: item.fuer_inserat,
+            ist_titelbild: item.ist_titelbild,
+            sortierung: normIdx,
+            gueltig_bis: item.gueltig_bis,
+          }),
+        ),
+      );
       await ladeMedien();
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Reihenfolge konnte nicht geändert werden.",
+        err instanceof Error
+          ? err.message
+          : "Reihenfolge konnte nicht geändert werden.",
       );
     } finally {
       setBusy(false);
@@ -515,6 +552,13 @@ export function MedienAkte({
     setError(null);
     try {
       await medium_loeschen(id);
+      delete thumbCacheRef.current[id];
+      setThumbCache((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       setConfirmDeleteId(null);
       await ladeMedien();
       onChanged?.();
@@ -554,7 +598,7 @@ export function MedienAkte({
       aria-modal="true"
       aria-labelledby="medien-akte-title"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
+        if (e.target === e.currentTarget && !busy && !optimiererMedium) {
           onClose();
         }
       }}
@@ -617,47 +661,29 @@ export function MedienAkte({
           )}
 
           {/* Filter-Tabs & Upload-Steuerung */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)]">
-            <div
-              className="flex flex-wrap items-center gap-5"
-              role="tablist"
-              aria-label="Medien filtern"
-            >
-              {(
-                [
-                  { id: "alle", label: `Alle (${tabCounts.alle})` },
-                  {
-                    id: "grundrisse",
-                    label: `Grundrisse (${tabCounts.grundrisse})`,
-                  },
-                  { id: "fotos", label: `Fotos (${tabCounts.fotos})` },
-                  {
-                    id: "dokumente",
-                    label: `Dokumente (${tabCounts.dokumente})`,
-                  },
-                ] as const
-              ).map((tab) => {
-                const aktiv = filterTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={aktiv}
-                    onClick={() => setFilterTab(tab.id)}
-                    className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors ${
-                      aktiv
-                        ? "border-[var(--accent)] text-[var(--accent-text)]"
-                        : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3 min-h-[2.75rem]">
+            <SegmentedControl
+              size="sm"
+              ariaLabel="Medien filtern"
+              options={[
+                { value: "alle", label: "Alle", badge: tabCounts.alle },
+                {
+                  value: "grundrisse",
+                  label: "Grundrisse",
+                  badge: tabCounts.grundrisse,
+                },
+                { value: "fotos", label: "Fotos", badge: tabCounts.fotos },
+                {
+                  value: "dokumente",
+                  label: "Dokumente",
+                  badge: tabCounts.dokumente,
+                },
+              ]}
+              value={filterTab}
+              onChange={setFilterTab}
+            />
 
-            <div className="flex flex-wrap items-center gap-2 pb-2">
+            <div className="flex flex-wrap items-center gap-2">
               <label className="sr-only" htmlFor="medien-upload-kategorie">
                 Kategorie für neue Dateien
               </label>
@@ -759,6 +785,15 @@ export function MedienAkte({
                 const isConfirmDelete = confirmDeleteId === m.id;
                 const istOriginalGrundriss =
                   m.kategorie === "grundriss_original";
+                const istGrundriss =
+                  m.kategorie === "grundriss_original" ||
+                  m.kategorie === "grundriss_inserat";
+                const resolvedObjektId =
+                  m.objekt_id ??
+                  objekt?.id ??
+                  einheit?.objekt_id ??
+                  darlehen?.objekte[0]?.objekt_id ??
+                  0;
 
                 return (
                   <div
@@ -825,8 +860,9 @@ export function MedienAkte({
                                 type="button"
                                 disabled={busy}
                                 onClick={() => void saveEdit(m)}
-                                className="btn-primary text-xs py-1.5 px-2.5"
+                                className="btn-secondary text-xs py-1.5 px-2.5 text-[var(--accent-text)]"
                                 title="Speichern"
+                                aria-label="Änderungen speichern"
                               >
                                 <Check className="h-3.5 w-3.5" />
                               </button>
@@ -859,25 +895,29 @@ export function MedienAkte({
                                   m.kategorie}
                               </span>
 
-                              {istOriginalGrundriss ? (
-                                <span className="inline-flex items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                                  Intern
-                                </span>
-                              ) : m.fuer_inserat ? (
-                                <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
-                                  Für Inserat
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center rounded-full border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
-                                  Intern
-                                </span>
-                              )}
+                              {!darlehen && (
+                                <>
+                                  {istOriginalGrundriss ? (
+                                    <span className="inline-flex items-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                                      Intern
+                                    </span>
+                                  ) : m.fuer_inserat ? (
+                                    <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)]">
+                                      Für Inserat
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center rounded-full border border-[var(--border-hairline)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)]">
+                                      Intern
+                                    </span>
+                                  )}
 
-                              {m.ist_titelbild && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-fg)]">
-                                  <Star className="h-3 w-3 fill-current" />
-                                  Titelbild
-                                </span>
+                                  {m.ist_titelbild && (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-fg)]">
+                                      <Star className="h-3 w-3 fill-current" />
+                                      Titelbild
+                                    </span>
+                                  )}
+                                </>
                               )}
                             </div>
 
@@ -898,7 +938,7 @@ export function MedienAkte({
                     </div>
 
                     {/* Rechts: Direkt-Aktionen */}
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
                         onClick={() => void openPreview(m)}
@@ -909,33 +949,41 @@ export function MedienAkte({
                         Ansehen
                       </button>
 
-                      {!istOriginalGrundriss && (
+                      {istGrundriss && resolvedObjektId > 0 && (
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleToggleInserat(m)}
-                          className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors ${
-                            m.fuer_inserat
-                              ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                              : "border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                          }`}
-                          title="Freigabe für Vermarktung / Inserat umschalten"
+                          onClick={() => setOptimiererMedium(m)}
+                          className="btn-ghost text-xs px-2 py-1 text-[var(--accent-text)]"
+                          title="Grundriss per KI als Vektor neu zeichnen"
                         >
-                          {m.fuer_inserat ? "Inserat: Ja" : "Inserat: Nein"}
+                          <Sparkles className="h-3.5 w-3.5" />
+                          Als Vektor neu zeichnen
                         </button>
                       )}
 
-                      {istBild && !istOriginalGrundriss && (
+                      {!darlehen && !istOriginalGrundriss && (
+                        <ToggleSwitch
+                          size="sm"
+                          checked={m.fuer_inserat}
+                          disabled={busy}
+                          onChange={() => void handleToggleInserat(m)}
+                          label="Für Inserat"
+                        />
+                      )}
+
+                      {!darlehen && istBild && !istOriginalGrundriss && (
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => void handleSetTitelbild(m)}
-                          className={`rounded-md border px-2 py-1 text-xs font-medium transition-colors inline-flex items-center gap-1 ${
+                          className={`btn-ghost text-xs px-2 py-1 ${
                             m.ist_titelbild
-                              ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]"
-                              : "border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                              ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                              : ""
                           }`}
                           title="Als Titelbild festlegen"
+                          aria-pressed={m.ist_titelbild}
                         >
                           <Star
                             className={`h-3 w-3 ${
@@ -950,7 +998,7 @@ export function MedienAkte({
                         type="button"
                         disabled={busy || idx === 0}
                         onClick={() => void handleMove(idx, -1)}
-                        className="rounded-md border border-[var(--border-hairline)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+                        className="btn-ghost px-1.5 py-1"
                         title="Nach oben"
                         aria-label="Nach oben verschieben"
                       >
@@ -960,7 +1008,7 @@ export function MedienAkte({
                         type="button"
                         disabled={busy || idx === sichtbareMedien.length - 1}
                         onClick={() => void handleMove(idx, 1)}
-                        className="rounded-md border border-[var(--border-hairline)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-35"
+                        className="btn-ghost px-1.5 py-1"
                         title="Nach unten"
                         aria-label="Nach unten verschieben"
                       >
@@ -972,7 +1020,7 @@ export function MedienAkte({
                           type="button"
                           disabled={busy}
                           onClick={() => startEdit(m)}
-                          className="rounded-md border border-[var(--border-hairline)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                          className="btn-ghost px-1.5 py-1"
                           title="Titel / Kategorie bearbeiten"
                           aria-label="Medium bearbeiten"
                         >
@@ -981,21 +1029,20 @@ export function MedienAkte({
                       )}
 
                       {isConfirmDelete ? (
-                        <div className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 dark:border-rose-800 dark:bg-rose-950/60">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             disabled={busy}
                             onClick={() => void executeDelete(m.id)}
-                            className="text-xs font-semibold text-rose-700 dark:text-rose-300 hover:underline"
+                            className="btn-danger text-xs px-2.5 py-1"
                           >
                             Löschen
                           </button>
-                          <span className="text-[var(--text-muted)]">·</span>
                           <button
                             type="button"
                             disabled={busy}
                             onClick={() => setConfirmDeleteId(null)}
-                            className="text-xs text-[var(--text-secondary)] hover:underline"
+                            className="btn-ghost text-xs px-2 py-1"
                           >
                             Abbrechen
                           </button>
@@ -1008,7 +1055,7 @@ export function MedienAkte({
                             setEditingId(null);
                             setConfirmDeleteId(m.id);
                           }}
-                          className="rounded-md border border-[var(--border-hairline)] p-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+                          className="btn-destructive-outline text-xs px-2 py-1"
                           title="Medium löschen"
                           aria-label="Medium löschen"
                         >
@@ -1097,17 +1144,52 @@ export function MedienAkte({
                     className="max-h-[70vh] max-w-full rounded-lg object-contain"
                   />
                 ) : (
-                  <PdfPreview
-                    base64Daten={previewMedium.base64}
-                    mimeType={previewMedium.medium.mime_type}
-                    dateiname={previewMedium.medium.original_dateiname}
-                    className="h-[620px] w-full"
-                  />
+                  <Suspense fallback={null}>
+                    <LazyPdfPreview
+                      base64Daten={previewMedium.base64}
+                      mimeType={previewMedium.medium.mime_type}
+                      dateiname={previewMedium.medium.original_dateiname}
+                      className="h-[38rem] w-full"
+                    />
+                  </Suspense>
                 )
               ) : null}
             </div>
           </div>
         </div>
+      )}
+
+      {optimiererMedium !== null && (
+        <Suspense fallback={null}>
+          <LazyGrundrissOptimiererModal
+            open
+            medium={optimiererMedium}
+            objektId={
+              optimiererMedium?.objekt_id ??
+              objekt?.id ??
+              einheit?.objekt_id ??
+              darlehen?.objekte[0]?.objekt_id ??
+              0
+            }
+            einheitId={optimiererMedium?.einheit_id ?? einheit?.id ?? null}
+            defaultTitel={
+              einheit?.bezeichnung ||
+              objekt?.bezeichnung ||
+              optimiererMedium?.titel ||
+              "Grundriss"
+            }
+            flaecheQmText={
+              einheit && einheit.wohnflaeche_hundertstel > 0
+                ? formatWohnflaeche(einheit.wohnflaeche_hundertstel)
+                : null
+            }
+            onClose={() => setOptimiererMedium(null)}
+            onSaved={() => {
+              void ladeMedien();
+              onChanged?.();
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

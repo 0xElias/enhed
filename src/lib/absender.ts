@@ -1,4 +1,9 @@
-import type { Einstellungen, MietkontoUebersicht, VermieterAbsender } from "../types/domain";
+import type {
+  Einstellungen,
+  MietkontoUebersicht,
+  VermieterAbsender,
+} from "../types/domain";
+import { addDaysIso as strictAddDaysIso } from "./belegung";
 import { readScopedStorage, writeScopedStorage } from "./bestandScope";
 import {
   formatCent,
@@ -16,6 +21,14 @@ export const EMAIL_CLIENT_STORAGE_KEY = "enhed.email_client";
 
 export type ErinnerungsStufe = "erinnerung" | "mahnung";
 export type EmailClientModus = "system" | "gmail" | "outlook_web";
+
+const WHITESPACE_SPLIT_RE = /\s+/;
+const KONTAKT_SEG_SPLIT_RE = /[·|,\n;]+/;
+const MOBIL_LABEL_RE = /\b(mobil|handy)\b/i;
+const KONTAKT_PREFIX_RE = /^(tel\.?|telefon|festnetz|mobil|handy)\s*:?\s*/i;
+const NON_DIGITS_RE = /\D/g;
+const MOBILE_PREFIX_RE = /^(?:\+49|0049|0)\s*(?:\(0\)\s*)?1[567]/;
+const EMAIL_EXTRACT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 export function loadEmailClientModus(): EmailClientModus {
   try {
@@ -77,7 +90,7 @@ export function splitAbsenderName(name: string): {
   vorname: string;
   nachname: string;
 } {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
+  const parts = name.trim().split(WHITESPACE_SPLIT_RE).filter(Boolean);
   if (parts.length === 0) return { vorname: "", nachname: "" };
   if (parts.length === 1) return { vorname: parts[0], nachname: "" };
   return {
@@ -89,10 +102,7 @@ export function splitAbsenderName(name: string): {
 export function getAbsenderVollerName(
   data: Partial<VermieterAbsender>,
 ): string {
-  const combined = [
-    data.vorname?.trim() ?? "",
-    data.nachname?.trim() ?? "",
-  ]
+  const combined = [data.vorname?.trim() ?? "", data.nachname?.trim() ?? ""]
     .filter(Boolean)
     .join(" ")
     .trim();
@@ -128,17 +138,14 @@ function parseKontaktTeile(kontakt: string): {
   let fest = "";
   let mobil = "";
 
-  for (const rawSeg of rest.split(/[·|,\n;]+/)) {
+  for (const rawSeg of rest.split(KONTAKT_SEG_SPLIT_RE)) {
     const seg = rawSeg.trim();
     if (!seg) continue;
-    const isMobilLabel = /\b(mobil|handy)\b/i.test(seg);
-    const cleaned = seg
-      .replace(/^(tel\.?|telefon|festnetz|mobil|handy)\s*:?\s*/i, "")
-      .trim();
-    const digits = cleaned.replace(/\D/g, "");
+    const isMobilLabel = MOBIL_LABEL_RE.test(seg);
+    const cleaned = seg.replace(KONTAKT_PREFIX_RE, "").trim();
+    const digits = cleaned.replace(NON_DIGITS_RE, "");
     if (digits.length < 5) continue;
-    const looksMobile =
-      isMobilLabel || /^(?:\+49|0049|0)\s*(?:\(0\)\s*)?1[567]/.test(cleaned);
+    const looksMobile = isMobilLabel || MOBILE_PREFIX_RE.test(cleaned);
     if (looksMobile && !mobil) {
       mobil = formatTelefonDeutsch(cleaned, "mobil");
     } else if (!looksMobile && !fest) {
@@ -185,8 +192,7 @@ export function migrateAbsender(
 
   const strasse = typeof raw.strasse === "string" ? raw.strasse.trim() : "";
   const plz_ort = typeof raw.plz_ort === "string" ? raw.plz_ort.trim() : "";
-  const iban =
-    typeof raw.iban === "string" ? formatIbanInput(raw.iban) : "";
+  const iban = typeof raw.iban === "string" ? formatIbanInput(raw.iban) : "";
 
   const draft: VermieterAbsender = {
     name: rawName,
@@ -264,7 +270,9 @@ export function loadVermieterAbsender(): VermieterAbsender {
   }
 }
 
-export function saveVermieterAbsender(data: VermieterAbsender): VermieterAbsender {
+export function saveVermieterAbsender(
+  data: VermieterAbsender,
+): VermieterAbsender {
   const clean = migrateAbsender(data);
   writeScopedStorage(ABSENDER_STORAGE_KEY, JSON.stringify(clean));
   return clean;
@@ -278,22 +286,12 @@ export function hasAbsenderDetails(data: VermieterAbsender): boolean {
 
 export function extractEmailFromKontakt(kontakt: string | null): string {
   if (!kontakt) return "";
-  const match = kontakt.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  const match = EMAIL_EXTRACT_RE.exec(kontakt);
   return match ? match[0] : "";
 }
 
 export function addDaysIso(isoDate: string, days: number): string {
-  const parts = isoDate.split("-");
-  if (parts.length !== 3) return isoDate;
-  const y = Number(parts[0]);
-  const m = Number(parts[1]);
-  const d = Number(parts[2]);
-  if (!y || !m || !d) return isoDate;
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  const yy = dt.getUTCFullYear();
-  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(dt.getUTCDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
+  return strictAddDaysIso(isoDate, days);
 }
 
 export function buildZahlungserinnerungBetreff(
@@ -311,7 +309,7 @@ export function buildZahlungserinnerungText(
   mietkonto: MietkontoUebersicht,
   fristIso: string,
   absender: VermieterAbsender,
-  standIso: string = getHeuteIso(),
+  standIso: string = mietkonto.bis_datum || getHeuteIso(),
 ): string {
   const rueckstandCent = Math.abs(Math.min(0, mietkonto.aktueller_saldo_cent));
   const betragStr = formatCent(rueckstandCent);
@@ -327,8 +325,9 @@ export function buildZahlungserinnerungText(
     : "Empfänger-IBAN: [Bitte in Einstellungen ergänzen]";
   const absenderName =
     getAbsenderVollerName(absender) || "[Ihr Name / Vermieter]";
-  const freundlicheSignatur =
-    absender.vorname?.trim() ? absender.vorname.trim() : absenderName;
+  const freundlicheSignatur = absender.vorname?.trim()
+    ? absender.vorname.trim()
+    : absenderName;
   const kontaktZeile = getAbsenderKontaktZeile(absender);
   const verwendungszweck = `Miete ${mietkonto.einheit_bezeichnung}`;
 

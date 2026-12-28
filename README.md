@@ -3,13 +3,25 @@
 **Enhed** ist eine schlanke, lokal laufende Open-Source-Desktop-Anwendung für private Kleinvermieter in Deutschland (1 bis ca. 15 Einheiten). Sie startet nur bei Bedarf direkt auf dem eigenen Rechner und speichert sämtliche Daten und Belege geschützt lokal unter `%LOCALAPPDATA%\Enhed\bestaende\` (inkl. Komplett-Backup als ZIP).
 
 * **Anwendungskennung:** `app.enhed.desktop`
-* **Zielplattform (Stufe 1):** Windows 10/11 (64-Bit), macOS ab v1.0
+* **Zielplattform:** Windows 10/11 (64-Bit), macOS ab v1.0
 * **Technikrahmen:** React, Vite, TypeScript, Tailwind CSS + Tauri 2 (Rust) + eingebettetes SQLite
 * **Lizenz:** MIT ([LICENSE](LICENSE))
 
 ---
 
-## Überblick: Funktionsumfang Stufe 1
+## Die ersten Minuten mit Enhed
+
+1. **Zum Ausprobieren** wählen Sie beim ersten Start **Beispiel ansehen**. Auf der Übersicht sehen Sie unter **Als Nächstes**, welche Zahlungen noch zu prüfen sind. Wählen Sie einen Eintrag, um die Details zu öffnen.
+2. **Für die eigene Vermietung** wählen Sie in der Desktop-App **Mit eigenem Bestand starten**, prüfen das Startdatum und klicken auf **Enhed starten**. Die KI ist optional. Aus dem Beispiel gelangen Sie über **In eigenen Bestand wechseln** zurück zu Ihren Daten. Bei mehreren Beständen wählen Sie in der Liste den gewünschten aus.
+3. Wählen Sie **Erstes Objekt anlegen**. Legen Sie anschließend unter **Objekte & Einheiten → Verwalten** eine Einheit an und erfassen Sie unter **Verträge** den Mietvertrag.
+4. Laden Sie Rechnungen oder Kontoauszüge im CSV-Format unter **Belege & Import**. Kontrollieren Sie die Zuordnung unter **Buchungen** und den Stand der Mietzahlungen unter **Mietkonto**.
+5. Unter **Übersicht → Zahlungsverlauf** können Sie zwischen **12 Monate** und **Jahre** wechseln. Wählen Sie einen Monat oder ein Jahr aus, um Einnahmen, Ausgaben und Saldo in Euro zu lesen.
+
+Für größere Schrift wählen Sie **Einstellungen → Allgemein → Textgröße → Groß**. Mit **Strg+K** suchen Sie nach Namen oder Adressen. **Esc** schließt die Suche.
+
+**Datensicherung** finden Sie in der Desktop-App unter **Einstellungen → Konto & Datensicherung → Sichern & Prüfen**. Die Browser-Demo simuliert die Sicherung und verliert eingegebene Bestandsdaten beim Neuladen. Verwenden Sie dort ausschließlich Testdaten.
+
+## Funktionsumfang im Überblick
 
 * **Objekte & Einheiten:** Verwaltung von Gebäuden und Einheiten (Nutzungsart `vermietet`, `eigengenutzt` oder `leerstand`, Wohnfläche in Hundertstel m², historische Personenzahl mit `gueltig_ab`).
 * **Mietverträge & Mietkonto:** Zeitlich versionierte Mietkonditionen (`kaltmiete_cent`, `nk_vorauszahlung_cent`), Stichtags-Einstieg (`mietkonto_ab`, `startsaldo_cent`, `kaution_erhalten_cent`), taggenaue Teilmonatsberechnung nach echten Monatstagen sowie strikte Trennung von laufendem Mietkonto, Kaution und Vorjahres-Abrechnungen (`nk_abrechnung_vorjahr`).

@@ -1,3 +1,4 @@
+import { useFocusTarget } from "../hooks/useFocusTarget";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -50,7 +51,7 @@ import {
   einheit_speichern,
   einheiten_liste,
   medien_auflisten,
-  mietkonditionen_liste,
+  mietkonditionen_nach_vertrag,
   objekt_loeschen,
   objekt_speichern,
   objekte_liste,
@@ -60,8 +61,14 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { InseratModal } from "./InseratModal";
 import { MedienAkte } from "./MedienAkte";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { useDelayedLoading } from "../hooks/useDelayedLoading";
+import { SegmentedControl } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
 
 export interface ObjekteViewProps {
+  fokus?: string | null;
+  neuesObjekt?: boolean;
+  onHandled?: () => void;
   onOpenVertrag?: (vertragId: number) => void;
   onCreateVertragForEinheit?: (einheitId: number) => void;
 }
@@ -79,7 +86,7 @@ const LETZTER_MONAT_SCHRAFFUR_STYLE: React.CSSProperties = {
 };
 
 const VERWALTEN_GRID_COLS =
-  "grid grid-cols-[minmax(11rem,1.25fr)_minmax(13rem,1.5fr)_6.5rem_minmax(12rem,1.15fr)_minmax(19rem,max-content)] items-center gap-x-4 min-w-[66rem]";
+  "grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_6.5rem] @[72rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_6.5rem_13rem_22rem] items-center gap-x-3 gap-y-2";
 
 const PRESET_OPTIONEN: { id: ZeitstrahlPreset; label: string }[] = [
   { id: "pm12", label: "± 12 Monate" },
@@ -354,7 +361,9 @@ function BelegungsZeitstrahl({
     [einheiten, vertraege, konditionenByVertrag, fenster, heuteIso],
   );
 
-  const zeigeAlleMonatsLabels = fenster.monate.length <= 26;
+  // Auf schmalen Skalen nur Quartalsanfänge beschriften, alle Monatsgrenzen bleiben erhalten.
+  const zwischenMonate = fenster.preset === "jahr" ? ""
+    : fenster.preset === "pm12" ? "hidden @[52rem]:block" : "hidden @[76rem]:block";
 
   function openTooltipFromEvent(
     seg: BelegungsSegment,
@@ -383,10 +392,10 @@ function BelegungsZeitstrahl({
     <div className="bg-[var(--bg-surface)]">
       {/* Zeitstrahl-Raster über volle Breite */}
       <div className="overflow-x-auto">
-        <div className="min-w-[44rem] w-full">
+        <div className="@container min-w-[35rem] w-full">
           {/* Skalen-Kopf */}
           <div className="flex border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]">
-            <div className="w-52 sm:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2 flex flex-col justify-end">
+            <div className="w-40 @[44rem]:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2 flex flex-col justify-end">
               <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                 Einheit
               </span>
@@ -395,22 +404,11 @@ function BelegungsZeitstrahl({
             <div className="relative flex-1">
               {/* Jahreszeile */}
               <div className="relative h-6 border-b border-[var(--border-hairline)]">
-                {fenster.jahre.map((j, idx) => {
-                  const istSehrSchmal = j.widthPercent < 3.5;
-                  const istSchmal = !istSehrSchmal && j.widthPercent < 6;
-                  const jahrText = istSehrSchmal
-                    ? ""
-                    : istSchmal
-                      ? `’${String(j.jahr).slice(-2)}`
-                      : String(j.jahr);
-
-                  return (
+                {fenster.jahre.map((j, idx) => (
                     <div
                       key={j.jahr}
                       title={String(j.jahr)}
-                      className={`absolute top-0 bottom-0 flex items-center overflow-hidden ${
-                        istSchmal ? "px-1 justify-center" : "px-2"
-                      }`}
+                      className="@container absolute inset-y-0 flex items-center"
                       style={{
                         left: `${j.leftPercent}%`,
                         width: `${j.widthPercent}%`,
@@ -422,29 +420,20 @@ function BelegungsZeitstrahl({
                           className="absolute left-0 top-0 bottom-0 w-px bg-[var(--bg-hover)]"
                         />
                       )}
-                      {jahrText && (
-                        <span className="text-xs font-semibold text-[var(--text-secondary)] tabular-nums whitespace-nowrap">
-                          {jahrText}
-                        </span>
-                      )}
+                      <span className="hidden @[2.5rem]:block px-1 text-xs font-semibold text-[var(--text-secondary)] tabular-nums">
+                        {j.jahr}
+                      </span>
                     </div>
-                  );
-                })}
+                ))}
               </div>
 
               {/* Monatszeile */}
-              <div className="relative h-6 bg-[var(--bg-surface)]">
-                {fenster.monate.map((m, idx) => {
-                  const zeigeLabel =
-                    zeigeAlleMonatsLabels ||
-                    m.monat === 1 ||
-                    m.monat === 4 ||
-                    m.monat === 7 ||
-                    m.monat === 10;
-                  return (
+              <div className="@container relative h-6 bg-[var(--bg-surface)]">
+                {fenster.monate.map((m, idx) => (
                     <div
                       key={m.key}
-                      className={`absolute top-0 bottom-0 flex items-center justify-center overflow-hidden ${
+                      title={`${m.kurzLabel} ${m.jahr}`}
+                      className={`absolute inset-y-0 flex items-center justify-center first:justify-start last-of-type:justify-end ${
                         m.istAktuellerMonat ? "bg-[var(--bg-hover)]" : ""
                       }`}
                       style={{
@@ -460,31 +449,27 @@ function BelegungsZeitstrahl({
                           }`}
                         />
                       )}
-                      {zeigeLabel && (
-                        <span
-                          className={`text-[11px] tabular-nums select-none ${
-                            m.istAktuellerMonat
-                              ? "font-semibold text-[var(--text-primary)]"
-                              : "text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {m.kurzLabel}
-                        </span>
-                      )}
+                      <span
+                        className={`relative z-10 shrink-0 text-xs select-none ${m.monat % 3 === 1 ? "" : zwischenMonate} ${
+                          m.istAktuellerMonat
+                            ? "font-semibold text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {m.kurzLabel}
+                      </span>
                     </div>
-                  );
-                })}
+                ))}
 
                 {/* Heute-Marker-Punkt am unteren Rand der Monatsskala */}
                 {fenster.heutePercent !== null && (
-                  <div
+                  <span
                     aria-hidden="true"
-                    className="pointer-events-none absolute top-0 bottom-0 z-20"
+                    className="pointer-events-none absolute bottom-0 z-20"
                     style={{ left: `${fenster.heutePercent}%` }}
                   >
-                    <span className="absolute left-0 top-0 bottom-0 w-[1.5px] -translate-x-1/2 bg-[var(--text-primary)]/75" />
                     <span className="absolute left-0 bottom-0 h-2 w-2 -translate-x-1/2 translate-y-1/2 rounded-full bg-[var(--text-primary)] ring-2 ring-[var(--bg-surface)]" />
-                  </div>
+                  </span>
                 )}
               </div>
             </div>
@@ -495,7 +480,7 @@ function BelegungsZeitstrahl({
             {zeilen.map(({ einheit, segmente }) => (
               <div key={einheit.id} className="flex items-stretch hover:bg-[var(--bg-subtle)]/40">
                 {/* Einheitsinfo links */}
-                <div className="w-52 sm:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2.5 flex flex-col justify-center min-w-0">
+                <div className="w-40 @[44rem]:w-60 shrink-0 border-r border-[var(--border-hairline)] px-4 py-2.5 flex flex-col justify-center min-w-0">
                   <div
                     className="text-[13px] font-medium text-[var(--text-primary)] truncate"
                     title={einheit.bezeichnung}
@@ -772,6 +757,7 @@ function BelegungsZeitstrahl({
 }
 
 export function ObjekteView({
+  fokus = null, neuesObjekt, onHandled,
   onOpenVertrag,
   onCreateVertragForEinheit,
 }: ObjekteViewProps = {}) {
@@ -795,7 +781,9 @@ export function ObjekteView({
     einheit: Einheit;
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const showInitialLoading = useDelayedLoading(loading && !hasLoaded, 150);
 
   // Zeitstrahl-Steuerung & Tooltip
   const heuteIso = useMemo(() => getHeuteIso(), []);
@@ -869,46 +857,27 @@ export function ObjekteView({
     setLoading(true);
     setError(null);
     try {
-      const [objs, einhs, vertr, med] = await Promise.all([
+      const [objs, einhs, vertr, med, konditionenMap] = await Promise.all([
         objekte_liste(),
         einheiten_liste(),
         vertraege_liste(),
         medien_auflisten().catch(() => [] as Medium[]),
+        mietkonditionen_nach_vertrag(),
       ]);
       if (seq !== loadSeqRef.current) return;
 
-      const [personenEntries, konditionEntries] = await Promise.all([
-        Promise.all(
-          einhs.map(async (e) => {
-            const list = await einheit_personen_liste(e.id);
-            return [e.id, list] as const;
-          }),
-        ),
-        Promise.all(
-          vertr.map(async (v) => {
-            const list = await mietkonditionen_liste(v.id);
-            return [v.id, list] as const;
-          }),
-        ),
-      ]);
+      const personenEntries = await Promise.all(
+        einhs.map(async e => [e.id, await einheit_personen_liste(e.id)] as const),
+      );
       if (seq !== loadSeqRef.current) return;
-
-      const personenMap: Record<number, EinheitPerson[]> = {};
-      for (const [id, list] of personenEntries) {
-        personenMap[id] = list;
-      }
-
-      const konditionenMap: Record<number, Mietkondition[]> = {};
-      for (const [id, list] of konditionEntries) {
-        konditionenMap[id] = list;
-      }
 
       setObjekte(objs);
       setEinheiten(einhs);
       setVertraege(vertr);
       setAlleMedien(med);
-      setPersonenByEinheit(personenMap);
+      setPersonenByEinheit(Object.fromEntries(personenEntries));
       setKonditionenByVertrag(konditionenMap);
+      setHasLoaded(true);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(
@@ -937,6 +906,15 @@ export function ObjekteView({
       window.removeEventListener("resize", hide);
     };
   }, [tooltip]);
+
+  useEffect(() => {
+    if (fokus || neuesObjekt) setActiveTab("verwalten");
+    if (neuesObjekt) {
+      openNewObjekt();
+      onHandled?.();
+    }
+  }, [fokus, neuesObjekt, onHandled]);
+  useFocusTarget(hasLoaded ? fokus : null, onHandled);
 
   function handlePresetChange(nextPreset: ZeitstrahlPreset) {
     setPreset(nextPreset);
@@ -1234,8 +1212,8 @@ export function ObjekteView({
 
   return (
     <div className="w-full space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
+        <div className="min-w-0">
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Objekte &amp; Einheiten
           </h1>
@@ -1244,115 +1222,111 @@ export function ObjekteView({
             Einheiten und Personenzahlen.
           </p>
         </div>
-        <button type="button" onClick={openNewObjekt} className="btn-primary">
-          <Plus className="h-4 w-4" />
-          Neues Objekt
+        {hasLoaded && activeTab === "verwalten" && objekte.length > 0 && (
+          <button type="button" onClick={openNewObjekt} className="btn-primary">
+            <Plus className="h-4 w-4" />
+            Neues Objekt
+          </button>
+        )}
+      </div>
+
+      {/* Entkoppelte Underline-Tab-Leiste: feste Höhe, ausschließlich Tabs */}
+      <div
+        className="flex flex-wrap items-end gap-x-6 gap-y-1 border-b border-[var(--border-hairline)] min-h-[2.75rem]"
+        role="tablist"
+        aria-label="Ansicht wählen"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "belegung"}
+          onClick={() => setActiveTab("belegung")}
+          className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
+            activeTab === "belegung"
+              ? "border-[var(--accent)] text-[var(--accent-text)]"
+              : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          Belegung
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "verwalten"}
+          onClick={() => setActiveTab("verwalten")}
+          className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
+            activeTab === "verwalten"
+              ? "border-[var(--accent)] text-[var(--accent-text)]"
+              : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          Verwalten
         </button>
       </div>
 
-      {/* Einheitliche Underline-Tab-Leiste wie in Belege & Import */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-hairline)]">
-        <div
-          className="flex items-center gap-6"
-          role="tablist"
-          aria-label="Ansicht wählen"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "belegung"}
-            onClick={() => setActiveTab("belegung")}
-            className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === "belegung"
-                ? "border-[var(--accent)] text-[var(--accent-text)]"
-                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Belegung
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "verwalten"}
-            onClick={() => setActiveTab("verwalten")}
-            className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
-              activeTab === "verwalten"
-                ? "border-[var(--accent)] text-[var(--accent-text)]"
-                : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            Verwalten
-          </button>
+      {/* Dedizierte Toolbar unterhalb der Tab-Trennlinie mit fester Mindesthöhe */}
+      {(!hasLoaded || objekte.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
+          {hasLoaded && objekte.length > 0 ? (
+            activeTab === "belegung" ? (
+              <>
+                <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                  {zeitstrahlFenster.zeitraumLabel}
+                </span>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="Zeitraum wählen"
+                    options={PRESET_OPTIONEN.map((opt) => ({
+                      value: opt.id,
+                      label: opt.label,
+                    }))}
+                    value={preset}
+                    onChange={handlePresetChange}
+                  />
+
+                  <div className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+                    <button
+                      type="button"
+                      onClick={() => handleShiftOffset(-1)}
+                      className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-l-lg transition-colors"
+                      title="Zeitraum zurück"
+                      aria-label="Zeitraum zurück"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetHeute}
+                      disabled={offsetSteps === 0}
+                      className="px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)] disabled:hover:bg-[var(--bg-surface)] border-x border-[var(--border-hairline)] transition-colors"
+                    >
+                      Heute
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleShiftOffset(1)}
+                      className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-r-lg transition-colors"
+                      title="Zeitraum vor"
+                      aria-label="Zeitraum vor"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <span className="text-xs text-[var(--text-muted)] tabular-nums">
+                {objekte.length} {objekte.length === 1 ? "Objekt" : "Objekte"} ·{" "}
+                {einheiten.length}{" "}
+                {einheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
+                {formatWohnflaeche(gesamtBestandFlaeche)}
+              </span>
+            )
+          ) : null}
         </div>
-
-        {activeTab === "belegung" ? (
-          <div className="flex flex-wrap items-center gap-2.5 pb-2">
-            <span className="text-xs text-[var(--text-muted)] tabular-nums">
-              {zeitstrahlFenster.zeitraumLabel}
-            </span>
-
-            <div
-              className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
-              role="group"
-              aria-label="Zeitraum wählen"
-            >
-              {PRESET_OPTIONEN.map((opt) => {
-                const aktiv = preset === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handlePresetChange(opt.id)}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                      aktiv
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs border border-[var(--border-hairline)]"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="inline-flex items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-              <button
-                type="button"
-                onClick={() => handleShiftOffset(-1)}
-                className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-l-lg transition-colors"
-                title="Zeitraum zurück"
-                aria-label="Zeitraum zurück"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleResetHeute}
-                disabled={offsetSteps === 0}
-                className="px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:text-[var(--text-muted)] disabled:hover:bg-[var(--bg-surface)] border-x border-[var(--border-hairline)] transition-colors"
-              >
-                Heute
-              </button>
-              <button
-                type="button"
-                onClick={() => handleShiftOffset(1)}
-                className="px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] rounded-r-lg transition-colors"
-                title="Zeitraum vor"
-                aria-label="Zeitraum vor"
-              >
-                <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="pb-2 text-xs text-[var(--text-muted)] tabular-nums">
-            {objekte.length} {objekte.length === 1 ? "Objekt" : "Objekte"} ·{" "}
-            {einheiten.length}{" "}
-            {einheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
-            {formatWohnflaeche(gesamtBestandFlaeche)}
-          </div>
-        )}
-      </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
@@ -1360,10 +1334,12 @@ export function ObjekteView({
         </div>
       )}
 
-      {loading ? (
-        <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
-          Objekte und Einheiten werden geladen …
-        </div>
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-sm text-[var(--text-muted)]">
+            Objekte und Einheiten werden geladen …
+          </div>
+        ) : null
       ) : objekte.length === 0 ? (
         <div className="surface-panel p-8 space-y-3">
           <div className="text-base font-semibold text-[var(--text-primary)]">
@@ -1410,7 +1386,17 @@ export function ObjekteView({
 
             return (
               <section key={obj.id} className="space-y-2.5">
-                <div className="flex flex-wrap items-baseline justify-between gap-3">
+                <ListCardHeader
+                  stackBelow="md"
+                  className="items-baseline"
+                  actions={
+                    <div className="text-xs text-[var(--text-muted)] tabular-nums">
+                      {objEinheiten.length}{" "}
+                      {objEinheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
+                      {formatWohnflaeche(gesamtFlaeche)}
+                    </div>
+                  }
+                >
                   <div>
                     <div className="flex flex-wrap items-center gap-2.5">
                       <h2 className="section-heading">{obj.bezeichnung}</h2>
@@ -1431,30 +1417,32 @@ export function ObjekteView({
                         .join(" · ") || "Keine Adresse hinterlegt"}
                     </p>
                   </div>
-                  <div className="text-xs text-[var(--text-muted)] tabular-nums">
-                    {objEinheiten.length}{" "}
-                    {objEinheiten.length === 1 ? "Einheit" : "Einheiten"} ·{" "}
-                    {formatWohnflaeche(gesamtFlaeche)}
-                  </div>
-                </div>
+                </ListCardHeader>
 
                 <div className="surface-panel overflow-hidden">
                   {objEinheiten.length === 0 ? (
-                    <div className="p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-[var(--text-muted)]">
-                      <span>
-                        Noch keine Einheiten in diesem Objekt angelegt.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveTab("verwalten");
-                          openNewEinheit(obj.id);
-                        }}
-                        className="btn-secondary text-xs px-3 py-1.5"
+                    <div className="p-5">
+                      <ListCardHeader
+                        stackBelow="md"
+                        className="items-center"
+                        actions={
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveTab("verwalten");
+                              openNewEinheit(obj.id);
+                            }}
+                            className="btn-secondary text-xs px-3 py-1.5"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Einheit anlegen
+                          </button>
+                        }
                       >
-                        <Plus className="h-3.5 w-3.5" />
-                        Einheit anlegen
-                      </button>
+                        <span className="text-sm text-[var(--text-muted)]">
+                          Noch keine Einheiten in diesem Objekt angelegt.
+                        </span>
+                      </ListCardHeader>
                     </div>
                   ) : (
                     <BelegungsZeitstrahl
@@ -1485,9 +1473,54 @@ export function ObjekteView({
             );
 
             return (
-              <section key={obj.id} className="space-y-2.5">
-                {/* Freistehende Objekt-Kopfzeile über ruhiger Arbeitsfläche */}
-                <div className="flex flex-wrap items-center justify-between gap-3">
+              <section key={obj.id} id={"objekt-" + obj.id} tabIndex={-1} className="search-target space-y-2.5">
+                <ListCardHeader
+                  stackBelow="2xl"
+                  className="items-center"
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setAkteTarget({ objekt: obj, einheit: null })}
+                        className="btn-secondary text-xs px-2.5 py-1 tabular-nums"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        Akte &amp; Medien (
+                        {
+                          alleMedien.filter(
+                            (m) => m.objekt_id === obj.id && m.einheit_id === null,
+                          ).length
+                        }
+                        )
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openNewEinheit(obj.id)}
+                        className="btn-secondary text-xs px-2.5 py-1"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Einheit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openEditObjekt(obj)}
+                        className="btn-secondary text-xs px-2.5 py-1"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        Bearbeiten
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void deleteObjekt(obj)}
+                        className="btn-destructive-outline text-xs px-2 py-1"
+                        title="Objekt löschen"
+                        aria-label={`Objekt ${obj.bezeichnung} löschen`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  }
+                >
                   <div>
                     <div className="flex flex-wrap items-baseline gap-2.5">
                       <h2 className="section-heading">{obj.bezeichnung}</h2>
@@ -1513,49 +1546,7 @@ export function ObjekteView({
                         .join(" · ") || "Keine Adresse hinterlegt"}
                     </p>
                   </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setAkteTarget({ objekt: obj, einheit: null })}
-                      className="btn-secondary text-xs px-2.5 py-1 tabular-nums"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      Akte &amp; Medien (
-                      {
-                        alleMedien.filter(
-                          (m) => m.objekt_id === obj.id && m.einheit_id === null,
-                        ).length
-                      }
-                      )
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openNewEinheit(obj.id)}
-                      className="btn-secondary text-xs px-2.5 py-1"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Einheit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openEditObjekt(obj)}
-                      className="btn-secondary text-xs px-2.5 py-1"
-                    >
-                      <Edit3 className="h-3.5 w-3.5" />
-                      Bearbeiten
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void deleteObjekt(obj)}
-                      className="btn-secondary text-xs px-2 py-1 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50"
-                      title="Objekt löschen"
-                      aria-label={`Objekt ${obj.bezeichnung} löschen`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
+                </ListCardHeader>
 
                 <div className="surface-panel overflow-hidden">
                 {/* Einheiten-Raster: einheitliche Spaltenbreiten über alle Objekte */}
@@ -1565,16 +1556,15 @@ export function ObjekteView({
                     auf „+ Einheit“.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
-                    <div className="min-w-[66rem]">
+                    <div className="@container">
                       <div
                         className={`${VERWALTEN_GRID_COLS} border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]`}
                       >
                         <div>Einheit</div>
                         <div>Aktueller Status</div>
                         <div className="text-right">Wohnfläche</div>
-                        <div>Personenzahl (historisch)</div>
-                        <div className="text-right">Aktionen</div>
+                        <div className="hidden @[72rem]:block">Personenzahl</div>
+                        <div className="hidden @[72rem]:block text-right">Aktionen</div>
                       </div>
                       <div className="divide-y divide-[var(--border-hairline)]">
                         {objEinheiten.map((einh) => {
@@ -1612,17 +1602,19 @@ export function ObjekteView({
                           return (
                             <div
                               key={einh.id}
-                              className={`${VERWALTEN_GRID_COLS} px-4 py-2.5 text-sm hover:bg-[var(--bg-subtle)]/40`}
+                              id={"einheit-" + einh.id}
+                              tabIndex={-1}
+                              className={`${VERWALTEN_GRID_COLS} search-target px-4 py-2.5 text-sm [overflow-wrap:anywhere] hover:bg-[var(--bg-subtle)]/40`}
                             >
                               <div className="min-w-0">
                                 <div
-                                  className="truncate font-medium text-[var(--text-primary)]"
+                                  className="font-semibold text-[var(--text-primary)]"
                                   title={einh.bezeichnung}
                                 >
                                   {einh.bezeichnung}
                                 </div>
                                 {vermarktungsKurz && (
-                                  <div className="truncate text-[11px] text-[var(--text-muted)] tabular-nums">
+                                  <div className="text-xs text-[var(--text-secondary)] tabular-nums">
                                     {vermarktungsKurz}
                                   </div>
                                 )}
@@ -1648,7 +1640,7 @@ export function ObjekteView({
                                           )
                                         </span>
                                       ) : (
-                                        <span className="inline-flex items-center gap-1.5">
+                                        <span className="inline-flex flex-wrap items-center gap-1.5">
                                           <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/75 dark:text-amber-200">
                                             Nachmieter gesucht
                                           </span>
@@ -1669,7 +1661,7 @@ export function ObjekteView({
                                       ))}
                                   </div>
                                 ) : einh.nutzungsart === "eigengenutzt" ? (
-                                  <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-xs font-medium text-sky-900 dark:border-sky-800/70 dark:bg-sky-950/70 dark:text-sky-200">
+                                  <span className="inline-flex items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-xs font-medium text-[var(--text-primary)]">
                                     Eigennutzung
                                   </span>
                                 ) : (
@@ -1706,34 +1698,34 @@ export function ObjekteView({
                                       aktPers ? String(aktPers.anzahl) : "1",
                                     );
                                   }}
-                                  className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
+                                  className="btn-ghost max-w-full px-0 text-left text-xs"
+                                  title="Verlauf der Personenzahl öffnen"
                                 >
                                   <Users className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                                   {aktPers ? (
-                                    <span className="truncate tabular-nums">
+                                    <span className="tabular-nums">
                                       {aktPers.anzahl}{" "}
                                       {aktPers.anzahl === 1
                                         ? "Person"
                                         : "Personen"}{" "}
-                                      <span className="text-[var(--text-muted)]">
-                                        (seit {formatDatum(aktPers.gueltig_ab)}{" "}
-                                        · {histCount} Eintr.)
+                                      <span className="block font-normal text-[var(--text-secondary)]">
+                                        seit {formatDatum(aktPers.gueltig_ab)} · {histCount} {histCount === 1 ? "Eintrag" : "Einträge"}
                                       </span>
                                     </span>
                                   ) : (
-                                    <span className="truncate text-[var(--text-muted)]">
+                                    <span className="text-[var(--text-secondary)]">
                                       Personenzahl hinterlegen
                                     </span>
                                   )}
                                 </button>
                               </div>
-                              <div className="text-right space-x-1.5 whitespace-nowrap">
+                              <div className="col-span-2 @[72rem]:col-span-1 flex flex-wrap items-center justify-end gap-1 [&_button]:px-2">
                                 <button
                                   type="button"
                                   onClick={() =>
                                     setInseratTarget({ objekt: obj, einheit: einh })
                                   }
-                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)]/50 transition-colors"
+                                  className="btn-ghost text-xs text-[var(--accent-text)]"
                                 >
                                   Inserat vorbereiten
                                 </button>
@@ -1742,21 +1734,21 @@ export function ObjekteView({
                                   onClick={() =>
                                     setAkteTarget({ objekt: obj, einheit: einh })
                                   }
-                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors tabular-nums"
+                                  className="btn-ghost text-xs tabular-nums"
                                 >
                                   Akte ({einheitMedienCount})
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => openEditEinheit(einh)}
-                                  className="rounded-md border border-[var(--border-hairline)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] transition-colors"
+                                  className="btn-ghost text-xs"
                                 >
                                   Bearbeiten
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void deleteEinheit(einh)}
-                                  className="rounded-md border border-[var(--border-hairline)] px-2 py-1 text-xs text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+                                  className="btn-destructive-outline text-xs px-2 py-1"
                                   title="Einheit löschen"
                                   aria-label={`Einheit ${einh.bezeichnung} löschen`}
                                 >
@@ -1768,7 +1760,6 @@ export function ObjekteView({
                         })}
                       </div>
                     </div>
-                  </div>
                 )}
                 </div>
               </section>
@@ -2289,10 +2280,11 @@ export function ObjekteView({
                           onClick={() =>
                             void removePersonenEintrag(personenEinheit.id, p.id)
                           }
-                          className="rounded p-1 text-[var(--text-muted)] hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                          className="btn-destructive-outline text-xs px-2 py-1"
                           title="Eintrag löschen"
+                          aria-label="Personenzahl-Eintrag löschen"
                         >
-                          <Trash2 className="h-4 w-4" />
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     ))

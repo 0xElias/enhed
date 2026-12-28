@@ -142,6 +142,7 @@ export interface VertragInput {
   mietkonto_ab: string;
   startsaldo_cent: number;
   kaution_erhalten_cent: number;
+  erste_miete?: Omit<MietkonditionInput, "vertrag_id">;
 }
 
 export interface Mietkondition {
@@ -227,6 +228,7 @@ export interface BuchungInput {
 }
 
 export interface BuchungsFilter {
+  vertrag_id?: number | null;
   objekt_id?: number | null;
   einheit_id?: number | null;
   jahr?: number | null;
@@ -442,6 +444,8 @@ export interface Einstellungen {
   csv_profile: CsvProfil[];
   stichtag_standard: string;
   vermieter_absender?: VermieterAbsender;
+  instandhaltung_ruecklage_aktiv: boolean;
+  instandhaltung_satz_cent_pro_qm: number;
 }
 
 export interface DatenordnerStatus {
@@ -618,7 +622,9 @@ export interface AnlageVPruefHinweis {
     | "fehlende_kostenart"
     | "zehn_tage_regel"
     | "fehlendes_objekt"
-    | "zinsabgleich";
+    | "zinsabgleich"
+    | "vorjahr_fehlend"
+    | "vorjahr_unvollstaendig";
   schweregrad: "warnung" | "hinweis";
   titel: string;
   beschreibung: string;
@@ -628,6 +634,13 @@ export interface AnlageVPruefHinweis {
   datum: string | null;
   betrag_cent: number;
   beleg_id: number | null;
+}
+
+export interface AnlageVKofferErgebnis {
+  ziel_pfad: string;
+  anzahl_belege: number;
+  fehlende_belege: string[];
+  groesse_bytes: number;
 }
 
 export interface AnlageVAuswertung {
@@ -1031,4 +1044,180 @@ export interface NkAbschliessenErgebnis {
   abrechnung_status: NkAbrechnungStatusInfo;
   erzeugte_buchungen: number;
   aktualisierte_buchungen: number;
+}
+
+// ---- Dashboard (Workstream 2) ----
+
+export interface DashboardJahresPunkt {
+  jahr: number;
+  einnahmen_cent: number;
+  ausgaben_cent: number;
+  netto_cent: number;
+  einnahmen_delta_bp: number | null;
+}
+
+export interface DashboardMonatsPunkt {
+  monat_key: string; // YYYY-MM
+  einnahmen_cent: number;
+  ausgaben_cent: number;
+  netto_cent: number;
+}
+
+export interface DashboardNaechsteZinsbindung {
+  darlehen_id: number;
+  bezeichnung: string;
+  datum: string; // YYYY-MM-DD
+  monate_verbleibend: number;
+  restschuld_bei_ende_cent: number;
+}
+
+export interface DashboardFinanzierungSnapshot {
+  anzahl_aktiv: number;
+  ursprungssumme_cent: number;
+  gesamt_restschuld_cent: number;
+  getilgt_prozent_bp: number;
+  monatliche_rate_cent: number;
+  monatlicher_zins_cent: number;
+  monatliche_tilgung_cent: number;
+  naechste_zinsbindung: DashboardNaechsteZinsbindung | null;
+  auslaufende_zinsbindungen: DashboardNaechsteZinsbindung[];
+}
+
+export interface DashboardObjektErtrag {
+  objekt_id: number;
+  bezeichnung: string;
+  adresse: string;
+  einnahmen_jahr_cent: number;
+  ausgaben_jahr_cent: number;
+  netto_jahr_cent: number;
+  durchschnitt_kaltmiete_pro_qm_cent: number | null;
+  flaeche_hundertstel_qm: number;
+}
+
+export interface DashboardAbschlussStatus {
+  steuer_jahr: number;
+  anlage_v_pruefpunkte_offen: number;
+  nk_vorjahr: number;
+  nk_vorjahr_offen_anzahl: number;
+  nk_vorjahr_gesamt_objekte: number;
+}
+
+export interface DashboardDaten {
+  stichtag: string;
+  aktuelles_jahr: number;
+  aktuelles_jahr_einnahmen_cent: number;
+  aktuelles_jahr_ausgaben_cent: number;
+  aktuelles_jahr_netto_cent: number;
+  aktuelles_jahr_einnahmen_delta_bp: number | null;
+  soll_kaltmiete_monat_cent: number;
+  freier_cashflow_monat_cent: number;
+  gesamt_flaeche_hundertstel_qm: number;
+  instandhaltung_satz_cent_pro_qm: number;
+  instandhaltung_puffer_jahr_cent: number;
+  jahres_entwicklung: DashboardJahresPunkt[];
+  monats_entwicklung_12m: DashboardMonatsPunkt[];
+  finanzierungen: DashboardFinanzierungSnapshot;
+  objekt_ertraege: DashboardObjektErtrag[];
+  abschluss_status: DashboardAbschlussStatus;
+}
+
+// ---- Grundriss-Baustein-Engine & KI-Bauplan (Workstream 1) ----
+
+export type RaumKategorie =
+  | "wohnen"
+  | "schlafen"
+  | "kueche"
+  | "bad"
+  | "flur"
+  | "balkon"
+  | "abstell"
+  | "sonstiges";
+
+export type WandTyp = "aussen" | "innen" | "bruestung";
+
+export type OeffnungTyp =
+  | "tuer"
+  | "doppeltuer"
+  | "schiebetuer"
+  | "fenster"
+  | "bodentiefes_fenster"
+  | "durchgang";
+
+export type SymbolTyp =
+  | "wc"
+  | "waschbecken"
+  | "dusche"
+  | "badewanne"
+  | "herd"
+  | "spuele"
+  | "kuehlschrank"
+  | "waschmaschine"
+  | "treppe"
+  | "heizkoerper";
+
+export interface GrundrissRaum {
+  name: string;
+  kategorie: RaumKategorie;
+  polygon_cm: [number, number][];
+  flaeche_hundertstel_qm?: number | null;
+  label_pos_cm?: [number, number] | null;
+}
+
+export interface GrundrissWand {
+  x1_cm: number;
+  y1_cm: number;
+  x2_cm: number;
+  y2_cm: number;
+  typ: WandTyp;
+}
+
+export interface GrundrissOeffnung {
+  typ: OeffnungTyp;
+  x1_cm: number;
+  y1_cm: number;
+  x2_cm: number;
+  y2_cm: number;
+  anschlag?: "links" | "rechts" | null;
+  oeffnungsseite?: "positiv" | "negativ" | null;
+}
+
+export interface GrundrissSymbol {
+  typ: SymbolTyp;
+  x_cm: number;
+  y_cm: number;
+  breite_cm: number;
+  tiefe_cm: number;
+  rotation_grad: 0 | 90 | 180 | 270;
+}
+
+export interface GrundrissPlan {
+  titel: string;
+  untertitel?: string | null;
+  gesamtflaeche_hundertstel_qm?: number | null;
+  nordpfeil_grad?: number | null;
+  raeume: GrundrissRaum[];
+  waende: GrundrissWand[];
+  oeffnungen: GrundrissOeffnung[];
+  symbole: GrundrissSymbol[];
+}
+
+export interface GrundrissRenderErgebnis {
+  plan: GrundrissPlan;
+  svg: string;
+}
+
+export interface KiGrundrissPlanInput {
+  medium_id: number;
+  einheit_name: string;
+  flaeche_qm_text?: string | null;
+  korrektur_hinweis?: string | null;
+  vorheriger_plan_json?: string | null;
+  seiten_bilder_base64?: string[] | null;
+}
+
+export interface GrundrissInseratSpeichernInput {
+  objekt_id: number;
+  einheit_id?: number | null;
+  titel: string;
+  png_base64: string;
 }

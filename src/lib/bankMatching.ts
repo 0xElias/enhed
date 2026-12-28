@@ -18,6 +18,9 @@ export const CSV_PROFIL_SCOPES_STORAGE_KEY = "enhed.csv_profil_scopes";
 export const AUTO_ABGLEICH_STORAGE_KEY = "enhed.bank_auto_abgleich";
 
 const KAUTION_NK_REGEX = /kaution|nebenkosten|nk[-\s]?abrechnung|abrechnung/i;
+const NAME_PART_SPLIT_REGEX = /[,&+/]|\bund\b/i;
+const WHITESPACE_SPLIT_REGEX = /\s+/;
+const NON_NAME_LETTER_REGEX = /[^a-zA-ZäöüÄÖÜß-]/g;
 
 export function defaultScope(): BankKontoScope {
   return { typ: "alle" };
@@ -116,13 +119,13 @@ function extractNameTokens(vertrag: Vertrag): string[] {
   const addTokens = (raw: string | null | undefined) => {
     if (!raw) return;
     const teile = raw
-      .split(/[,&+/]|\bund\b/gi)
+      .split(NAME_PART_SPLIT_REGEX)
       .map((s) => s.trim())
       .filter(Boolean);
     for (const teil of teile) {
       const words = teil
-        .split(/\s+/)
-        .map((w) => w.replace(/[^a-zA-ZäöüÄÖÜß-]/g, "").toLowerCase())
+        .split(WHITESPACE_SPLIT_REGEX)
+        .map((w) => w.replace(NON_NAME_LETTER_REGEX, "").toLowerCase())
         .filter((w) => w.length >= 3);
       if (words.length > 0) {
         tokens.push(words[words.length - 1]);
@@ -138,10 +141,15 @@ function matchesNachname(
   vertrag: Vertrag,
   gegenpartei: string | null | undefined,
   verwendungszweck: string | null | undefined,
+  tokensByVertrag: Map<number, string[]>,
 ): boolean {
   const haystack = `${gegenpartei ?? ""} ${verwendungszweck ?? ""}`.toLowerCase();
   if (!haystack.trim()) return false;
-  const tokens = extractNameTokens(vertrag);
+  let tokens = tokensByVertrag.get(vertrag.id);
+  if (!tokens) {
+    tokens = extractNameTokens(vertrag);
+    tokensByVertrag.set(vertrag.id, tokens);
+  }
   return tokens.some((t) => haystack.includes(t));
 }
 
@@ -190,6 +198,7 @@ export function erweitereVorschlaegeFuerScope(
   konditionenByVertrag: Record<number, Mietkondition[]>,
 ): BankumsatzMitVorschlag[] {
   const einheitById = new Map(einheiten.map((e) => [e.id, e]));
+  const tokensByVertrag = new Map<number, string[]>();
 
   return items.map((item) => {
     const u = item.bankumsatz;
@@ -251,7 +260,12 @@ export function erweitereVorschlaegeFuerScope(
           );
         });
         const nameTreffer = aktiveImObjekt.filter((v) =>
-          matchesNachname(v, u.gegenpartei, u.verwendungszweck),
+          matchesNachname(
+            v,
+            u.gegenpartei,
+            u.verwendungszweck,
+            tokensByVertrag,
+          ),
         );
         const betragTreffer = aktiveImObjekt.filter(
           (v) =>
@@ -303,7 +317,7 @@ export function erweitereVorschlaegeFuerScope(
         const warm = getWarmmieteCent(v, u.buchungstag, konditionenByVertrag);
         return (
           warm === u.betrag_cent &&
-          matchesNachname(v, u.gegenpartei, u.verwendungszweck)
+          matchesNachname(v, u.gegenpartei, u.verwendungszweck, tokensByVertrag)
         );
       });
       if (kombiTreffer.length === 1) {

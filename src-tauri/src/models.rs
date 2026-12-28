@@ -143,6 +143,15 @@ pub struct VertragInput {
     pub startsaldo_cent: i64,
     #[serde(default)]
     pub kaution_erhalten_cent: i64,
+    #[serde(default)]
+    pub erste_miete: Option<ErsteMiete>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErsteMiete {
+    pub gueltig_ab: String,
+    pub kaltmiete_cent: i64,
+    pub nk_vorauszahlung_cent: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

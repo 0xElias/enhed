@@ -1,6 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useDialogFocus } from "../hooks/useDialogFocus";
+import { useRef } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle } from "lucide-react";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -27,19 +29,8 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    cancelBtnRef.current?.focus();
-
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        onCancel();
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, busy, onCancel]);
+  useEscapeKey(open, () => { if (!busy) onCancel(); });
+  useDialogFocus(open, cancelBtnRef);
 
   if (!open) return null;
 
@@ -49,13 +40,15 @@ export function ConfirmDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      aria-describedby="confirm-dialog-message"
+      aria-busy={busy}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !busy) {
           onCancel();
         }
       }}
     >
-      <div className="card w-full max-w-md p-6 shadow-2xl space-y-5">
+      <div className="card w-full max-w-md max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-5">
         <div className="flex items-start gap-3.5">
           {destructive && (
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
@@ -69,13 +62,13 @@ export function ConfirmDialog({
             >
               {title}
             </h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
+            <p id="confirm-dialog-message" className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
               {message}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 pt-1">
+        <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
           <button
             ref={cancelBtnRef}
             type="button"

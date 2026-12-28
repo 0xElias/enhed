@@ -8,6 +8,7 @@ use directories::BaseDirs;
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 const MAX_MSG_CHARS: usize = 240;
+const MAX_RAW_INPUT_CHARS: usize = 2048;
 
 static LOG_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -68,23 +69,67 @@ fn ist_email_token(token: &str) -> bool {
     }
 }
 
+fn ist_key_zeichen(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Maskiert eingebettete API-Schlüssel (`sk-...`, `AIza...`) auch innerhalb von
+/// Anführungszeichen, JSON-Feldern, Headern oder Query-Strings (`?key=AIza...`).
+fn maskiere_eingebettete_schluessel(tok: &str) -> String {
+    let bytes = tok.as_bytes();
+    let mut out = String::with_capacity(tok.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok && tok[i..].starts_with("sk-") {
+            let mut ende = i + 3;
+            while ende < bytes.len() && ist_key_zeichen(bytes[ende] as char) {
+                ende += 1;
+            }
+            if ende - i >= 11 {
+                out.push_str("[REDACTED]");
+                i = ende;
+                continue;
+            }
+        }
+        if boundary_ok && tok[i..].starts_with("AIza") {
+            let mut ende = i + 4;
+            while ende < bytes.len() && ist_key_zeichen(bytes[ende] as char) {
+                ende += 1;
+            }
+            if ende - i >= 20 {
+                out.push_str("[REDACTED]");
+                i = ende;
+                continue;
+            }
+        }
+        let ch = tok[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
 /// Bereinigt Fehlernachrichten für das lokale Fehler-Log:
+/// - begrenzt den Eingabepuffer vorab gegen Speicher-Spitzen
 /// - entfernt Zeilenumbrüche
-/// - maskiert API-Keys (`sk-...`), `Bearer ...`, IBANs und E-Mail-Adressen
-/// - kürzt auf maximal 240 Zeichen
+/// - maskiert API-Keys (`sk-...`, `AIza...`), `Bearer ...`, IBANs und E-Mail-Adressen
+/// - kürzt in einem Durchlauf auf maximal 240 Zeichen
 pub fn bereinige_log_nachricht(text: &str) -> String {
-    let einzeilig: String = text
-        .chars()
-        .map(|c| match c {
+    let mut chars: Vec<char> = Vec::with_capacity(text.len().min(MAX_RAW_INPUT_CHARS));
+    for c in text.chars().take(MAX_RAW_INPUT_CHARS) {
+        let sauber = match c {
             '\r' | '\n' | '\t' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        };
+        chars.push(sauber);
+    }
 
     // 1. IBANs (auch mit Leerzeichen) maskieren
-    let chars: Vec<char> = einzeilig.chars().collect();
-    let mut nach_iban = String::with_capacity(einzeilig.len());
+    let mut nach_iban = String::with_capacity(chars.len());
     let mut i = 0usize;
     while i < chars.len() {
         if ist_iban_start(&chars, i) {
@@ -99,36 +144,38 @@ pub fn bereinige_log_nachricht(text: &str) -> String {
     }
 
     // 2. Token-basierte Maskierung (API-Keys, Bearer-Tokens, E-Mails)
-    let tokens: Vec<&str> = nach_iban.split_whitespace().collect();
-    let mut out_tokens: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut out_tokens: Vec<String> = Vec::new();
     let mut skip_next_bearer_token = false;
 
-    for tok in tokens {
+    for tok in nach_iban.split_whitespace() {
         if skip_next_bearer_token {
             out_tokens.push("[REDACTED]".to_string());
             skip_next_bearer_token = false;
             continue;
         }
-        if tok.eq_ignore_ascii_case("bearer") {
-            out_tokens.push("Bearer".to_string());
-            skip_next_bearer_token = true;
-            continue;
-        }
-        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
-        if clean.starts_with("sk-") && clean.len() >= 11 {
-            out_tokens.push("[REDACTED]".to_string());
-            continue;
+        // Auch eingebettete Header (z. B. hdr=Bearer:...) erfassen.
+        // Auf Bytes vergleichen, damit ein Umlaut an Position 6 nicht panikt.
+        let lower = tok.to_ascii_lowercase();
+        if let Some((prefix, suffix)) = lower.rsplit_once("bearer") {
+            if !prefix.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && (suffix.is_empty() || suffix.starts_with(['=', ':']))
+            {
+                skip_next_bearer_token = suffix.len() <= 1;
+                out_tokens.push("Bearer=[REDACTED]".to_string());
+                continue;
+            }
         }
         if ist_email_token(tok) {
             out_tokens.push("[REDACTED]".to_string());
             continue;
         }
-        out_tokens.push(tok.to_string());
+        out_tokens.push(maskiere_eingebettete_schluessel(tok));
     }
 
     let bereinigt = out_tokens.join(" ");
-    let mut gekuerzt: String = bereinigt.chars().take(MAX_MSG_CHARS).collect();
-    if bereinigt.chars().count() > MAX_MSG_CHARS {
+    let mut iter = bereinigt.chars();
+    let mut gekuerzt: String = (&mut iter).take(MAX_MSG_CHARS).collect();
+    if iter.next().is_some() {
         gekuerzt.push_str("...");
     }
     gekuerzt
@@ -210,5 +257,23 @@ mod tests {
         let neu_inhalt = fs::read_to_string(&log_pfad).unwrap();
         assert!(neu_inhalt.contains("Rotationspruefung"));
         assert!(fs::metadata(&log_pfad).unwrap().len() < 1024);
+    }
+
+    #[test]
+    fn bereinigung_maskiert_eingebettete_gemini_und_openai_keys_und_kuerzt_effizient() {
+        let roh = r#"HTTP 401 url=https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyD1234567890abcdefXYZ&alt=json body={"api_key":"sk-proj-9876543210abcdef"} hdr=Bearer:geheim123"#;
+        let sauber = bereinige_log_nachricht(roh);
+        assert!(!sauber.contains("AIzaSyD"));
+        assert!(!sauber.contains("sk-proj-"));
+        assert!(!sauber.contains("geheim123"));
+        assert!(sauber.contains("key=[REDACTED]&alt=json"));
+        assert!(sauber.contains(r#"{"api_key":"[REDACTED]"}"#));
+
+        assert_eq!(bereinige_log_nachricht("Wohnfläche"), "Wohnfläche");
+        assert!(!bereinige_log_nachricht("hdr=Bearer: Testwert").contains("Testwert"));
+        let riesig = "x".repeat(100_000);
+        let gekuerzt = bereinige_log_nachricht(&riesig);
+        assert_eq!(gekuerzt.chars().count(), MAX_MSG_CHARS + 3);
+        assert!(gekuerzt.ends_with("..."));
     }
 }

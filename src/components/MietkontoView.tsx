@@ -1,12 +1,17 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import {
   AlertCircle,
-  Calendar,
   ChevronDown,
   ChevronRight,
   Mail,
   Search,
-  Upload,
   Wallet,
 } from "lucide-react";
 import type { MietkontoMonat, MietkontoUebersicht } from "../types/domain";
@@ -14,14 +19,19 @@ import { formatCent, formatDatum, getHeuteIso } from "../lib/format";
 import {
   bankumsaetze_mit_vorschlaegen,
   buchungen_liste,
-  mietkonto_berechnen,
-  vertraege_liste,
+  mietkonten_alle_berechnen,
 } from "../lib/tauri";
-import {
-  ermittleBankAktualitaet,
-  type BankAktualitaet,
-} from "../lib/bankStatus";
-import { ZahlungserinnerungModal } from "./ZahlungserinnerungModal";
+import { ermittleBankAktualitaet } from "../lib/bankStatus";
+import { getViewSession, setViewSession } from "../lib/viewSessionStore";
+import { useAsyncData } from "../hooks/useAsyncState";
+import { SegmentedControl } from "./ui/ActionControls";
+import { ListCardHeader } from "./ui/ListCardHeader";
+
+const LazyZahlungserinnerungModal = lazy(() =>
+  import("./ZahlungserinnerungModal").then((m) => ({
+    default: m.ZahlungserinnerungModal,
+  })),
+);
 
 interface MietkontoViewProps {
   initialVertragId?: number | null;
@@ -32,92 +42,93 @@ interface MietkontoViewProps {
 
 type ListeFilter = "alle" | "rueckstand" | "ausgeglichen" | "archiv";
 
-function saldoStatusMeta(saldoCent: number): {
-  label: string;
-  badgeClass: string;
-  textClass: string;
-} {
-  if (saldoCent < 0) {
-    return {
-      label: "Rückstand",
-      badgeClass:
-        "bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-900/60",
-      textClass: "text-rose-700 dark:text-rose-400",
-    };
-  }
-  if (saldoCent > 0) {
-    return {
-      label: "Guthaben",
-      badgeClass:
-        "bg-sky-50 text-sky-800 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-900/60",
-      textClass: "text-sky-700 dark:text-sky-300",
-    };
-  }
-  return {
-    label: "Ausgeglichen",
-    badgeClass:
-      "bg-[var(--accent-soft)] text-[var(--accent-text)] border-transparent",
-    textClass: "text-[var(--accent-text)]",
-  };
+function saldoStatusMeta(cent: number) {
+  if (cent < 0) return { label: "Rückstand", textClass: "text-rose-700 dark:text-rose-400" };
+  if (cent > 0) return { label: "Guthaben", textClass: "text-[var(--accent-text)]" };
+  return { label: "Ausgeglichen", textClass: "text-[var(--text-secondary)]" };
 }
 
-interface JahresGruppe {
-  jahr: string;
-  monate: MietkontoMonat[];
-  uebertragVorjahrCent: number;
-  sollKaltCent: number;
-  sollNkCent: number;
-  sollGesamtCent: number;
-  istBezahltCent: number;
-  differenzCent: number;
-  endsaldoCent: number;
-}
-
-function gruppiereNachJahren(
-  monate: MietkontoMonat[],
-  startsaldoCent: number,
-): JahresGruppe[] {
-  const byJahr = new Map<string, MietkontoMonat[]>();
-  for (const m of monate) {
-    const jahr = m.monat.slice(0, 4);
-    const list = byJahr.get(jahr);
-    if (list) list.push(m);
-    else byJahr.set(jahr, [m]);
+function gruppiereNachJahren(monate: MietkontoMonat[]) {
+  const gruppen = new Map<string, MietkontoMonat[]>();
+  for (const monat of monate) {
+    const jahr = monat.monat.slice(0, 4);
+    if (!gruppen.has(jahr)) gruppen.set(jahr, []);
+    gruppen.get(jahr)!.push(monat);
   }
-
-  const gruppen: JahresGruppe[] = [];
-  for (const [jahr, list] of byJahr.entries()) {
-    const erster = list[0];
-    const letzter = list[list.length - 1];
-    const uebertrag = erster
-      ? erster.laufender_saldo_cent - erster.monatsdifferenz_cent
-      : startsaldoCent;
-    let sollKaltCent = 0;
-    let sollNkCent = 0;
-    let sollGesamtCent = 0;
-    let istBezahltCent = 0;
-    let differenzCent = 0;
-    for (const m of list) {
-      sollKaltCent += m.soll_kaltmiete_cent;
-      sollNkCent += m.soll_nk_cent;
-      sollGesamtCent += m.soll_gesamt_cent;
-      istBezahltCent += m.ist_bezahlt_cent;
-      differenzCent += m.monatsdifferenz_cent;
-    }
-    gruppen.push({
+  return [...gruppen.entries()].reverse().map(([jahr, liste]) => {
+    const summe = (feld: keyof Betraege) => liste.reduce((sum, m) => sum + m[feld], 0);
+    return {
       jahr,
-      monate: list,
-      uebertragVorjahrCent: uebertrag,
-      sollKaltCent,
-      sollNkCent,
-      sollGesamtCent,
-      istBezahltCent,
-      differenzCent,
-      endsaldoCent: letzter ? letzter.laufender_saldo_cent : uebertrag,
-    });
-  }
+      monate: liste,
+      uebertrag: liste[0].laufender_saldo_cent - liste[0].monatsdifferenz_cent,
+      soll_kaltmiete_cent: summe("soll_kaltmiete_cent"),
+      soll_nk_cent: summe("soll_nk_cent"),
+      soll_gesamt_cent: summe("soll_gesamt_cent"),
+      ist_bezahlt_cent: summe("ist_bezahlt_cent"),
+      monatsdifferenz_cent: summe("monatsdifferenz_cent"),
+      laufender_saldo_cent: liste[liste.length - 1].laufender_saldo_cent,
+    };
+  });
+}
 
-  return gruppen.sort((a, b) => b.jahr.localeCompare(a.jahr));
+type Betraege = Pick<MietkontoMonat,
+  "soll_gesamt_cent" | "ist_bezahlt_cent" | "monatsdifferenz_cent" |
+  "laufender_saldo_cent" | "soll_kaltmiete_cent" | "soll_nk_cent"
+>;
+
+function Betragszellen({ werte }: { werte: Betraege }) {
+  const saldo = saldoStatusMeta(werte.laufender_saldo_cent);
+  return (
+    <>
+      <td>{formatCent(werte.soll_gesamt_cent)}</td>
+      <td>{formatCent(werte.ist_bezahlt_cent)}</td>
+      <td className={saldoStatusMeta(werte.monatsdifferenz_cent).textClass}>
+        {formatCent(werte.monatsdifferenz_cent)}
+      </td>
+      <td className={`font-semibold ${saldo.textClass}`}>
+        {formatCent(werte.laufender_saldo_cent)}
+        <span className="block text-xs font-medium">{saldo.label}</span>
+      </td>
+      <td>{formatCent(werte.soll_kaltmiete_cent)}</td>
+      <td>{formatCent(werte.soll_nk_cent)}</td>
+    </>
+  );
+}
+
+function Mietzahlungen({ konto }: { konto: MietkontoUebersicht }) {
+  const { summe_soll_cent: soll, summe_ist_cent: bezahlt, startsaldo_cent: start } = konto;
+  const max = Math.max(soll, bezahlt, 1);
+  return (
+    <div className="space-y-2 text-sm tabular-nums">
+      {([
+        ["Miete inkl. Nebenkosten", soll, "bg-[var(--text-muted)]"],
+        ["Gezahlt", bezahlt, "bg-[var(--accent)]"],
+      ] as const).map(([label, cent, farbe]) => (
+        <div key={label} className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1">
+          <span>{label}</span>
+          <strong>{formatCent(cent)}</strong>
+          <div aria-hidden className="col-span-2 rounded-full bg-[var(--bg-hover)] h-1.5">
+            <div className={`h-full rounded-full ${farbe}`} style={{ width: `${100 * Math.max(0, cent) / max}%` }} />
+          </div>
+        </div>
+      ))}
+      <p className="text-xs text-[var(--text-secondary)]">
+        Anfangsstand am {formatDatum(konto.mietkonto_ab)}: {formatCent(start)}.
+        {" "}Der Kontostand berücksichtigt auch diesen Betrag.
+      </p>
+    </div>
+  );
+}
+
+function monatsende(monat: string) {
+  const [jahr, nummer] = monat.split("-").map(Number);
+  return getHeuteIso(new Date(jahr, nummer, 0));
+}
+
+function useSessionWert<T>(key: string, standard: T) {
+  const [wert, setzen] = useState<T>(() => getViewSession(key, standard));
+  useEffect(() => setViewSession(key, wert), [key, wert]);
+  return [wert, setzen] as const;
 }
 
 export function MietkontoView({
@@ -126,239 +137,143 @@ export function MietkontoView({
   onOpenSettings,
   onNavigateBankImport,
 }: MietkontoViewProps = {}) {
-  const heuteIso = getHeuteIso();
-  const [bisDatum, setBisDatum] = useState<string>(heuteIso);
-  const [alleKonten, setAlleKonten] = useState<MietkontoUebersicht[]>([]);
-  const [selectedVertragId, setSelectedVertragId] = useState<number | null>(
-    null,
+  const heuteIso = useMemo(() => getHeuteIso(), []);
+  const [stichtag, setStichtag] = useSessionWert("mietkonto:stichtag", heuteIso);
+  const bisDatum = initialVertragId ? heuteIso : stichtag;
+  const letzterTag = monatsende(bisDatum);
+  const [selectedVertragId, setSelectedVertragId] = useSessionWert<number | null>(
+    "mietkonto:selectedVertragId", initialVertragId ?? null,
   );
-  const [bankStatus, setBankStatus] = useState<BankAktualitaet | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [suchtext, setSuchtext] = useSessionWert("mietkonto:suchtext", "");
+  const [listeFilter, setListeFilter] = useSessionWert<ListeFilter>("mietkonto:listeFilter", "alle");
+  const [nurAbweichungen, setNurAbweichungen] = useSessionWert("mietkonto:nurAbweichungen", false);
+  const [jahrModus, setJahrModus] = useState("auto");
+  const [expandedJahre, setExpandedJahre] = useState<Record<string, boolean>>({});
+  const [erinnerung, setErinnerung] = useState<MietkontoUebersicht | null>(null);
 
-  // Vertragsliste-Filter (links)
-  const [suchtext, setSuchtext] = useState("");
-  const [listeFilter, setListeFilter] = useState<ListeFilter>("alle");
+  const { data, reload, error, hasLoaded, showInitialLoading, isLoading } =
+    useAsyncData(async () => ({
+      bis: bisDatum,
+      konten: await mietkonten_alle_berechnen(bisDatum),
+    }), [bisDatum], {
+      cacheKey: "mietkonto",
+      fallbackError: "Mietkonten konnten nicht geladen werden.",
+    });
 
-  // Monatsübersicht-Steuerung (rechts)
-  const [jahrModus, setJahrModus] = useState<string>("auto");
-  const [nurAbweichungen, setNurAbweichungen] = useState(false);
-  const [expandedJahre, setExpandedJahre] = useState<Record<string, boolean>>(
-    {},
-  );
-
-  const [erinnerungOpen, setErinnerungOpen] = useState(false);
-  const loadSeqRef = useRef(0);
+  const { data: bankStatus, error: bankFehler } = useAsyncData(async () => {
+    const [umsaetze, buchungen] = await Promise.all([
+      bankumsaetze_mit_vorschlaegen(null),
+      buchungen_liste({ zahlungsstatus: "bezahlt" }),
+    ]);
+    return ermittleBankAktualitaet(umsaetze, buchungen, heuteIso);
+  }, [heuteIso]);
 
   useEffect(() => {
     if (!initialVertragId) return;
+    setStichtag(heuteIso);
+    if (!data || isLoading || data.bis !== heuteIso) return;
     setSelectedVertragId(initialVertragId);
+    setSuchtext("");
+    const ende = data.konten.find((k) => k.vertrag.id === initialVertragId)?.vertrag.vertragsende;
+    setListeFilter(ende && ende < heuteIso ? "archiv" : "alle");
     onInitialVertragHandled?.();
-  }, [initialVertragId, onInitialVertragHandled]);
+  }, [initialVertragId, data, isLoading, heuteIso, onInitialVertragHandled, setStichtag, setListeFilter, setSelectedVertragId, setSuchtext]);
 
-  const loadData = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const [vertraege, umsaetze, bezahlteBuchungen] = await Promise.all([
-        vertraege_liste(),
-        bankumsaetze_mit_vorschlaegen(null),
-        buchungen_liste({ zahlungsstatus: "bezahlt" }),
-      ]);
-      if (seq !== loadSeqRef.current) return;
+  const stand = data?.bis ?? bisDatum;
+  const { konten, aktiv, rueckstaende, offen, saldo } = useMemo(() => {
+    const konten = (data?.konten ?? []).map((konto) => ({
+      konto,
+      archiv: Boolean(konto.vertrag.vertragsende && konto.vertrag.vertragsende < stand),
+      geplant: konto.vertrag.vertragsbeginn > stand,
+      rueckstand: konto.aktueller_saldo_cent < 0,
+    })).sort((a, b) =>
+      Number(a.archiv) - Number(b.archiv) || Number(a.geplant) - Number(b.geplant) ||
+      Number(b.rueckstand) - Number(a.rueckstand) ||
+      a.konto.vertrag.mietername.localeCompare(b.konto.vertrag.mietername, "de"),
+    );
+    const aktiv = konten.filter((k) => !k.archiv && !k.geplant);
+    const rueckstaende = aktiv.filter((k) => k.rueckstand);
+    const summe = (liste: typeof konten) => liste.reduce((s, k) => s + k.konto.aktueller_saldo_cent, 0);
+    return { konten, aktiv, rueckstaende, offen: -summe(rueckstaende), saldo: summe(aktiv) };
+  }, [data, stand]);
 
-      const konten = await Promise.all(
-        vertraege.map((v) => mietkonto_berechnen(v.id, bisDatum)),
-      );
-      if (seq !== loadSeqRef.current) return;
+  const suche = suchtext.trim().toLowerCase();
+  const gefilterteKonten = konten.filter(({ konto: k, archiv, geplant, rueckstand }) => {
+    if (listeFilter === "archiv" && !archiv) return false;
+    if (listeFilter === "rueckstand" && (archiv || geplant || !rueckstand)) return false;
+    if (listeFilter === "ausgeglichen" && (archiv || geplant || rueckstand)) return false;
+    return !suche || [k.vertrag.mietername, k.vertrag.mitmieter, k.objekt_bezeichnung, k.einheit_bezeichnung]
+      .join(" ").toLowerCase().includes(suche);
+  });
 
-      setBankStatus(
-        ermittleBankAktualitaet(umsaetze, bezahlteBuchungen, getHeuteIso()),
-      );
-      setAlleKonten(konten);
-
-      if (konten.length > 0) {
-        setSelectedVertragId((cur) => {
-          if (cur && konten.some((k) => k.vertrag.id === cur)) return cur;
-          const ersterRueckstand = konten.find(
-            (k) =>
-              (!k.vertrag.vertragsende || k.vertrag.vertragsende >= heuteIso) &&
-              k.aktueller_saldo_cent < 0,
-          );
-          const ersterAktiv = konten.find(
-            (k) => !k.vertrag.vertragsende || k.vertrag.vertragsende >= heuteIso,
-          );
-          return (
-            ersterRueckstand?.vertrag.id ??
-            ersterAktiv?.vertrag.id ??
-            konten[0].vertrag.id
-          );
-        });
-      } else {
-        setSelectedVertragId(null);
-      }
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Mietkonten konnten nicht geladen werden.",
-      );
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [bisDatum, heuteIso]);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  // Bei Vertragswechsel Jahr-Auswahl auf das neueste Jahr zurücksetzen
+  // Details und Zahlungserinnerung gehören immer zu einem sichtbaren Treffer.
+  const uebersicht = (gefilterteKonten.find((k) => k.konto.vertrag.id === selectedVertragId)
+    ?? gefilterteKonten[0])?.konto;
+  const vertragId = uebersicht?.vertrag.id;
   useEffect(() => {
     setJahrModus("auto");
     setExpandedJahre({});
-  }, [selectedVertragId]);
+  }, [vertragId]);
 
-  const aktiveKonten = useMemo(
-    () =>
-      alleKonten.filter(
-        (k) => !k.vertrag.vertragsende || k.vertrag.vertragsende >= heuteIso,
-      ),
-    [alleKonten, heuteIso],
-  );
-
-  const gesamtStatistik = useMemo(() => {
-    let rueckstandAnzahl = 0;
-    let gesamtSaldoCent = 0;
-    for (const k of aktiveKonten) {
-      if (k.aktueller_saldo_cent < 0) rueckstandAnzahl += 1;
-      gesamtSaldoCent += k.aktueller_saldo_cent;
-    }
-    return {
-      aktivAnzahl: aktiveKonten.length,
-      rueckstandAnzahl,
-      gesamtSaldoCent,
-    };
-  }, [aktiveKonten]);
-
-  const gefilterteKonten = useMemo(() => {
-    const q = suchtext.trim().toLowerCase();
-    const list = alleKonten.filter((k) => {
-      const istArchiv =
-        k.vertrag.vertragsende !== null && k.vertrag.vertragsende < heuteIso;
-      if (listeFilter === "archiv") {
-        if (!istArchiv) return false;
-      } else if (listeFilter === "rueckstand") {
-        if (istArchiv || k.aktueller_saldo_cent >= 0) return false;
-      } else if (listeFilter === "ausgeglichen") {
-        if (istArchiv || k.aktueller_saldo_cent < 0) return false;
-      }
-
-      if (q) {
-        const hay = [
-          k.vertrag.mietername,
-          k.vertrag.mitmieter,
-          k.objekt_bezeichnung,
-          k.einheit_bezeichnung,
-        ]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    return list.sort((a, b) => {
-      const aArch =
-        a.vertrag.vertragsende !== null && a.vertrag.vertragsende < heuteIso
-          ? 1
-          : 0;
-      const bArch =
-        b.vertrag.vertragsende !== null && b.vertrag.vertragsende < heuteIso
-          ? 1
-          : 0;
-      if (aArch !== bArch) return aArch - bArch;
-
-      const aRueck = a.aktueller_saldo_cent < 0 ? 0 : 1;
-      const bRueck = b.aktueller_saldo_cent < 0 ? 0 : 1;
-      if (aRueck !== bRueck) return aRueck - bRueck;
-
-      return a.vertrag.mietername.localeCompare(b.vertrag.mietername, "de");
-    });
-  }, [alleKonten, listeFilter, suchtext, heuteIso]);
-
-  const uebersicht = useMemo(
-    () => alleKonten.find((k) => k.vertrag.id === selectedVertragId) ?? null,
-    [alleKonten, selectedVertragId],
-  );
-
-  const jahresGruppen = useMemo(
-    () =>
-      uebersicht
-        ? gruppiereNachJahren(uebersicht.monate, uebersicht.startsaldo_cent)
-        : [],
-    [uebersicht],
-  );
-
-  const effektiverJahrModus = useMemo(() => {
-    if (jahresGruppen.length === 0) return "alle";
-    if (jahrModus === "alle") return "alle";
-    if (jahresGruppen.some((g) => g.jahr === jahrModus)) return jahrModus;
-    return jahresGruppen[0].jahr;
-  }, [jahresGruppen, jahrModus]);
-
-  const ausgewaehlteGruppe =
-    effektiverJahrModus !== "alle"
-      ? (jahresGruppen.find((g) => g.jahr === effektiverJahrModus) ?? null)
-      : null;
-
-  const saldoMeta = uebersicht
-    ? saldoStatusMeta(uebersicht.aktueller_saldo_cent)
-    : null;
+  const jahresGruppen = useMemo(() => gruppiereNachJahren(uebersicht?.monate ?? []), [uebersicht]);
+  const alleJahre = jahrModus === "alle" && jahresGruppen.length > 1;
+  const gruppe = jahresGruppen.find((g) => g.jahr === jahrModus) ?? jahresGruppen[0];
+  const saldoMeta = uebersicht && saldoStatusMeta(uebersicht.aktueller_saldo_cent);
+  const warnung = bankFehler
+    ? "Der Stand der Bankdaten konnte nicht geprüft werden."
+    : bankStatus?.hinweis ?? (bankStatus?.offeneEingaengeCount
+      ? `Noch nicht zugeordnete Zahlungseingänge im Bankimport: ${bankStatus.offeneEingaengeCount}.`
+      : null);
 
   return (
     <div className="w-full flex-1 min-h-0 flex flex-col gap-5">
-      <div className="flex flex-wrap items-end justify-between gap-4 shrink-0">
+      <div className="flex flex-wrap items-end justify-between gap-4 shrink-0 min-h-[3.5rem]">
         <div>
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Mietkonto
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Soll-Ist-Übersicht ab Stichtag inklusive taggenauer Teilmonate und
-            Jahresverdichtung.
+            Die Monatsmiete wird mit den Zahlungen bis zum gewählten Tag verglichen.
           </p>
         </div>
 
-        {alleKonten.length > 0 && (
-          <div className="flex items-center gap-2.5">
-            <label className="text-xs font-medium text-[var(--text-secondary)]">
-              Auswertung bis
-            </label>
-            <input
-              type="date"
-              value={bisDatum}
-              onChange={(e) => setBisDatum(e.target.value)}
-              className="input-field w-40 py-1.5 text-xs tabular-nums"
-            />
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <label htmlFor="mietkonto-bis">Bis einschließlich</label>
+          <input
+            id="mietkonto-bis"
+            type="date"
+            min="1900-01-01"
+            max="2200-12-31"
+            required
+            value={bisDatum}
+            onChange={(e) => {
+              if (e.target.validity.valid && e.target.value) setStichtag(e.target.value);
+            }}
+            className="input-field !w-auto tabular-nums"
+          />
+          <button type="button" className="btn-secondary" disabled={bisDatum === letzterTag}
+            onClick={() => setStichtag(letzterTag)}>Monatsende</button>
+          <button type="button" className="btn-secondary" disabled={bisDatum === heuteIso}
+            onClick={() => setStichtag(heuteIso)}>Heute</button>
+        </div>
       </div>
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
-          {error}
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-rose-700 dark:text-rose-400">
+          {error} {data && `Angezeigt wird der letzte Stand bis ${formatDatum(data.bis)}.`}
+          <button type="button" className="btn-secondary" onClick={() => void reload()}>
+            Erneut versuchen
+          </button>
         </div>
       )}
 
-      {loading && alleKonten.length === 0 ? (
-        <div className="surface-panel p-8 text-center text-sm text-[var(--text-secondary)]">
-          Mietkonten werden geladen …
-        </div>
-      ) : alleKonten.length === 0 ? (
+      {!hasLoaded ? (
+        showInitialLoading ? (
+          <div className="surface-panel p-8 text-center text-sm text-[var(--text-secondary)]">
+            Mietkonten werden geladen …
+          </div>
+        ) : null
+      ) : konten.length === 0 ? (
         <div className="surface-panel p-10 text-center space-y-2">
           <Wallet className="h-10 w-10 text-[var(--text-muted)] mx-auto" />
           <div className="text-base font-semibold text-[var(--text-primary)]">
@@ -370,32 +285,18 @@ export function MietkontoView({
           </p>
         </div>
       ) : (
-        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-6 items-stretch">
+        <div className="flex-1 lg:min-h-0 flex flex-col lg:flex-row gap-5 items-stretch">
           {/* Linke Vertragsliste */}
-          <aside className="w-full lg:w-80 xl:w-[22rem] shrink-0 flex flex-col min-h-0 gap-3">
-            <div className="flex items-baseline justify-between gap-2 text-xs text-[var(--text-secondary)] tabular-nums shrink-0">
-              <span>
-                <strong className="text-[var(--text-primary)]">
-                  {gesamtStatistik.aktivAnzahl}
-                </strong>{" "}
-                aktiv ·{" "}
-                <strong
-                  className={
-                    gesamtStatistik.rueckstandAnzahl > 0
-                      ? "text-rose-700 dark:text-rose-400"
-                      : "text-[var(--text-primary)]"
-                  }
-                >
-                  {gesamtStatistik.rueckstandAnzahl}
-                </strong>{" "}
-                Rückstände
-              </span>
-              <span>
-                Gesamt:{" "}
-                <strong className="text-[var(--text-primary)]">
-                  {formatCent(gesamtStatistik.gesamtSaldoCent)}
-                </strong>
-              </span>
+          <aside className="w-full lg:w-[18rem] xl:w-[22rem] shrink-0 flex flex-col min-h-0 gap-3 max-lg:h-80">
+            <div className="space-y-1 text-sm tabular-nums">
+              <div className="flex flex-wrap justify-between gap-x-2">
+                <span>Mit Rückstand ({rueckstaende.length})</span>
+                <strong className={offen > 0 ? "text-rose-700 dark:text-rose-400" : ""}>{formatCent(offen)}</strong>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-2 text-xs text-[var(--text-secondary)]">
+                <span>Saldo aller aktiven Verträge ({aktiv.length})</span>
+                <span>{formatCent(saldo)}</span>
+              </div>
             </div>
 
             <div className="surface-panel flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -403,54 +304,47 @@ export function MietkontoView({
                 <div className="relative">
                   <Search className="pointer-events-none h-3.5 w-3.5 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
-                    type="text"
+                    type="search"
+                    aria-label="Mieter, Objekt oder Einheit suchen"
                     value={suchtext}
                     onChange={(e) => setSuchtext(e.target.value)}
                     placeholder="Mieter, Objekt, Einheit suchen …"
-                    className="input-field pl-8 py-1.5 text-xs"
+                    className="input-field !pl-8 py-1.5 text-sm"
                   />
                 </div>
-                <div className="grid grid-cols-4 gap-1 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px] font-medium">
-                  {(
-                    [
-                      { id: "alle", label: "Alle" },
-                      { id: "rueckstand", label: "Rückstand" },
-                      { id: "ausgeglichen", label: "Ok" },
-                      { id: "archiv", label: "Archiv" },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setListeFilter(opt.id)}
-                      className={`rounded-md py-1 transition-colors ${
-                        listeFilter === opt.id
-                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                          : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel="Mietkonten nach Status filtern"
+                  className="w-full justify-between [&_button]:px-2"
+                  options={[
+                    { value: "alle", label: "Alle" },
+                    { value: "rueckstand", label: "Offen" },
+                    { value: "ausgeglichen", label: "Gedeckt" },
+                    { value: "archiv", label: "Archiv" },
+                  ]}
+                  value={listeFilter}
+                  onChange={setListeFilter}
+                />
               </div>
 
               <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-hairline)]">
                 {gefilterteKonten.length === 0 ? (
                   <div className="p-6 text-center text-xs text-[var(--text-muted)]">
                     Kein Mietvertrag passt zu diesem Filter.
+                    <button className="btn-secondary mt-3" type="button" onClick={() => {
+                      setSuchtext("");
+                      setListeFilter("alle");
+                    }}>Filter zurücksetzen</button>
                   </div>
                 ) : (
-                  gefilterteKonten.map((mk) => {
-                    const aktiv = mk.vertrag.id === selectedVertragId;
-                    const istArchiv =
-                      mk.vertrag.vertragsende !== null &&
-                      mk.vertrag.vertragsende < heuteIso;
+                  gefilterteKonten.map(({ konto: mk, archiv, geplant }) => {
+                    const aktiv = mk.vertrag.id === vertragId;
                     const meta = saldoStatusMeta(mk.aktueller_saldo_cent);
                     return (
                       <button
                         key={mk.vertrag.id}
                         type="button"
+                        aria-pressed={aktiv}
                         onClick={() => setSelectedVertragId(mk.vertrag.id)}
                         className={`w-full px-3.5 py-3 text-left transition-colors ${
                           aktiv
@@ -470,9 +364,9 @@ export function MietkontoView({
                               >
                                 {mk.vertrag.mietername}
                               </span>
-                              {istArchiv && (
-                                <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-                                  Beendet
+                              {(archiv || geplant) && (
+                                <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-muted)]">
+                                  {archiv ? "Beendet" : "Geplant"}
                                 </span>
                               )}
                             </div>
@@ -487,7 +381,7 @@ export function MietkontoView({
                             >
                               {formatCent(mk.aktueller_saldo_cent)}
                             </div>
-                            <div className="text-[11px] text-[var(--text-muted)]">
+                            <div className="text-xs text-[var(--text-secondary)]">
                               {meta.label}
                             </div>
                           </div>
@@ -502,485 +396,175 @@ export function MietkontoView({
 
           {/* Rechter Detailbereich */}
           {uebersicht && saldoMeta ? (
-            <div className="flex-1 min-w-0 min-h-0 flex flex-col gap-5 lg:overflow-y-auto lg:pr-1 w-full">
+            <div className="flex-1 min-w-0 lg:min-h-0 space-y-5 lg:overflow-y-auto lg:pr-1 w-full @container">
               {/* Freistehender Detail-Kopf */}
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border-hairline)] pb-4">
+              <ListCardHeader
+                stackBelow="lg"
+                className="border-b border-[var(--border-hairline)] pb-4"
+                actions={
+                  uebersicht.aktueller_saldo_cent < 0 ? (
+                    <button
+                      type="button"
+                      disabled={isLoading || Boolean(error) || data?.bis !== bisDatum}
+                      onClick={() => setErinnerung(uebersicht)}
+                      className="btn-secondary text-xs"
+                    >
+                      <Mail className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                      Erinnerung vorbereiten
+                    </button>
+                  ) : undefined
+                }
+              >
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <h2 className="text-xl font-bold tracking-[-0.02em] text-[var(--text-primary)]">
                       {uebersicht.vertrag.mietername}
                     </h2>
-                    <span
-                      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${saldoMeta.badgeClass}`}
-                    >
-                      {saldoMeta.label}
+                    <span className={`text-base tabular-nums font-semibold ${saldoMeta.textClass}`}>
+                      {saldoMeta.label}{uebersicht.aktueller_saldo_cent !== 0 &&
+                        ` · ${formatCent(Math.abs(uebersicht.aktueller_saldo_cent))}`}
                     </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-secondary)] tabular-nums">
-                    <span>
-                      {uebersicht.objekt_bezeichnung} ·{" "}
-                      {uebersicht.einheit_bezeichnung}
-                    </span>
-                    <span>·</span>
-                    <span className="inline-flex items-center gap-1">
-                      <Calendar className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                      Mietkonto {formatDatum(uebersicht.mietkonto_ab)} –{" "}
-                      {formatDatum(uebersicht.bis_datum)} (Beginn{" "}
-                      {formatDatum(uebersicht.vertrag.vertragsbeginn)})
-                    </span>
+                  <div className="text-sm text-[var(--text-secondary)]">
+                    {uebersicht.objekt_bezeichnung} · {uebersicht.einheit_bezeichnung}
+                  </div>
+                  <div className="text-xs text-[var(--text-secondary)] tabular-nums">
+                    Vertrag ab {formatDatum(uebersicht.vertrag.vertragsbeginn)} · Mietkonto ab{" "}
+                    {formatDatum(uebersicht.mietkonto_ab)} · Auswertung bis {formatDatum(data?.bis)}
                   </div>
                 </div>
+              </ListCardHeader>
 
-                {uebersicht.aktueller_saldo_cent < 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setErinnerungOpen(true)}
-                    className="btn-secondary text-xs"
-                  >
-                    <Mail className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                    Zahlungserinnerung
-                  </button>
-                )}
-              </div>
-
-              {bankStatus && !bankStatus.istAktuell && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/45 dark:text-amber-200">
-                  <span>
-                    {bankStatus.hinweis} Ein möglicher Rückstand kann daher
-                    noch auf fehlenden Bankumsätzen beruhen.
+              {warnung && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-sm text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/45 dark:text-amber-200">
+                  <span className="flex-1 min-w-[min(100%,14rem)]">
+                    {warnung} Prüfen Sie vor einer Erinnerung die Zahlungseingänge.
                   </span>
                   {onNavigateBankImport && (
-                    <button
-                      type="button"
-                      onClick={onNavigateBankImport}
-                      className="btn-secondary px-2.5 py-1 text-xs shrink-0"
-                    >
-                      <Upload className="h-3.5 w-3.5" />
-                      CSV importieren
+                    <button type="button" onClick={onNavigateBankImport} className="btn-secondary text-xs">
+                      Zum Bankimport
                     </button>
                   )}
                 </div>
               )}
 
-              {/* Freistehende 4-Spalten-Kennzahlenleiste */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-hairline)] py-1">
-                <div className="lg:pr-4">
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Startsaldo ({formatDatum(uebersicht.mietkonto_ab)})
-                  </div>
-                  <div className="mt-1 text-xl font-bold tabular-nums text-[var(--text-primary)]">
-                    {formatCent(uebersicht.startsaldo_cent)}
-                  </div>
-                </div>
-
-                <div className="pt-3 lg:pt-0 lg:px-4">
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Summe Soll (Kalt + NK)
-                  </div>
-                  <div className="mt-1 text-xl font-bold tabular-nums text-[var(--text-primary)]">
-                    {formatCent(uebersicht.summe_soll_cent)}
-                  </div>
-                </div>
-
-                <div className="pt-3 lg:pt-0 lg:px-4">
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Gezahltes Ist (Miete)
-                  </div>
-                  <div className="mt-1 text-xl font-bold tabular-nums text-[var(--accent-text)]">
-                    {formatCent(uebersicht.summe_ist_cent)}
-                  </div>
-                </div>
-
-                <div className="pt-3 lg:pt-0 lg:pl-4">
-                  <div className="text-xs text-[var(--text-secondary)]">
-                    Laufender Saldo
-                  </div>
-                  <div
-                    className={`mt-1 text-xl font-bold tabular-nums ${saldoMeta.textClass}`}
-                  >
-                    {formatCent(uebersicht.aktueller_saldo_cent)}
-                  </div>
-                </div>
-              </div>
+              <Mietzahlungen konto={uebersicht} />
 
               {/* Monatsübersicht mit Jahres-Umschaltung */}
               <section className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="section-heading">Monatsübersicht</h3>
 
-                    {jahresGruppen.length > 0 && (
-                      <div className="inline-flex flex-wrap rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-xs">
-                        {jahresGruppen.map((g) => (
-                          <button
-                            key={g.jahr}
-                            type="button"
-                            onClick={() => setJahrModus(g.jahr)}
-                            className={`rounded-md px-2.5 py-1 font-medium tabular-nums transition-colors ${
-                              effektiverJahrModus === g.jahr
-                                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                            {g.jahr}
-                          </button>
-                        ))}
-                        {jahresGruppen.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => setJahrModus("alle")}
-                            className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                              effektiverJahrModus === "alle"
-                                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                            }`}
-                          >
-                            Alle Jahre (kompakt)
-                          </button>
-                        )}
-                      </div>
+                    {jahresGruppen.length > 1 && (
+                      <select aria-label="Jahr auswählen" className="input-field !w-auto text-sm tabular-nums"
+                        value={alleJahre ? "alle" : gruppe.jahr}
+                        onChange={(e) => setJahrModus(e.target.value)}>
+                        {jahresGruppen.map((g) => <option key={g.jahr}>{g.jahr}</option>)}
+                        <option value="alle">Alle Jahre</option>
+                      </select>
                     )}
                   </div>
 
-                  {effektiverJahrModus !== "alle" && (
-                    <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setNurAbweichungen(false)}
-                        className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                          !nurAbweichungen
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        Alle Monate
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setNurAbweichungen(true)}
-                        className={`rounded-md px-2.5 py-1 font-medium transition-colors ${
-                          nurAbweichungen
-                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        Nur Abweichungen
-                      </button>
-                    </div>
+                  {gruppe && !alleJahre && (
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel="Monate filtern"
+                      options={[
+                        { value: "alle", label: "Alle Monate" },
+                        { value: "abweichungen", label: "Nur Abweichungen" },
+                      ]}
+                      value={nurAbweichungen ? "abweichungen" : "alle"}
+                      onChange={(val) =>
+                        setNurAbweichungen(val === "abweichungen")
+                      }
+                    />
                   )}
                 </div>
 
                 <div className="surface-panel overflow-hidden">
-                  {uebersicht.monate.length === 0 ? (
+                  {!gruppe ? (
                     <div className="p-6 text-center text-sm text-[var(--text-secondary)]">
-                      Für den gewählten Zeitraum bis {formatDatum(bisDatum)}{" "}
-                      fallen noch keine Monate an.
+                      Bis {formatDatum(data?.bis)} liegen noch keine Monatswerte vor.
                     </div>
-                  ) : effektiverJahrModus === "alle" ? (
+                  ) : (
                     <div className="overflow-x-auto">
-                      <table className="w-full text-left text-sm">
+                      <table aria-label="Miete und Zahlungen" className="w-full whitespace-nowrap text-right text-sm tabular-nums [&_td]:px-3 [&_td]:py-2 [&_th]:px-3 [&_th]:py-2">
                         <thead>
                           <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                            <th className="py-2.5 px-4">Jahr / Monat</th>
-                            <th className="py-2.5 px-3">Monate</th>
-                            <th className="py-2.5 px-3 text-right">Soll Kalt</th>
-                            <th className="py-2.5 px-3 text-right">Soll NK</th>
-                            <th className="py-2.5 px-3 text-right">
-                              Soll Gesamt
-                            </th>
-                            <th className="py-2.5 px-3 text-right">
-                              Ist bezahlt
-                            </th>
-                            <th className="py-2.5 px-3 text-right">Differenz</th>
-                            <th className="py-2.5 px-4 text-right">
-                              Endsaldo
-                            </th>
+                            <th className="text-left">{alleJahre ? "Jahr / Monat" : "Monat"}</th>
+                            <th>Vereinbart</th>
+                            <th>Gezahlt</th>
+                            <th>Differenz</th>
+                            <th>Kontostand</th>
+                            <th>Kaltmiete</th>
+                            <th>Nebenkosten</th>
+                            <th>{alleJahre ? "Dauer" : "Miettage"}</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[var(--border-hairline)] tabular-nums">
-                          {jahresGruppen.map((g) => {
-                            const offen = Boolean(expandedJahre[g.jahr]);
-                            const gMeta = saldoStatusMeta(g.endsaldoCent);
+                        <tbody className="divide-y divide-[var(--border-hairline)]">
+                          {(alleJahre ? jahresGruppen : [gruppe]).map((g) => {
+                            const offen = !alleJahre || expandedJahre[g.jahr];
+                            const zeilen = !alleJahre && nurAbweichungen
+                              ? g.monate.filter((m) => m.monatsdifferenz_cent !== 0) : g.monate;
                             return (
                               <Fragment key={g.jahr}>
-                                <tr
-                                  onClick={() =>
-                                    setExpandedJahre((prev) => ({
-                                      ...prev,
-                                      [g.jahr]: !prev[g.jahr],
-                                    }))
-                                  }
-                                  className="cursor-pointer bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] font-semibold"
-                                >
-                                  <td className="py-2.5 px-4 text-[var(--text-primary)]">
-                                    <span className="inline-flex items-center gap-1.5">
-                                      {offen ? (
-                                        <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
-                                      ) : (
-                                        <ChevronRight className="h-4 w-4 text-[var(--text-muted)]" />
-                                      )}
-                                      {g.jahr}
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-3 text-xs font-normal text-[var(--text-secondary)]">
-                                    {g.monate.length}{" "}
-                                    {g.monate.length === 1 ? "Monat" : "Monate"}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right text-[var(--text-secondary)]">
-                                    {formatCent(g.sollKaltCent)}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right text-[var(--text-secondary)]">
-                                    {formatCent(g.sollNkCent)}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right text-[var(--text-primary)]">
-                                    {formatCent(g.sollGesamtCent)}
-                                  </td>
-                                  <td className="py-2.5 px-3 text-right text-[var(--accent-text)]">
-                                    {formatCent(g.istBezahltCent)}
-                                  </td>
-                                  <td
-                                    className={`py-2.5 px-3 text-right ${
-                                      g.differenzCent < 0
-                                        ? "text-rose-700 dark:text-rose-400"
-                                        : g.differenzCent > 0
-                                          ? "text-[var(--accent-text)]"
-                                          : "text-[var(--text-muted)]"
-                                    }`}
-                                  >
-                                    {formatCent(g.differenzCent)}
-                                  </td>
-                                  <td
-                                    className={`py-2.5 px-4 text-right ${gMeta.textClass}`}
-                                  >
-                                    {formatCent(g.endsaldoCent)}
-                                  </td>
-                                </tr>
-                                {offen &&
-                                  g.monate.map((m) => {
-                                    const mMeta = saldoStatusMeta(
-                                      m.laufender_saldo_cent,
-                                    );
-                                    return (
-                                      <tr
-                                        key={m.monat}
-                                        className="bg-[var(--bg-subtle)]/35 hover:bg-[var(--bg-subtle)]"
-                                      >
-                                        <td className="py-2 pl-9 pr-4 text-xs font-medium text-[var(--text-primary)]">
-                                          {m.bezeichnung}
-                                        </td>
-                                        <td className="py-2 px-3 text-xs text-[var(--text-muted)]">
-                                          {m.aktive_tage} / {m.tage_im_monat}
-                                        </td>
-                                        <td className="py-2 px-3 text-right text-xs text-[var(--text-secondary)]">
-                                          {formatCent(m.soll_kaltmiete_cent)}
-                                        </td>
-                                        <td className="py-2 px-3 text-right text-xs text-[var(--text-secondary)]">
-                                          {formatCent(m.soll_nk_cent)}
-                                        </td>
-                                        <td className="py-2 px-3 text-right text-xs font-medium text-[var(--text-primary)]">
-                                          {formatCent(m.soll_gesamt_cent)}
-                                        </td>
-                                        <td className="py-2 px-3 text-right text-xs font-medium text-[var(--accent-text)]">
-                                          {formatCent(m.ist_bezahlt_cent)}
-                                        </td>
-                                        <td
-                                          className={`py-2 px-3 text-right text-xs ${
-                                            m.monatsdifferenz_cent < 0
-                                              ? "text-rose-700 dark:text-rose-400"
-                                              : m.monatsdifferenz_cent > 0
-                                                ? "text-[var(--accent-text)]"
-                                                : "text-[var(--text-muted)]"
-                                          }`}
-                                        >
-                                          {formatCent(m.monatsdifferenz_cent)}
-                                        </td>
-                                        <td
-                                          className={`py-2 px-4 text-right text-xs font-medium ${mMeta.textClass}`}
-                                        >
-                                          {formatCent(m.laufender_saldo_cent)}
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
+                                {alleJahre ? (
+                                  <tr className="font-semibold hover:bg-[var(--bg-subtle)] cursor-pointer"
+                                    onClick={() => setExpandedJahre((prev) => ({ ...prev, [g.jahr]: !prev[g.jahr] }))}>
+                                    <th scope="row" className="text-left">
+                                      <button type="button" className="inline-flex items-center gap-1" aria-expanded={Boolean(offen)}>
+                                        {offen ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}
+                                        {g.jahr}
+                                      </button>
+                                    </th>
+                                    <Betragszellen werte={g} />
+                                    <td>{g.monate.length} {g.monate.length === 1 ? "Monat" : "Monate"}</td>
+                                  </tr>
+                                ) : (
+                                  <tr className="text-xs text-[var(--text-secondary)]">
+                                    <th scope="row" colSpan={4} className="text-left">Übertrag vor {g.jahr}</th>
+                                    <td>{formatCent(g.uebertrag)}</td>
+                                    <td colSpan={3} />
+                                  </tr>
+                                )}
+                                {offen && zeilen.map((m) => (
+                                  <tr key={m.monat} className="hover:bg-[var(--bg-subtle)]">
+                                    <th scope="row" className="text-left font-medium">
+                                      {m.bezeichnung}
+                                      {m.ist_teilmonat && <span className="block text-xs text-[var(--text-secondary)]">Teilmonat</span>}
+                                    </th>
+                                    <Betragszellen werte={m} />
+                                    <td>{m.aktive_tage} / {m.tage_im_monat}</td>
+                                  </tr>
+                                ))}
+                                {zeilen.length === 0 && (
+                                  <tr><td colSpan={8} className="text-left text-[var(--text-secondary)]">
+                                    Keine Abweichungen im Jahr {g.jahr}.
+                                  </td></tr>
+                                )}
+                                {!alleJahre && (
+                                  <tr className="bg-[var(--bg-subtle)] font-semibold">
+                                    <th scope="row" className="text-left">Jahressumme {g.jahr}</th>
+                                    <Betragszellen werte={g} />
+                                    <td />
+                                  </tr>
+                                )}
                               </Fragment>
                             );
                           })}
                         </tbody>
                       </table>
                     </div>
-                  ) : ausgewaehlteGruppe ? (
-                    <div className="overflow-x-auto">
-                      {(() => {
-                        const zeilen = nurAbweichungen
-                          ? ausgewaehlteGruppe.monate.filter(
-                              (m) => m.monatsdifferenz_cent !== 0,
-                            )
-                          : ausgewaehlteGruppe.monate;
-                        const endMeta = saldoStatusMeta(
-                          ausgewaehlteGruppe.endsaldoCent,
-                        );
-                        return (
-                          <table className="w-full text-left text-sm">
-                            <thead>
-                              <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                                <th className="py-2.5 px-4">Monat</th>
-                                <th className="py-2.5 px-3">Tage</th>
-                                <th className="py-2.5 px-3 text-right">
-                                  Soll Kalt
-                                </th>
-                                <th className="py-2.5 px-3 text-right">
-                                  Soll NK
-                                </th>
-                                <th className="py-2.5 px-3 text-right">
-                                  Soll Gesamt
-                                </th>
-                                <th className="py-2.5 px-3 text-right">
-                                  Ist bezahlt
-                                </th>
-                                <th className="py-2.5 px-3 text-right">
-                                  Differenz
-                                </th>
-                                <th className="py-2.5 px-4 text-right">
-                                  Laufender Saldo
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-[var(--border-hairline)] tabular-nums">
-                              <tr className="bg-[var(--bg-subtle)]/40 text-xs text-[var(--text-secondary)]">
-                                <td className="py-2 px-4 font-medium" colSpan={7}>
-                                  Übertrag vor {ausgewaehlteGruppe.jahr}
-                                </td>
-                                <td className="py-2 px-4 text-right font-semibold text-[var(--text-primary)]">
-                                  {formatCent(
-                                    ausgewaehlteGruppe.uebertragVorjahrCent,
-                                  )}
-                                </td>
-                              </tr>
-
-                              {zeilen.length === 0 ? (
-                                <tr>
-                                  <td
-                                    colSpan={8}
-                                    className="py-6 px-4 text-center text-xs text-[var(--text-muted)]"
-                                  >
-                                    Keine Abweichungen in{" "}
-                                    {ausgewaehlteGruppe.jahr} — alle Monate
-                                    vollständig ausgeglichen.
-                                  </td>
-                                </tr>
-                              ) : (
-                                zeilen.map((m) => {
-                                  const mMeta = saldoStatusMeta(
-                                    m.laufender_saldo_cent,
-                                  );
-                                  return (
-                                    <tr
-                                      key={m.monat}
-                                      className="hover:bg-[var(--bg-subtle)]"
-                                    >
-                                      <td className="py-2.5 px-4 font-medium text-[var(--text-primary)]">
-                                        <div className="flex items-center gap-2">
-                                          <span>{m.bezeichnung}</span>
-                                          {m.ist_teilmonat && (
-                                            <span className="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/60 dark:text-sky-300">
-                                              Teilmonat
-                                            </span>
-                                          )}
-                                        </div>
-                                      </td>
-                                      <td className="py-2.5 px-3 text-xs text-[var(--text-secondary)]">
-                                        {m.aktive_tage} / {m.tage_im_monat}
-                                      </td>
-                                      <td className="py-2.5 px-3 text-right text-[var(--text-secondary)]">
-                                        {formatCent(m.soll_kaltmiete_cent)}
-                                      </td>
-                                      <td className="py-2.5 px-3 text-right text-[var(--text-secondary)]">
-                                        {formatCent(m.soll_nk_cent)}
-                                      </td>
-                                      <td className="py-2.5 px-3 text-right font-semibold text-[var(--text-primary)]">
-                                        {formatCent(m.soll_gesamt_cent)}
-                                      </td>
-                                      <td className="py-2.5 px-3 text-right font-medium text-[var(--accent-text)]">
-                                        {formatCent(m.ist_bezahlt_cent)}
-                                      </td>
-                                      <td
-                                        className={`py-2.5 px-3 text-right font-medium ${
-                                          m.monatsdifferenz_cent < 0
-                                            ? "text-rose-700 dark:text-rose-400"
-                                            : m.monatsdifferenz_cent > 0
-                                              ? "text-[var(--accent-text)]"
-                                              : "text-[var(--text-muted)]"
-                                        }`}
-                                      >
-                                        {formatCent(m.monatsdifferenz_cent)}
-                                      </td>
-                                      <td className="py-2.5 px-4 text-right">
-                                        <span
-                                          className={`font-semibold ${mMeta.textClass}`}
-                                        >
-                                          {formatCent(m.laufender_saldo_cent)}
-                                        </span>
-                                        <span className="ml-2 text-xs text-[var(--text-muted)]">
-                                          ({mMeta.label})
-                                        </span>
-                                      </td>
-                                    </tr>
-                                  );
-                                })
-                              )}
-
-                              <tr className="bg-[var(--bg-subtle)]/70 font-semibold text-[var(--text-primary)]">
-                                <td className="py-2.5 px-4" colSpan={2}>
-                                  Jahressumme {ausgewaehlteGruppe.jahr}
-                                </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  {formatCent(ausgewaehlteGruppe.sollKaltCent)}
-                                </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  {formatCent(ausgewaehlteGruppe.sollNkCent)}
-                                </td>
-                                <td className="py-2.5 px-3 text-right">
-                                  {formatCent(
-                                    ausgewaehlteGruppe.sollGesamtCent,
-                                  )}
-                                </td>
-                                <td className="py-2.5 px-3 text-right text-[var(--accent-text)]">
-                                  {formatCent(
-                                    ausgewaehlteGruppe.istBezahltCent,
-                                  )}
-                                </td>
-                                <td
-                                  className={`py-2.5 px-3 text-right ${
-                                    ausgewaehlteGruppe.differenzCent < 0
-                                      ? "text-rose-700 dark:text-rose-400"
-                                      : ausgewaehlteGruppe.differenzCent > 0
-                                        ? "text-[var(--accent-text)]"
-                                        : "text-[var(--text-muted)]"
-                                  }`}
-                                >
-                                  {formatCent(ausgewaehlteGruppe.differenzCent)}
-                                </td>
-                                <td
-                                  className={`py-2.5 px-4 text-right ${endMeta.textClass}`}
-                                >
-                                  {formatCent(ausgewaehlteGruppe.endsaldoCent)}
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        );
-                      })()}
-                    </div>
-                  ) : null}
+                  )}
                 </div>
               </section>
 
-              {/* Kaution & Vorjahres-NK kompakt */}
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <div className="grid gap-5 @3xl:grid-cols-2">
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="section-heading">
-                      Kaution (getrennt vom Mietkonto)
+                      Kaution
                     </h3>
                     <span
                       className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
@@ -991,12 +575,12 @@ export function MietkontoView({
                     >
                       {uebersicht.kaution_offen_cent <= 0
                         ? "Vollständig"
-                        : "Teilweise offen"}
+                        : "Offen"}
                     </span>
                   </div>
 
                   <div className="surface-panel p-4">
-                    <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm tabular-nums">
+                    <dl className="grid grid-cols-2 gap-3 text-sm tabular-nums">
                       <div>
                         <dt className="text-xs text-[var(--text-secondary)]">
                           Soll
@@ -1043,14 +627,13 @@ export function MietkontoView({
 
                 <section className="space-y-2.5">
                   <h3 className="section-heading">
-                    Nachzahlungen / Erstattungen Vorjahres-NK
+                    Nebenkosten aus dem Vorjahr
                   </h3>
 
                   <div className="surface-panel overflow-hidden">
                     {uebersicht.nk_vorjahr_buchungen.length === 0 ? (
                       <div className="px-4 py-4 text-xs text-[var(--text-muted)]">
-                        Keine Vorjahres-NK-Buchungen zu diesem Vertrag
-                        vorhanden.
+                        Keine Nachzahlungen oder Erstattungen erfasst.
                       </div>
                     ) : (
                       <div className="divide-y divide-[var(--border-hairline)] max-h-48 overflow-y-auto">
@@ -1097,12 +680,16 @@ export function MietkontoView({
         </div>
       )}
 
-      <ZahlungserinnerungModal
-        open={erinnerungOpen}
-        mietkonto={uebersicht}
-        onClose={() => setErinnerungOpen(false)}
-        onOpenSettings={onOpenSettings}
-      />
+      {erinnerung && (
+        <Suspense fallback={null}>
+          <LazyZahlungserinnerungModal
+            open
+            mietkonto={erinnerung}
+            onClose={() => setErinnerung(null)}
+            onOpenSettings={onOpenSettings}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

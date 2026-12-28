@@ -1,7 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import type { Buchung, GiroCodeErgebnis } from "../types/domain";
-import { formatCent, formatIban, getHeuteIso } from "../lib/format";
+import {
+  formatCent,
+  formatCentInput,
+  formatIban,
+  getHeuteIso,
+} from "../lib/format";
 import { useEscapeKey } from "../lib/useEscapeKey";
 import {
   buchung_als_bezahlt_markieren,
@@ -25,8 +30,21 @@ export function GiroCodeModal({
   const [zahlungsdatum, setZahlungsdatum] = useState(getHeuteIso());
   const [savingPaid, setSavingPaid] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEscapeKey(!savingPaid, onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -57,16 +75,24 @@ export function GiroCodeModal({
   async function copyValue(label: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
+      if (!mountedRef.current) return;
       setCopiedField(label);
-      setTimeout(() => {
-        setCopiedField((cur) => (cur === label ? null : cur));
-      }, 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedField((cur) => (cur === label ? null : cur));
+        }
+      }, 1500);
     } catch {
       // Clipboard ggf. blockiert
     }
   }
 
   async function handleAlsBezahltMarkieren() {
+    if (savingPaid) return;
     if (!zahlungsdatum) {
       setError("Bitte ein gültiges Zahlungsdatum angeben.");
       return;
@@ -116,8 +142,9 @@ export function GiroCodeModal({
           </div>
           <button
             type="button"
+            disabled={savingPaid}
             onClick={onClose}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
             aria-label="Schließen"
           >
             <X className="h-5 w-5" />
@@ -174,7 +201,7 @@ export function GiroCodeModal({
                   onCopy={() =>
                     void copyValue(
                       "Betrag",
-                      (giroCode.betrag_cent / 100).toFixed(2).replace(".", ","),
+                      formatCentInput(giroCode.betrag_cent),
                     )
                   }
                 />

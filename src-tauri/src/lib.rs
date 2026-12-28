@@ -2,12 +2,14 @@ pub mod anlage_v;
 pub mod beleg_archiv;
 pub mod commands_core;
 pub mod csv_import;
+pub mod dashboard;
 pub mod db;
 pub mod demo_data;
 pub mod error;
 pub mod error_log;
 pub mod finanzierungen;
 pub mod girocode;
+pub mod grundriss_renderer;
 pub mod ki_client;
 pub mod kostenarten;
 pub mod medien;
@@ -115,6 +117,7 @@ pub fn run() {
             commands_core::mietkondition_speichern,
             commands_core::mietkondition_loeschen,
             commands_core::mietkonto_berechnen,
+            commands_core::mietkonten_alle_berechnen,
             commands_core::buchungen_liste,
             commands_core::buchung_speichern,
             commands_core::buchung_als_bezahlt_markieren,
@@ -125,6 +128,8 @@ pub fn run() {
             commands_core::beleg_und_buchungen_speichern,
             commands_core::aussteller_gedaechtnis,
             commands_core::anlage_v_berechnen,
+            anlage_v::anlage_v_koffer_exportieren,
+            dashboard::dashboard_daten,
             commands_core::text_datei_speichern,
             commands_core::extern_oeffnen,
             medien::medien_auflisten,
@@ -143,6 +148,9 @@ pub fn run() {
             ki_client::ki_beleg_auslesen,
             ki_client::ki_vertrag_auslesen,
             ki_client::ki_inseratstext_formulieren,
+            ki_client::ki_grundriss_plan_erstellen,
+            ki_client::grundriss_plan_rendern,
+            ki_client::grundriss_als_inserat_speichern,
             vermarktung::inserat_paket_exportieren,
             finanzierungen::darlehen_liste,
             finanzierungen::darlehen_speichern,

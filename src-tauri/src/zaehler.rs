@@ -200,26 +200,24 @@ fn zaehlerstand_aus_zeile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Zaehlerstan
 }
 
 pub fn zaehler_lesen(conn: &Connection, id: i64) -> AppResult<Zaehler> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, objekt_id, einheit_id, art, zaehlernummer, bezeichnung,
                 einheit_label, eichfrist_bis, aktiv, ersetzt_durch_id
          FROM zaehler WHERE id = ?1",
-        params![id],
-        zaehler_aus_zeile,
-    )
-    .optional()?
-    .ok_or_else(|| AppError::NichtGefunden(format!("Zähler ID {}", id)))
+    )?;
+    stmt.query_row(params![id], zaehler_aus_zeile)
+        .optional()?
+        .ok_or_else(|| AppError::NichtGefunden(format!("Zähler ID {}", id)))
 }
 
 fn zaehlerstand_lesen(conn: &Connection, id: i64) -> AppResult<Zaehlerstand> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, zaehler_id, datum, stand_tausendstel, anlass, notiz
          FROM zaehlerstaende WHERE id = ?1",
-        params![id],
-        zaehlerstand_aus_zeile,
-    )
-    .optional()?
-    .ok_or_else(|| AppError::NichtGefunden(format!("Zählerstand ID {}", id)))
+    )?;
+    stmt.query_row(params![id], zaehlerstand_aus_zeile)
+        .optional()?
+        .ok_or_else(|| AppError::NichtGefunden(format!("Zählerstand ID {}", id)))
 }
 
 pub fn zaehler_liste_db(
@@ -227,7 +225,7 @@ pub fn zaehler_liste_db(
     objekt_id: Option<i64>,
     einheit_id: Option<i64>,
 ) -> AppResult<Vec<Zaehler>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, objekt_id, einheit_id, art, zaehlernummer, bezeichnung,
                 einheit_label, eichfrist_bis, aktiv, ersetzt_durch_id
          FROM zaehler
@@ -313,6 +311,30 @@ pub fn zaehler_speichern_db(
     let aktiv_int = if input.aktiv { 1 } else { 0 };
 
     let z_id = if let Some(existing_id) = id {
+        let aktuell = zaehler_lesen(conn, existing_id)?;
+        let hat_vorgaenger: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM zaehler WHERE ersetzt_durch_id = ?1)",
+            params![existing_id],
+            |r| r.get(0),
+        )?;
+        let in_wechselkette = aktuell.ersetzt_durch_id.is_some() || hat_vorgaenger;
+        if in_wechselkette
+            && (input.objekt_id != aktuell.objekt_id
+                || input.einheit_id != aktuell.einheit_id
+                || input.art != aktuell.art
+                || input.einheit_label != aktuell.einheit_label)
+        {
+            return Err(AppError::Validierung(
+                "Objekt, Einheit, Zählerart und Einheit dürfen bei Zählern einer Wechselkette nicht geändert werden."
+                    .into(),
+            ));
+        }
+        if aktuell.ersetzt_durch_id.is_some() && input.aktiv {
+            return Err(AppError::Validierung(
+                "Ein bereits ersetzter Zähler kann nicht wieder aktiviert werden.".into(),
+            ));
+        }
+
         let geaendert = conn.execute(
             "UPDATE zaehler SET
                 objekt_id = ?1, einheit_id = ?2, art = ?3, zaehlernummer = ?4,
@@ -358,15 +380,32 @@ pub fn zaehler_speichern_db(
 }
 
 pub fn zaehler_loeschen_db(conn: &Connection, id: i64) -> AppResult<()> {
-    let geloescht = conn.execute("DELETE FROM zaehler WHERE id = ?1", params![id])?;
+    let tx = conn.unchecked_transaction()?;
+    let zu_loeschen = zaehler_lesen(&tx, id)?;
+
+    // Wechselkette vor dem Löschen reparieren (bevor ON DELETE SET NULL greift):
+    if let Some(nachfolger_id) = zu_loeschen.ersetzt_durch_id {
+        tx.execute(
+            "UPDATE zaehler SET ersetzt_durch_id = ?1 WHERE ersetzt_durch_id = ?2",
+            params![nachfolger_id, id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE zaehler SET ersetzt_durch_id = NULL, aktiv = 1 WHERE ersetzt_durch_id = ?1",
+            params![id],
+        )?;
+    }
+
+    let geloescht = tx.execute("DELETE FROM zaehler WHERE id = ?1", params![id])?;
     if geloescht == 0 {
         return Err(AppError::NichtGefunden(format!("Zähler ID {}", id)));
     }
+    tx.commit()?;
     Ok(())
 }
 
 pub fn zaehlerstaende_liste_db(conn: &Connection, zaehler_id: i64) -> AppResult<Vec<Zaehlerstand>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, zaehler_id, datum, stand_tausendstel, anlass, notiz
          FROM zaehlerstaende
          WHERE zaehler_id = ?1
@@ -396,25 +435,58 @@ fn pruefe_ruecklaeufigen_stand(
         )
         .optional()?;
 
-    Ok(vorheriger.and_then(|(prev_datum, prev_stand)| {
+    let nachfolger: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT datum, stand_tausendstel
+             FROM zaehlerstaende
+             WHERE zaehler_id = ?1 AND datum >= ?2
+             ORDER BY datum ASC, id ASC
+             LIMIT 1",
+            params![zaehler_id, datum],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let mut warnungen = Vec::new();
+    if let Some((prev_datum, prev_stand)) = vorheriger {
         if stand_tausendstel < prev_stand {
-            Some(format!(
+            warnungen.push(format!(
                 "Rückläufiger Stand: {} liegt unter dem vorherigen Stand {} vom {}.",
                 format_tausendstel(stand_tausendstel),
                 format_tausendstel(prev_stand),
                 prev_datum,
-            ))
-        } else {
-            None
+            ));
         }
-    }))
+    }
+    if let Some((next_datum, next_stand)) = nachfolger {
+        if stand_tausendstel > next_stand {
+            warnungen.push(format!(
+                "Rückläufiger Stand: {} liegt über dem nachfolgenden Stand {} vom {}.",
+                format_tausendstel(stand_tausendstel),
+                format_tausendstel(next_stand),
+                next_datum,
+            ));
+        }
+    }
+
+    if warnungen.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(warnungen.join(" ")))
+    }
 }
 
 pub fn zaehlerstand_speichern_db(
     conn: &Connection,
     input: &ZaehlerstandInput,
 ) -> AppResult<ZaehlerstandSpeichernErgebnis> {
-    let _ = zaehler_lesen(conn, input.zaehler_id)?;
+    let zaehler = zaehler_lesen(conn, input.zaehler_id)?;
+    if zaehler.ersetzt_durch_id.is_some() {
+        return Err(AppError::Validierung(
+            "Für einen bereits ersetzten Zähler können keine neuen Zählerstände erfasst werden."
+                .into(),
+        ));
+    }
     let datum = input.datum.trim();
     parse_datum(datum)?;
 
@@ -503,6 +575,12 @@ pub fn zaehlerstaende_stapel_speichern_db(
                 z.bezeichnung
             )));
         }
+        if z.ersetzt_durch_id.is_some() {
+            return Err(AppError::Validierung(format!(
+                "Zähler '{}' wurde bereits ersetzt und kann nicht mehr abgelesen werden.",
+                z.bezeichnung
+            )));
+        }
         if eintrag.stand_tausendstel < 0 {
             return Err(AppError::Validierung(format!(
                 "Der Zählerstand für '{}' darf nicht negativ sein.",
@@ -567,6 +645,25 @@ pub fn zaehler_wechseln_db(
 
     let tx = conn.transaction()?;
 
+    let letztes_datum: Option<String> = tx.query_row(
+        "SELECT MAX(datum) FROM zaehlerstaende WHERE zaehler_id = ?1",
+        params![alter.id],
+        |r| r.get(0),
+    )?;
+    if let Some(ref max_d) = letztes_datum {
+        if wechsel_datum < max_d.as_str() {
+            return Err(AppError::Validierung(format!(
+                "Das Wechseldatum ({}) darf nicht vor einer bereits erfassten Ablesung ({}) des Altzählers liegen.",
+                wechsel_datum, max_d
+            )));
+        }
+    }
+    if let Some(warnung) =
+        pruefe_ruecklaeufigen_stand(&tx, alter.id, wechsel_datum, input.endstand_alt_tausendstel)?
+    {
+        return Err(AppError::Validierung(warnung));
+    }
+
     tx.execute(
         "INSERT INTO zaehlerstaende (zaehler_id, datum, stand_tausendstel, anlass, notiz)
          VALUES (?1, ?2, ?3, 'zaehlerwechsel', ?4)",
@@ -618,19 +715,23 @@ pub fn zaehler_wechseln_db(
 // Periodenverbrauch (Tausendstel, inkl. Zählerwechsel-Kette) & Vergleich
 // ============================================================================
 
+/// Maximale Toleranz in Tagen vor `von`, innerhalb derer eine Ablesung vor Periodenbeginn
+/// (z. B. Jahresendablesung im späten November/Dezember vor dem 01.01.) direkt als Startwert gilt.
+const MAX_GRENZABLESUNG_TAGE_VOR_PERIODE: i64 = 45;
+
 /// Berechnet den Verbrauch eines einzelnen Zählers (ohne Kettenverfolgung) im Zeitraum `[von, bis]`:
-/// - Startstand: letzter Stand mit `datum <= von`; falls keiner vorhanden, frühester Stand im
-///   Zeitraum `[von, bis]`.
-/// - Endstand: letzter Stand im Zeitraum `[von, bis]` mit einer vom Startstand verschiedenen `id`
-///   (und `datum >= start.datum`).
-/// - Liegt kein gültiges Paar vor (z. B. noch keine Ablesung im Zeitraum), liefert die Funktion `None`.
+/// - Startstand: letzter Stand mit `datum <= von`, sofern dieser maximal 45 Tage vor `von` liegt
+///   (und kein näher an `von` liegender Stand innerhalb `[von, bis]` mit nachfolgendem Endstand existiert);
+///   andernfalls frühester Stand im Zeitraum `[von, bis]`.
+/// - Endstand: letzter Stand in `staende[start_idx + 1..]` im Zeitraum `[von, bis]` mit `datum > start.datum`.
+/// - Liegt kein gültiges Paar vor, liefert die Funktion `None`.
 pub fn berechne_einzelzaehler_verbrauch_tausendstel(
     conn: &Connection,
     zaehler_id: i64,
     von: &str,
     bis: &str,
 ) -> AppResult<Option<i64>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, zaehler_id, datum, stand_tausendstel, anlass, notiz
          FROM zaehlerstaende
          WHERE zaehler_id = ?1 AND datum <= ?2
@@ -644,25 +745,71 @@ pub fn berechne_einzelzaehler_verbrauch_tausendstel(
 }
 
 fn verbrauch_aus_staenden(staende: &[Zaehlerstand], von: &str, bis: &str) -> Option<i64> {
-    if staende.len() < 2 {
+    if staende.len() < 2 || bis < von {
         return None;
     }
 
-    let start_opt = staende
+    let von_date = parse_datum(von).ok();
+    let before_idx = staende
         .iter()
-        .rfind(|s| s.datum.as_str() <= von)
-        .or_else(|| {
-            staende
-                .iter()
-                .find(|s| s.datum.as_str() >= von && s.datum.as_str() <= bis)
+        .rposition(|s| s.datum.as_str() <= von)
+        .filter(|&idx| {
+            let s = &staende[idx];
+            if s.datum.as_str() == von {
+                return true;
+            }
+            match (von_date, parse_datum(&s.datum).ok()) {
+                (Some(vd), Some(sd)) => (vd - sd).num_days() <= MAX_GRENZABLESUNG_TAGE_VOR_PERIODE,
+                _ => false,
+            }
         });
-    let start = start_opt?;
 
-    let end = staende
+    let first_in_idx = staende
         .iter()
-        .rfind(|s| s.datum.as_str() >= von && s.datum.as_str() <= bis && s.id != start.id)?;
+        .position(|s| s.datum.as_str() >= von && s.datum.as_str() <= bis);
 
-    Some(end.stand_tausendstel - start.stand_tausendstel)
+    let hat_spaeteren_endstand = |idx: usize| -> bool {
+        let s_datum = staende[idx].datum.as_str();
+        staende[idx + 1..]
+            .iter()
+            .any(|e| e.datum.as_str() <= bis && e.datum.as_str() > s_datum)
+    };
+
+    let start_idx = match (before_idx, first_in_idx) {
+        (Some(b_idx), Some(in_idx)) if staende[b_idx].datum.as_str() < von => {
+            // Liegt kurz nach Periodenbeginn eine nähere Ablesung (mit weiterem Endstand im Zeitraum),
+            // bevorzugen wir diese gegenüber einer älteren Vorperioden-Ablesung.
+            let bevorzuge_in = match (
+                von_date,
+                parse_datum(&staende[b_idx].datum).ok(),
+                parse_datum(&staende[in_idx].datum).ok(),
+            ) {
+                (Some(vd), Some(bd), Some(id_d)) => {
+                    hat_spaeteren_endstand(in_idx) && (id_d - vd).num_days() < (vd - bd).num_days()
+                }
+                _ => false,
+            };
+            if bevorzuge_in {
+                in_idx
+            } else {
+                b_idx
+            }
+        }
+        (Some(b_idx), _) => b_idx,
+        (None, Some(in_idx)) => in_idx,
+        (None, None) => return None,
+    };
+
+    let start = &staende[start_idx];
+    let end = staende[start_idx + 1..]
+        .iter()
+        .rfind(|s| {
+            s.datum.as_str() >= von
+                && s.datum.as_str() <= bis
+                && s.datum.as_str() > start.datum.as_str()
+        })?;
+
+    Some(end.stand_tausendstel.saturating_sub(start.stand_tausendstel))
 }
 
 /// Ermittelt die vollständige Zählerwechsel-Kette (`Vorgänger -> ... -> Nachfolger`) zu `zaehler_id`.
@@ -671,13 +818,12 @@ fn ermittle_zaehler_kette(conn: &Connection, zaehler_id: i64) -> AppResult<Vec<i
     let mut aktuell = zaehler_id;
 
     // 1. Rückwärts bis zum ältesten Vorgänger gehen
+    let mut stmt_prev = conn.prepare_cached(
+        "SELECT id FROM zaehler WHERE ersetzt_durch_id = ?1 ORDER BY id ASC LIMIT 1",
+    )?;
     while besucht.insert(aktuell) {
-        let vorgaenger: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM zaehler WHERE ersetzt_durch_id = ?1 ORDER BY id ASC LIMIT 1",
-                params![aktuell],
-                |r| r.get(0),
-            )
+        let vorgaenger: Option<i64> = stmt_prev
+            .query_row(params![aktuell], |r| r.get(0))
             .optional()?;
         match vorgaenger {
             Some(prev) => aktuell = prev,
@@ -686,6 +832,8 @@ fn ermittle_zaehler_kette(conn: &Connection, zaehler_id: i64) -> AppResult<Vec<i
     }
 
     // 2. Vorwärts die gesamte Kette einsammeln
+    let mut stmt_next =
+        conn.prepare_cached("SELECT ersetzt_durch_id FROM zaehler WHERE id = ?1")?;
     let mut kette = Vec::new();
     let mut gesehen_vorwaerts = HashSet::new();
     let mut cursor = Some(aktuell);
@@ -694,12 +842,8 @@ fn ermittle_zaehler_kette(conn: &Connection, zaehler_id: i64) -> AppResult<Vec<i
             break;
         }
         kette.push(id);
-        cursor = conn
-            .query_row(
-                "SELECT ersetzt_durch_id FROM zaehler WHERE id = ?1",
-                params![id],
-                |r| r.get::<_, Option<i64>>(0),
-            )
+        cursor = stmt_next
+            .query_row(params![id], |r| r.get::<_, Option<i64>>(0))
             .optional()?
             .flatten();
     }
@@ -710,6 +854,8 @@ fn ermittle_zaehler_kette(conn: &Connection, zaehler_id: i64) -> AppResult<Vec<i
 /// Berechnet den Periodenverbrauch in Tausendsteln (`i64`) für `[von, bis]` über die gesamte
 /// Zählerwechsel-Kette (`ersetzt_durch_id`), indem die gemessenen Einzelverbräuche aller
 /// beteiligten Zähler der Kette im Zeitraum `[von, bis]` summiert werden.
+/// Liefert ein beteiligter Zähler einen negativen Verbrauch, wird dieser sofort zurückgegeben,
+/// damit er nicht durch einen positiven Nachfolger verdeckt wird.
 pub fn berechne_periodenverbrauch_tausendstel(
     conn: &Connection,
     zaehler_id: i64,
@@ -725,7 +871,10 @@ pub fn berechne_periodenverbrauch_tausendstel(
 
     for zid in kette {
         if let Some(v) = berechne_einzelzaehler_verbrauch_tausendstel(conn, zid, von, bis)? {
-            summe += v;
+            if v < 0 {
+                return Ok(Some(v));
+            }
+            summe = summe.saturating_add(v);
             hat_wert = true;
         }
     }
@@ -752,6 +901,59 @@ pub fn berechne_abweichung_zehntel(aktuell: i64, vorjahr: i64) -> Option<i64> {
     Some(zehntel as i64)
 }
 
+fn ermittle_kette_in_memory(
+    zaehler_id: i64,
+    vorgaenger_map: &HashMap<i64, i64>,
+    nachfolger_map: &HashMap<i64, Option<i64>>,
+) -> Vec<i64> {
+    let mut besucht = HashSet::new();
+    let mut aktuell = zaehler_id;
+    while besucht.insert(aktuell) {
+        match vorgaenger_map.get(&aktuell) {
+            Some(&prev) => aktuell = prev,
+            None => break,
+        }
+    }
+
+    let mut kette = Vec::new();
+    let mut gesehen = HashSet::new();
+    let mut cursor = Some(aktuell);
+    while let Some(id) = cursor {
+        if !gesehen.insert(id) {
+            break;
+        }
+        kette.push(id);
+        cursor = nachfolger_map.get(&id).copied().flatten();
+    }
+    kette
+}
+
+fn berechne_kettenverbrauch_in_memory(
+    kette: &[i64],
+    staende_map: &HashMap<i64, Vec<Zaehlerstand>>,
+    von: &str,
+    bis: &str,
+) -> Option<i64> {
+    let mut summe: i64 = 0;
+    let mut hat_wert = false;
+    for &zid in kette {
+        if let Some(staende) = staende_map.get(&zid) {
+            if let Some(v) = verbrauch_aus_staenden(staende, von, bis) {
+                if v < 0 {
+                    return Some(v);
+                }
+                summe = summe.saturating_add(v);
+                hat_wert = true;
+            }
+        }
+    }
+    if hat_wert {
+        Some(summe)
+    } else {
+        None
+    }
+}
+
 pub fn zaehler_verbrauch_uebersicht_db(
     conn: &Connection,
     objekt_id: Option<i64>,
@@ -774,12 +976,50 @@ pub fn zaehler_verbrauch_uebersicht_db(
     let vj_von = format!("{:04}-01-01", vorjahr);
     let vj_bis = format!("{:04}-12-31", vorjahr);
 
-    let mut stmt_e = conn.prepare("SELECT id, bezeichnung FROM einheiten")?;
+    let mut stmt_e = conn.prepare_cached("SELECT id, bezeichnung FROM einheiten")?;
     let einheiten_map: HashMap<i64, String> = stmt_e
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<HashMap<_, _>, _>>()?;
 
     let zaehler = zaehler_liste_db(conn, objekt_id, None)?;
+
+    // Wechselketten-Maps & alle Stände in einem einzigen Batch laden (kein N+1!)
+    let mut vorgaenger_map: HashMap<i64, i64> = HashMap::new();
+    let mut nachfolger_map: HashMap<i64, Option<i64>> = HashMap::with_capacity(zaehler.len());
+    for z in &zaehler {
+        nachfolger_map.insert(z.id, z.ersetzt_durch_id);
+        if let Some(next_id) = z.ersetzt_durch_id {
+            vorgaenger_map.entry(next_id).or_insert(z.id);
+        }
+    }
+
+    let mut staende_map: HashMap<i64, Vec<Zaehlerstand>> = HashMap::with_capacity(zaehler.len());
+    if let Some(oid) = objekt_id {
+        let mut stmt_s = conn.prepare_cached(
+            "SELECT zs.id, zs.zaehler_id, zs.datum, zs.stand_tausendstel, zs.anlass, zs.notiz
+             FROM zaehlerstaende zs
+             JOIN zaehler z ON z.id = zs.zaehler_id
+             WHERE z.objekt_id = ?1
+             ORDER BY zs.zaehler_id ASC, zs.datum ASC, zs.id ASC",
+        )?;
+        let rows = stmt_s.query_map(params![oid], zaehlerstand_aus_zeile)?;
+        for r in rows {
+            let s = r?;
+            staende_map.entry(s.zaehler_id).or_default().push(s);
+        }
+    } else {
+        let mut stmt_s = conn.prepare_cached(
+            "SELECT id, zaehler_id, datum, stand_tausendstel, anlass, notiz
+             FROM zaehlerstaende
+             ORDER BY zaehler_id ASC, datum ASC, id ASC",
+        )?;
+        let rows = stmt_s.query_map([], zaehlerstand_aus_zeile)?;
+        for r in rows {
+            let s = r?;
+            staende_map.entry(s.zaehler_id).or_default().push(s);
+        }
+    }
+
     let mut zeilen = Vec::with_capacity(zaehler.len());
 
     for z in zaehler {
@@ -789,14 +1029,19 @@ pub fn zaehler_verbrauch_uebersicht_db(
 
         let (verbrauch_aktuell, verbrauch_vorjahr) = if z.ersetzt_durch_id.is_some() {
             // Ersetzter Altzähler zeigt nur seine eigenen Werte; der Nachfolger trägt die Kette.
+            let eigene = staende_map
+                .get(&z.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             (
-                berechne_einzelzaehler_verbrauch_tausendstel(conn, z.id, &akt_von, &akt_bis)?,
-                berechne_einzelzaehler_verbrauch_tausendstel(conn, z.id, &vj_von, &vj_bis)?,
+                verbrauch_aus_staenden(eigene, &akt_von, &akt_bis),
+                verbrauch_aus_staenden(eigene, &vj_von, &vj_bis),
             )
         } else {
+            let kette = ermittle_kette_in_memory(z.id, &vorgaenger_map, &nachfolger_map);
             (
-                berechne_periodenverbrauch_tausendstel(conn, z.id, &akt_von, &akt_bis)?,
-                berechne_periodenverbrauch_tausendstel(conn, z.id, &vj_von, &vj_bis)?,
+                berechne_kettenverbrauch_in_memory(&kette, &staende_map, &akt_von, &akt_bis),
+                berechne_kettenverbrauch_in_memory(&kette, &staende_map, &vj_von, &vj_bis),
             )
         };
 
@@ -805,17 +1050,7 @@ pub fn zaehler_verbrauch_uebersicht_db(
             _ => None,
         };
 
-        let letzter_stand = conn
-            .query_row(
-                "SELECT id, zaehler_id, datum, stand_tausendstel, anlass, notiz
-                 FROM zaehlerstaende
-                 WHERE zaehler_id = ?1
-                 ORDER BY datum DESC, id DESC
-                 LIMIT 1",
-                params![z.id],
-                zaehlerstand_aus_zeile,
-            )
-            .optional()?;
+        let letzter_stand = staende_map.get(&z.id).and_then(|v| v.last()).cloned();
 
         zeilen.push(ZaehlerVerbrauchZeile {
             zaehler_id: z.id,
@@ -1201,5 +1436,179 @@ mod tests {
         assert!(stapel.warnungen[0].contains("WW-1"));
         assert_eq!(zaehlerstaende_liste_db(&conn, z1.id).unwrap().len(), 2);
         assert_eq!(zaehlerstaende_liste_db(&conn, z2.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tagesgleiche_ablesungen_und_verspaetete_neujahrsablesung_ohne_mehrjahresfehler() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        let (oid, eid) = lege_test_objekt_und_einheit_an(&conn);
+
+        // 1. Zwei Ablesungen am selben Tag (2026-01-01) dürfen sich nicht rückwärts subtrahieren!
+        let z_same = zaehler_speichern_db(
+            &conn,
+            None,
+            &ZaehlerInput {
+                objekt_id: oid,
+                einheit_id: Some(eid),
+                art: "kaltwasser".into(),
+                zaehlernummer: "KW-SAME".into(),
+                bezeichnung: "Kaltwasser Same-Day".into(),
+                einheit_label: "m³".into(),
+                eichfrist_bis: None,
+                aktiv: true,
+            },
+        )
+        .unwrap();
+        zaehlerstand_speichern_db(
+            &conn,
+            &ZaehlerstandInput {
+                zaehler_id: z_same.id,
+                datum: "2026-01-01".into(),
+                stand_tausendstel: 100_000,
+                anlass: "einzug".into(),
+                notiz: None,
+            },
+        )
+        .unwrap();
+        zaehlerstand_speichern_db(
+            &conn,
+            &ZaehlerstandInput {
+                zaehler_id: z_same.id,
+                datum: "2026-01-01".into(),
+                stand_tausendstel: 105_000,
+                anlass: "zwischenstand".into(),
+                notiz: Some("Nachmittags-Korrektur".into()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            berechne_einzelzaehler_verbrauch_tausendstel(&conn, z_same.id, "2026-01-01", "2026-12-31")
+                .unwrap(),
+            None
+        );
+
+        // Mit Jahresendstand 2026-12-31 (200,000) wird ab dem letzten Stand am 2026-01-01 (105,000) gerechnet -> 95,000
+        zaehlerstand_speichern_db(
+            &conn,
+            &ZaehlerstandInput {
+                zaehler_id: z_same.id,
+                datum: "2026-12-31".into(),
+                stand_tausendstel: 200_000,
+                anlass: "jahresablesung".into(),
+                notiz: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            berechne_einzelzaehler_verbrauch_tausendstel(&conn, z_same.id, "2026-01-01", "2026-12-31")
+                .unwrap(),
+            Some(95_000)
+        );
+
+        // 2. Verspätete Jahreswechsel-Ablesung am 03.01.2026 darf NICHT auf 01.01.2025 zurückgreifen!
+        let z_jan3 = zaehler_speichern_db(
+            &conn,
+            None,
+            &ZaehlerInput {
+                objekt_id: oid,
+                einheit_id: Some(eid),
+                art: "warmwasser".into(),
+                zaehlernummer: "WW-JAN3".into(),
+                bezeichnung: "Warmwasser Jan-3".into(),
+                einheit_label: "m³".into(),
+                eichfrist_bis: None,
+                aktiv: true,
+            },
+        )
+        .unwrap();
+        for (dat, st) in [
+            ("2025-01-01", 100_000),
+            ("2026-01-03", 150_000),
+            ("2026-12-30", 210_000),
+        ] {
+            zaehlerstand_speichern_db(
+                &conn,
+                &ZaehlerstandInput {
+                    zaehler_id: z_jan3.id,
+                    datum: dat.into(),
+                    stand_tausendstel: st,
+                    anlass: "jahresablesung".into(),
+                    notiz: None,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            berechne_periodenverbrauch_tausendstel(&conn, z_jan3.id, "2026-01-01", "2026-12-31")
+                .unwrap(),
+            Some(60_000)
+        );
+
+        // 3. Nachfolger-Prüfung (rückläufiger Zwischenstand), Ketten-Schutz & Ketten-Reparatur beim Löschen
+        let nachtrag = zaehlerstand_speichern_db(
+            &conn,
+            &ZaehlerstandInput {
+                zaehler_id: z_jan3.id,
+                datum: "2026-06-15".into(),
+                stand_tausendstel: 250_000, // liegt über dem nachfolgenden Stand 210_000 vom 2026-12-30!
+                anlass: "zwischenstand".into(),
+                notiz: None,
+            },
+        )
+        .unwrap();
+        assert!(nachtrag.warnung_ruecklaeufig.is_some());
+        zaehlerstand_loeschen_db(&conn, nachtrag.stand.id).unwrap();
+
+        // Zählerwechsel vor letzter Ablesung muss abgelehnt werden
+        assert!(zaehler_wechseln_db(
+            &mut conn,
+            &ZaehlerWechselnInput {
+                alter_zaehler_id: z_jan3.id,
+                wechsel_datum: "2026-06-01".into(),
+                endstand_alt_tausendstel: 220_000,
+                neue_zaehlernummer: "WW-NEU-1".into(),
+                neue_bezeichnung: None,
+                neue_eichfrist_bis: None,
+                anfangsstand_neu_tausendstel: 0,
+                notiz: None,
+            }
+        )
+        .is_err());
+
+        let w1 = zaehler_wechseln_db(
+            &mut conn,
+            &ZaehlerWechselnInput {
+                alter_zaehler_id: z_jan3.id,
+                wechsel_datum: "2026-12-31".into(),
+                endstand_alt_tausendstel: 212_000,
+                neue_zaehlernummer: "WW-NEU-1".into(),
+                neue_bezeichnung: None,
+                neue_eichfrist_bis: None,
+                anfangsstand_neu_tausendstel: 0,
+                notiz: None,
+            },
+        )
+        .unwrap();
+
+        // Ablesung auf bereits ersetztem Zähler muss abgelehnt werden
+        assert!(zaehlerstand_speichern_db(
+            &conn,
+            &ZaehlerstandInput {
+                zaehler_id: z_jan3.id,
+                datum: "2027-01-15".into(),
+                stand_tausendstel: 213_000,
+                anlass: "zwischenstand".into(),
+                notiz: None,
+            }
+        )
+        .is_err());
+
+        // Löschen des Nachfolgers stellt aktiv = 1 am Vorgänger wieder her
+        zaehler_loeschen_db(&conn, w1.neuer_zaehler.id).unwrap();
+        let wiederhergestellt = zaehler_lesen(&conn, z_jan3.id).unwrap();
+        assert!(wiederhergestellt.aktiv);
+        assert_eq!(wiederhergestellt.ersetzt_durch_id, None);
     }
 }

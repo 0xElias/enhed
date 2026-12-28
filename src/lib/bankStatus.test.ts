@@ -47,6 +47,17 @@ function makeMieteBuchung(id: number, zahlungsdatum: string): Buchung {
 }
 
 describe("ermittleBankAktualitaet", () => {
+  it("ignoriert spätere Buchungen und Eingänge am Stichtag", () => {
+    const status = ermittleBankAktualitaet(
+      [makeUmsatz(1, "2026-12-20", 500, "offen")],
+      [makeMieteBuchung(2, "2026-12-21")],
+      "2026-12-19",
+    );
+    expect(status.datenStandIso).toBeNull();
+    expect(status.offeneEingaengeCount).toBe(0);
+    expect(status.istAktuell).toBe(false);
+  });
+
   it("meldet fehlenden Import, wenn weder Umsätze noch Mietbuchungen existieren", () => {
     const res = ermittleBankAktualitaet([], [], "2026-12-24");
     expect(res.istAktuell).toBe(false);

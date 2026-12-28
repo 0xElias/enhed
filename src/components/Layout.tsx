@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowDownToLine,
   Building2,
@@ -18,8 +18,9 @@ import { WindowTitlebar } from "./WindowTitlebar";
 
 interface LayoutProps {
   aktiveSeite: AppSeite;
-  seitenTitel: string;
   onNavigate: (seite: AppSeite) => void;
+  onPreload?: (seite: AppSeite) => void;
+  onOpenSearch?: () => void;
   canGoBack?: boolean;
   canGoForward?: boolean;
   onBack?: () => void;
@@ -42,7 +43,7 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
-const PRIMARY_NAV_ITEMS: NavItem[] = [
+const NAV_ITEMS: NavItem[] = [
   { id: "dashboard", label: "Übersicht", icon: LayoutDashboard },
   { id: "objekte", label: "Objekte & Einheiten", icon: Building2 },
   { id: "vertraege", label: "Verträge", icon: FileCheck2 },
@@ -50,16 +51,14 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: "belege_import", label: "Belege & Import", icon: ReceiptText },
   { id: "buchungen", label: "Buchungen", icon: ListOrdered },
   { id: "finanzierungen", label: "Finanzierungen", icon: Landmark },
-];
-
-const ABSCHLUSS_NAV_ITEMS: NavItem[] = [
   { id: "abschluss", label: "Abschluss & Steuer", icon: Calculator },
 ];
 
 export function Layout({
   aktiveSeite,
-  seitenTitel,
   onNavigate,
+  onPreload,
+  onOpenSearch,
   canGoBack = false,
   canGoForward = false,
   onBack,
@@ -76,7 +75,60 @@ export function Layout({
   children,
 }: LayoutProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const settingsAktiv = aktiveSeite === "einstellungen";
+  const settings: NavItem = { id: "einstellungen", label: "Einstellungen", icon: Settings };
+  const seitenTitel = NAV_ITEMS.find(item => item.id === aktiveSeite)?.label ?? settings.label;
+
+  function navButton({ id, label, icon: Icon }: NavItem) {
+    return (
+      <button
+        key={id}
+        type="button"
+        aria-current={aktiveSeite === id ? "page" : undefined}
+        onMouseEnter={() => onPreload?.(id)}
+        onFocus={() => onPreload?.(id)}
+        onClick={() => onNavigate(id)}
+        className="nav-item"
+      >
+        <Icon className="h-[1.125rem] w-[1.125rem] shrink-0" />
+        {label}
+      </button>
+    );
+  }
+
+  useEffect(() => {
+    function handleGlobalNavShortcuts(e: KeyboardEvent) {
+      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        if (e.key.toLowerCase() === "b") {
+          e.preventDefault();
+          setSidebarCollapsed((prev) => !prev);
+          return;
+        }
+      }
+
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const target = e.target as HTMLElement | null;
+        const isEditable =
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          Boolean(target?.isContentEditable);
+        if (isEditable) return;
+
+        if (e.key === "ArrowLeft" && canGoBack && onBack) {
+          e.preventDefault();
+          onBack();
+        } else if (e.key === "ArrowRight" && canGoForward && onForward) {
+          e.preventDefault();
+          onForward();
+        }
+      }
+    }
+
+    window.addEventListener("keydown", handleGlobalNavShortcuts);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalNavShortcuts);
+  }, [canGoBack, canGoForward, onBack, onForward]);
 
   return (
     <div className="print-shell flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -90,6 +142,7 @@ export function Layout({
           canGoForward={canGoForward}
           onBack={onBack}
           onForward={onForward}
+          onOpenSearch={onOpenSearch}
           istBeispielBestand={istBeispielBestand && !status.schreibgeschuetzt}
           onZuEigenemBestandWechseln={onZuEigenemBestandWechseln}
           wechselLaedt={wechselLaedt}
@@ -109,62 +162,7 @@ export function Layout({
               className="flex-1 space-y-1 overflow-y-auto px-2.5 py-1"
               aria-label="Hauptnavigation"
             >
-              {PRIMARY_NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const aktiv = aktiveSeite === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onNavigate(item.id)}
-                    className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
-                      aktiv
-                        ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
-                        : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        aktiv
-                          ? "text-[var(--accent-text)]"
-                          : "text-[var(--text-muted)]"
-                      }`}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-
-              <div
-                aria-hidden="true"
-                className="my-2 border-t border-[var(--border-hairline)]"
-              />
-
-              {ABSCHLUSS_NAV_ITEMS.map((item) => {
-                const Icon = item.icon;
-                const aktiv = aktiveSeite === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => onNavigate(item.id)}
-                    className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
-                      aktiv
-                        ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
-                        : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        aktiv
-                          ? "text-[var(--accent-text)]"
-                          : "text-[var(--text-muted)]"
-                      }`}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
+              {NAV_ITEMS.map(navButton)}
             </nav>
 
             {updateInfo?.verfuegbar && (
@@ -199,29 +197,14 @@ export function Layout({
             )}
 
             <div className="border-t border-[var(--border-hairline)] px-2.5 py-2.5">
-              <button
-                type="button"
-                onClick={() => onNavigate("einstellungen")}
-                className={`flex w-full items-center gap-2.5 rounded-full px-3 py-2 text-left text-sm transition-colors cursor-pointer ${
-                  settingsAktiv
-                    ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]"
-                    : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Settings
-                  className={`h-4 w-4 shrink-0 ${
-                    settingsAktiv
-                      ? "text-[var(--accent-text)]"
-                      : "text-[var(--text-muted)]"
-                  }`}
-                />
-                <span>Einstellungen</span>
-              </button>
+              {navButton(settings)}
             </div>
           </aside>
         )}
 
         <main
+          key={aktiveSeite}
+          aria-label={seitenTitel}
           className={
             fullHeight
               ? "print-main flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"

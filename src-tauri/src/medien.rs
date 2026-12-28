@@ -98,6 +98,23 @@ fn ist_bild_mime(mime_type: &str) -> bool {
     matches!(mime_type, "image/jpeg" | "image/png" | "image/webp")
 }
 
+fn pruefe_datei_signatur(ext: &str, daten: &[u8]) -> AppResult<()> {
+    let gueltig = match ext {
+        "png" => daten.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => daten.starts_with(b"\xFF\xD8\xFF"),
+        "webp" => daten.len() >= 12 && &daten[0..4] == b"RIFF" && &daten[8..12] == b"WEBP",
+        "pdf" => daten.starts_with(b"%PDF-"),
+        _ => false,
+    };
+    if !gueltig {
+        return Err(AppError::Validierung(format!(
+            "Der Dateiinhalt entspricht keiner gültigen {}-Signatur.",
+            ext.to_ascii_uppercase()
+        )));
+    }
+    Ok(())
+}
+
 /// Löst einen relativen Pfad unter `medien/...` sicher auf (schützt vor Path-Traversal).
 pub fn aufloesen_sicherer_medien_pfad(datenordner: &Path, datei_relativ: &str) -> AppResult<PathBuf> {
     if datei_relativ.contains('\\') || datei_relativ.contains('\0') {
@@ -342,32 +359,60 @@ pub fn medium_hinzufuegen_db(
             "Die Datei überschreitet die maximale Größe von 25 MB.".into(),
         ));
     }
+    pruefe_datei_signatur(&ext, &daten)?;
 
-    // objekt_id ggf. über einheit_id bzw. vertrag_id auflösen
+    // objekt_id, einheit_id & vertrag_id kreuzweise validieren und ggf. objekt_id ableiten
     let mut effektive_objekt_id = input.objekt_id;
-    if effektive_objekt_id.is_none() {
+    if let Some(eid) = input.einheit_id {
+        let einheit_objekt_id: i64 = conn
+            .query_row(
+                "SELECT objekt_id FROM einheiten WHERE id = ?1",
+                params![eid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NichtGefunden(format!("Einheit ID {}", eid)))?;
+        if let Some(oid) = effektive_objekt_id {
+            if oid != einheit_objekt_id {
+                return Err(AppError::Validierung(format!(
+                    "Einheit ID {} gehört nicht zu Objekt ID {}.",
+                    eid, oid
+                )));
+            }
+        } else {
+            effektive_objekt_id = Some(einheit_objekt_id);
+        }
+    }
+
+    if let Some(vid) = input.vertrag_id {
+        let (vertrag_einheit_id, vertrag_objekt_id): (i64, i64) = conn
+            .query_row(
+                "SELECT v.einheit_id, e.objekt_id
+                 FROM vertraege v
+                 JOIN einheiten e ON e.id = v.einheit_id
+                 WHERE v.id = ?1",
+                params![vid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NichtGefunden(format!("Vertrag ID {}", vid)))?;
         if let Some(eid) = input.einheit_id {
-            effektive_objekt_id = conn
-                .query_row(
-                    "SELECT objekt_id FROM einheiten WHERE id = ?1",
-                    params![eid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?;
-            if effektive_objekt_id.is_none() {
-                return Err(AppError::NichtGefunden(format!("Einheit ID {}", eid)));
+            if eid != vertrag_einheit_id {
+                return Err(AppError::Validierung(format!(
+                    "Vertrag ID {} gehört nicht zu Einheit ID {}.",
+                    vid, eid
+                )));
             }
-        } else if let Some(vid) = input.vertrag_id {
-            effektive_objekt_id = conn
-                .query_row(
-                    "SELECT e.objekt_id FROM vertraege v JOIN einheiten e ON e.id = v.einheit_id WHERE v.id = ?1",
-                    params![vid],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?;
-            if effektive_objekt_id.is_none() {
-                return Err(AppError::NichtGefunden(format!("Vertrag ID {}", vid)));
+        }
+        if let Some(oid) = effektive_objekt_id {
+            if oid != vertrag_objekt_id {
+                return Err(AppError::Validierung(format!(
+                    "Vertrag ID {} gehört nicht zu Objekt ID {}.",
+                    vid, oid
+                )));
             }
+        } else {
+            effektive_objekt_id = Some(vertrag_objekt_id);
         }
     }
 
@@ -421,7 +466,7 @@ pub fn medium_hinzufuegen_db(
     } else {
         input
             .fuer_inserat
-            .unwrap_or_else(|| matches!(kategorie, "grundriss_inserat" | "foto"))
+            .unwrap_or(matches!(kategorie, "grundriss_inserat" | "foto"))
     };
     let ist_titelbild = if kategorie == "grundriss_original" || !ist_bild_mime(&mime_type) {
         false
@@ -472,10 +517,16 @@ pub fn medium_hinzufuegen_db(
 
         let naechste_sortierung: i32 = tx.query_row(
             "SELECT COALESCE(MAX(sortierung), 0) + 1 FROM medien
-             WHERE (?1 IS NULL OR objekt_id = ?1)
-               AND (?2 IS NULL OR einheit_id = ?2)
-               AND (?3 IS NULL OR darlehen_id = ?3)",
-            params![effektive_objekt_id, input.einheit_id, input.darlehen_id],
+             WHERE objekt_id IS ?1
+               AND einheit_id IS ?2
+               AND darlehen_id IS ?3
+               AND vertrag_id IS ?4",
+            params![
+                effektive_objekt_id,
+                input.einheit_id,
+                input.darlehen_id,
+                input.vertrag_id
+            ],
             |r| r.get(0),
         )?;
 
@@ -637,7 +688,7 @@ pub fn medien_auflisten(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn medium_hinzufuegen(
+pub async fn medium_hinzufuegen(
     state: State<'_, AppState>,
     input: MediumHinzufuegenInput,
 ) -> AppResult<Medium> {
@@ -661,12 +712,31 @@ pub fn medium_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn medium_datei_lesen(
+pub async fn medium_datei_lesen(
     state: State<'_, AppState>,
     id: i64,
 ) -> AppResult<MediumDateiInhalt> {
     let datenordner = state.datenordner()?;
-    state.with_conn(|conn| medium_datei_lesen_db(conn, &datenordner, id))
+    let medium = state.with_conn(|conn| medium_lesen(conn, id))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let voll_pfad = aufloesen_sicherer_medien_pfad(&datenordner, &medium.datei_relativ)?;
+        if !voll_pfad.is_file() {
+            return Err(AppError::NichtGefunden(format!(
+                "Mediendatei nicht im Archiv gefunden: {}",
+                medium.datei_relativ
+            )));
+        }
+        let bytes = fs::read(&voll_pfad)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(MediumDateiInhalt {
+            medium_id: medium.id,
+            dateiname: medium.original_dateiname,
+            mime_type: medium.mime_type,
+            base64_daten: b64,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Intern(format!("Hintergrund-Leseaufgabe fehlgeschlagen: {}", e)))?
 }
 
 #[cfg(test)]
@@ -969,5 +1039,57 @@ mod tests {
         let pruef3 = bestand_pruefen_intern(&conn, &bestand_dir).unwrap();
         assert!(!pruef3.alles_ok);
         assert_eq!(pruef3.fehlende_medien, vec![medium.datei_relativ]);
+
+        // 5. Fremde Objekt-/Einheit-Kombination und falsche Magic-Bytes ablehnen
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Fremdhaus')", [])
+            .unwrap();
+        let fremd_oid = conn.last_insert_rowid();
+        let (_, e1, _) = lege_test_objekt_und_einheiten_an(&conn);
+
+        assert!(medium_hinzufuegen_db(
+            &mut conn,
+            &bestand_dir,
+            &MediumHinzufuegenInput {
+                objekt_id: Some(fremd_oid),
+                einheit_id: Some(e1),
+                vertrag_id: None,
+                darlehen_id: None,
+                kategorie: "foto".into(),
+                titel: Some("Falscher FK".into()),
+                fuer_inserat: None,
+                ist_titelbild: None,
+                gueltig_bis: None,
+                quell_pfad: None,
+                datei_base64: Some(
+                    base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nOK")
+                ),
+                original_dateiname: "ok.png".into(),
+                mime_type: Some("image/png".into()),
+            }
+        )
+        .is_err());
+
+        assert!(medium_hinzufuegen_db(
+            &mut conn,
+            &bestand_dir,
+            &MediumHinzufuegenInput {
+                objekt_id: Some(oid),
+                einheit_id: None,
+                vertrag_id: None,
+                darlehen_id: None,
+                kategorie: "foto".into(),
+                titel: Some("HTML als PNG getarnt".into()),
+                fuer_inserat: None,
+                ist_titelbild: None,
+                gueltig_bis: None,
+                quell_pfad: None,
+                datei_base64: Some(
+                    base64::engine::general_purpose::STANDARD.encode(b"<html><script>alert(1)</script></html>")
+                ),
+                original_dateiname: "fake.png".into(),
+                mime_type: Some("image/png".into()),
+            }
+        )
+        .is_err());
     }
 }

@@ -1,9 +1,9 @@
 import type { AbschlussTab } from "../types/domain";
 import { AnlageVView } from "./AnlageVView";
 import { NkAbrechnungView } from "./NkAbrechnungView";
-import { ZaehlerView } from "./ZaehlerView";
+import { ZaehlerView, type ZaehlerViewProps } from "./ZaehlerView";
 
-interface AbschlussViewProps {
+interface AbschlussViewProps extends ZaehlerViewProps {
   activeTab: AbschlussTab;
   onTabChange: (tab: AbschlussTab) => void;
   onOpenBuchung?: (buchungId: number) => void;
@@ -21,11 +21,12 @@ export function AbschlussView({
   onTabChange,
   onOpenBuchung,
   onOpenFinanzierungen,
+  ...zaehlerProps
 }: AbschlussViewProps) {
   return (
     <div className="w-full space-y-5">
       <div className="space-y-4">
-        <div>
+        <div className="min-w-0 min-h-[3.5rem] flex flex-col justify-center">
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
             Abschluss &amp; Steuer
           </h1>
@@ -36,7 +37,7 @@ export function AbschlussView({
         </div>
 
         <div
-          className="flex flex-wrap items-center gap-x-6 gap-y-1 border-b border-[var(--border-hairline)]"
+          className="flex flex-wrap items-end gap-x-6 gap-y-1 border-b border-[var(--border-hairline)] min-h-[2.75rem]"
           role="tablist"
           aria-label="Abschluss und Steuer"
         >
@@ -71,7 +72,7 @@ export function AbschlussView({
       ) : activeTab === "nk" ? (
         <NkAbrechnungView />
       ) : (
-        <ZaehlerView />
+        <ZaehlerView {...zaehlerProps} />
       )}
     </div>
   );

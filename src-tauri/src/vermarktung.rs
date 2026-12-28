@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ExtendedColorType, GenericImageView, ImageFormat};
+use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageFormat, ImageReader};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -17,6 +17,8 @@ use crate::medien::{aufloesen_sicherer_medien_pfad, medium_lesen};
 
 /// Maximale Kantenlänge (Breite oder Höhe) exportierter Inserats-Bilder in Pixeln.
 pub const MAX_INSERAT_BILD_KANTENLAENGE: u32 = 2000;
+/// Maximale Kantenlänge eines Quellbilds vor dem Dekodieren (Schutz gegen Decompression-Bombs).
+pub const MAX_QUELL_BILD_DIMENSION: u32 = 16_384;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InseratExportInput {
@@ -34,14 +36,150 @@ pub struct InseratExportErgebnis {
     pub uebersprungene_medien: usize,
 }
 
+/// Liest den EXIF-Orientation-Tag (`0x0112`, Werte `1..=8`) aus einem JPEG-Bytepuffer.
+/// Fehlt ein gültiger TIFF/EXIF-Header, wird `1` (Standardausrichtung) geliefert.
+fn lese_jpeg_exif_orientation(bytes: &[u8]) -> u16 {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return 1;
+    }
+    let mut pos: usize = 2;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        let Some(len_bytes) = bytes.get(pos..pos + 2) else {
+            break;
+        };
+        let seg_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        let Some(payload) = bytes.get(pos + 2..pos + seg_len) else {
+            break;
+        };
+
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+            let tiff = &payload[6..];
+            if tiff.len() >= 8 {
+                let little_endian = if &tiff[0..4] == b"II\x2A\x00" {
+                    Some(true)
+                } else if &tiff[0..4] == b"MM\x00\x2A" {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(le) = little_endian {
+                    let read_u16 = |buf: &[u8], off: usize| -> Option<u16> {
+                        let b = buf.get(off..off + 2)?;
+                        Some(if le {
+                            u16::from_le_bytes([b[0], b[1]])
+                        } else {
+                            u16::from_be_bytes([b[0], b[1]])
+                        })
+                    };
+                    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+                        let b = buf.get(off..off + 4)?;
+                        Some(if le {
+                            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                        } else {
+                            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                        })
+                    };
+                    if let Some(ifd0_off) = read_u32(tiff, 4).map(|v| v as usize) {
+                        if let Some(anzahl) = read_u16(tiff, ifd0_off).map(|v| (v as usize).min(128))
+                        {
+                            for i in 0..anzahl {
+                                let Some(e_off) = i
+                                    .checked_mul(12)
+                                    .and_then(|m| ifd0_off.checked_add(2)?.checked_add(m))
+                                else {
+                                    break;
+                                };
+                                let (Some(tag), Some(typ), Some(cnt), Some(val)) = (
+                                    read_u16(tiff, e_off),
+                                    read_u16(tiff, e_off + 2),
+                                    read_u32(tiff, e_off + 4),
+                                    read_u16(tiff, e_off + 8),
+                                ) else {
+                                    break;
+                                };
+                                if tag == 0x0112 && typ == 3 && cnt == 1 && (1..=8).contains(&val) {
+                                    return val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += seg_len;
+    }
+    1
+}
+
+fn wende_exif_orientation_an(img: DynamicImage, orientation: u16) -> DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
 fn verarbeite_und_schreibe_bild(
     quell_bytes: &[u8],
     ext: &str,
     ziel_pfad: &Path,
 ) -> AppResult<()> {
-    let img = image::load_from_memory(quell_bytes).map_err(|e| {
+    let reader = ImageReader::new(Cursor::new(quell_bytes))
+        .with_guessed_format()
+        .map_err(|e| {
+            AppError::Validierung(format!("Bildformat konnte nicht erkannt werden: {}", e))
+        })?;
+    let (roh_breite, roh_hoehe) = reader.into_dimensions().map_err(|e| {
+        AppError::Validierung(format!(
+            "Bildabmessungen konnten für den Export nicht gelesen werden: {}",
+            e
+        ))
+    })?;
+    if roh_breite == 0
+        || roh_hoehe == 0
+        || roh_breite > MAX_QUELL_BILD_DIMENSION
+        || roh_hoehe > MAX_QUELL_BILD_DIMENSION
+    {
+        return Err(AppError::Validierung(format!(
+            "Bildabmessungen ({}×{} px) überschreiten das Sicherheitslimit von {}×{} px.",
+            roh_breite, roh_hoehe, MAX_QUELL_BILD_DIMENSION, MAX_QUELL_BILD_DIMENSION
+        )));
+    }
+
+    let dekodiert = image::load_from_memory(quell_bytes).map_err(|e| {
         AppError::Validierung(format!("Bild konnte für den Export nicht dekodiert werden: {}", e))
     })?;
+    let img = if matches!(ext, "jpg" | "jpeg") {
+        wende_exif_orientation_an(dekodiert, lese_jpeg_exif_orientation(quell_bytes))
+    } else {
+        dekodiert
+    };
 
     let (breite, hoehe) = img.dimensions();
     let skaliert = if breite > MAX_INSERAT_BILD_KANTENLAENGE || hoehe > MAX_INSERAT_BILD_KANTENLAENGE
@@ -97,12 +235,58 @@ fn verarbeite_und_schreibe_bild(
     Ok(())
 }
 
-/// Exportiert ein Inserats-Paket (Textdatei + bereinigte/skalierte Medien) in einen Zielordner.
-pub fn inserat_paket_exportieren_db(
+struct VorbereitetesExportMedium {
+    quell_pfad: PathBuf,
+    ext: String,
+    slug: String,
+}
+
+struct VorbereiteterInseratExport {
+    export_ordner: PathBuf,
+    inseratstext: String,
+    medien: Vec<VorbereitetesExportMedium>,
+    uebersprungene_medien: usize,
+}
+
+fn ist_nummerierte_inserat_datei(dateiname: &str) -> bool {
+    let Some((prefix, rest)) = dateiname.split_once('_') else {
+        return false;
+    };
+    if prefix.len() < 2 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some((_, ext)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "pdf"
+    )
+}
+
+fn bereinige_alte_nummerierte_exportdateien(export_ordner: &Path) -> AppResult<()> {
+    if !export_ordner.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(export_ordner)? {
+        let entry = entry?;
+        let pfad = entry.path();
+        if pfad.is_file() {
+            if let Some(name) = pfad.file_name().and_then(|n| n.to_str()) {
+                if ist_nummerierte_inserat_datei(name) {
+                    fs::remove_file(&pfad)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn bereite_inserat_export_vor(
     conn: &Connection,
     datenordner: &Path,
     input: &InseratExportInput,
-) -> AppResult<InseratExportErgebnis> {
+) -> AppResult<VorbereiteterInseratExport> {
     let ziel_basis_str = input.ziel_ordner.trim();
     if ziel_basis_str.is_empty() {
         return Err(AppError::Validierung(
@@ -132,14 +316,9 @@ pub fn inserat_paket_exportieren_db(
     let einheit_slug = normalisiere_ascii_slug(&einheit_bez);
     let ordner_name = format!("{}_{}_Inserat", objekt_slug, einheit_slug);
     let export_ordner = ziel_basis.join(ordner_name);
-    fs::create_dir_all(&export_ordner)?;
 
-    let text_pfad = export_ordner.join("inseratstext.txt");
-    fs::write(&text_pfad, input.inseratstext.as_bytes())?;
-
-    let mut exportierte_medien = Vec::new();
+    let mut medien = Vec::new();
     let mut uebersprungene_medien: usize = 0;
-    let mut laufende_nummer: usize = 0;
     let mut gesehene_ids = HashSet::new();
 
     for &medium_id in &input.medien_ids {
@@ -172,23 +351,53 @@ pub fn inserat_paket_exportieren_db(
         }
 
         let ext = endung_normalisieren(&medium.datei_relativ, &medium.mime_type);
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "pdf") {
+            return Err(AppError::Validierung(format!(
+                "Dateityp '{}' wird beim Inserats-Export nicht unterstützt.",
+                ext
+            )));
+        }
         let slug = if medium.ist_titelbild {
             "titelbild".to_string()
         } else {
             normalisiere_ascii_slug(&medium.titel)
         };
 
-        laufende_nummer += 1;
-        let ziel_dateiname = format!("{:02}_{}.{}", laufende_nummer, slug, ext);
-        let ziel_pfad = export_ordner.join(&ziel_dateiname);
+        medien.push(VorbereitetesExportMedium {
+            quell_pfad,
+            ext,
+            slug,
+        });
+    }
 
-        match ext.as_str() {
+    Ok(VorbereiteterInseratExport {
+        export_ordner,
+        inseratstext: input.inseratstext.clone(),
+        medien,
+        uebersprungene_medien,
+    })
+}
+
+fn fuehre_inserat_export_aus(plan: VorbereiteterInseratExport) -> AppResult<InseratExportErgebnis> {
+    fs::create_dir_all(&plan.export_ordner)?;
+    bereinige_alte_nummerierte_exportdateien(&plan.export_ordner)?;
+
+    let text_pfad = plan.export_ordner.join("inseratstext.txt");
+    fs::write(&text_pfad, plan.inseratstext.as_bytes())?;
+
+    let mut exportierte_medien = Vec::with_capacity(plan.medien.len());
+    for (idx, item) in plan.medien.iter().enumerate() {
+        let laufende_nummer = idx + 1;
+        let ziel_dateiname = format!("{:02}_{}.{}", laufende_nummer, item.slug, item.ext);
+        let ziel_pfad = plan.export_ordner.join(&ziel_dateiname);
+
+        match item.ext.as_str() {
             "jpg" | "jpeg" | "png" | "webp" => {
-                let bytes = fs::read(&quell_pfad)?;
-                verarbeite_und_schreibe_bild(&bytes, &ext, &ziel_pfad)?;
+                let bytes = fs::read(&item.quell_pfad)?;
+                verarbeite_und_schreibe_bild(&bytes, &item.ext, &ziel_pfad)?;
             }
             "pdf" => {
-                fs::copy(&quell_pfad, &ziel_pfad)?;
+                fs::copy(&item.quell_pfad, &ziel_pfad)?;
             }
             andere => {
                 return Err(AppError::Validierung(format!(
@@ -197,25 +406,37 @@ pub fn inserat_paket_exportieren_db(
                 )));
             }
         }
-
         exportierte_medien.push(ziel_pfad.to_string_lossy().to_string());
     }
 
     Ok(InseratExportErgebnis {
-        export_ordner: export_ordner.to_string_lossy().to_string(),
+        export_ordner: plan.export_ordner.to_string_lossy().to_string(),
         text_datei: text_pfad.to_string_lossy().to_string(),
         exportierte_medien,
-        uebersprungene_medien,
+        uebersprungene_medien: plan.uebersprungene_medien,
     })
 }
 
+/// Exportiert ein Inserats-Paket (Textdatei + bereinigte/skalierte Medien) in einen Zielordner.
+pub fn inserat_paket_exportieren_db(
+    conn: &Connection,
+    datenordner: &Path,
+    input: &InseratExportInput,
+) -> AppResult<InseratExportErgebnis> {
+    let plan = bereite_inserat_export_vor(conn, datenordner, input)?;
+    fuehre_inserat_export_aus(plan)
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn inserat_paket_exportieren(
+pub async fn inserat_paket_exportieren(
     state: State<'_, AppState>,
     input: InseratExportInput,
 ) -> AppResult<InseratExportErgebnis> {
     let datenordner = state.datenordner()?;
-    state.with_conn(|conn| inserat_paket_exportieren_db(conn, &datenordner, &input))
+    let plan = state.with_conn(|conn| bereite_inserat_export_vor(conn, &datenordner, &input))?;
+    tauri::async_runtime::spawn_blocking(move || fuehre_inserat_export_aus(plan))
+        .await
+        .map_err(|e| AppError::Intern(format!("Hintergrund-Export fehlgeschlagen: {}", e)))?
 }
 
 #[cfg(test)]
@@ -658,5 +879,102 @@ mod tests {
             },
         );
         assert!(matches!(err_fremd, Err(AppError::Validierung(_))));
+    }
+
+    #[test]
+    fn exif_orientation_hochformat_drehung_und_bereinigung_alter_exportdateien() {
+        let dir = tempdir().unwrap();
+        let bestand_dir = dir.path().join("bestand");
+        let export_ziel = dir.path().join("export");
+        fs::create_dir_all(&export_ziel).unwrap();
+
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(&bestand_dir).unwrap();
+        let (oid, e1, _) = lege_test_objekt_und_einheiten_an(&conn);
+
+        // Gültiger Little-Endian-TIFF-Header mit 1 IFD0-Eintrag: Tag 0x0112 (Orientation) = 6 (90° CW -> 400x200 wird 200x400!)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2A\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff.extend_from_slice(&6u16.to_le_bytes()); // Orientation = 6
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        let jpg_orient6 = erzeuge_test_jpeg_mit_exif(400, 200, &tiff);
+        assert_eq!(lese_jpeg_exif_orientation(&jpg_orient6), 6);
+
+        let m1 = medium_hinzufuegen_db(
+            &mut conn,
+            &bestand_dir,
+            &MediumHinzufuegenInput {
+                objekt_id: Some(oid),
+                einheit_id: Some(e1),
+                vertrag_id: None,
+                darlehen_id: None,
+                kategorie: "foto".into(),
+                titel: Some("Hochformat".into()),
+                fuer_inserat: Some(true),
+                ist_titelbild: Some(false),
+                gueltig_bis: None,
+                quell_pfad: None,
+                datei_base64: Some(base64::engine::general_purpose::STANDARD.encode(&jpg_orient6)),
+                original_dateiname: "hoch.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+            },
+        )
+        .unwrap();
+        let m2 = medium_hinzufuegen_db(
+            &mut conn,
+            &bestand_dir,
+            &MediumHinzufuegenInput {
+                objekt_id: Some(oid),
+                einheit_id: Some(e1),
+                vertrag_id: None,
+                darlehen_id: None,
+                kategorie: "foto".into(),
+                titel: Some("Zweitbild".into()),
+                fuer_inserat: Some(true),
+                ist_titelbild: Some(false),
+                gueltig_bis: None,
+                quell_pfad: None,
+                datei_base64: Some(base64::engine::general_purpose::STANDARD.encode(&jpg_orient6)),
+                original_dateiname: "zweit.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+            },
+        )
+        .unwrap();
+
+        let erg1 = inserat_paket_exportieren_db(
+            &conn,
+            &bestand_dir,
+            &InseratExportInput {
+                einheit_id: e1,
+                ziel_ordner: export_ziel.to_string_lossy().to_string(),
+                inseratstext: "V1".into(),
+                medien_ids: vec![m1.id, m2.id],
+            },
+        )
+        .unwrap();
+        assert_eq!(erg1.exportierte_medien.len(), 2);
+        let gedreht = image::load_from_memory(&fs::read(&erg1.exportierte_medien[0]).unwrap()).unwrap();
+        assert_eq!(gedreht.dimensions(), (200, 400));
+
+        // Re-Export mit nur noch 1 Medium muss verwaiste 02_*.jpg im Exportordner entfernen
+        let erg2 = inserat_paket_exportieren_db(
+            &conn,
+            &bestand_dir,
+            &InseratExportInput {
+                einheit_id: e1,
+                ziel_ordner: export_ziel.to_string_lossy().to_string(),
+                inseratstext: "V2".into(),
+                medien_ids: vec![m1.id],
+            },
+        )
+        .unwrap();
+        assert_eq!(erg2.exportierte_medien.len(), 1);
+        assert!(!Path::new(&erg1.exportierte_medien[1]).exists());
     }
 }

@@ -24,8 +24,9 @@ import type {
   Objekt,
   Vertrag,
 } from "../types/domain";
-import { formatCent, formatDatum, formatIban, getHeuteIso } from "../lib/format";
+import { formatCent, formatDatum, formatIban } from "../lib/format";
 import { KOSTENARTEN_KATALOG } from "../lib/kostenarten";
+import { useAsyncState } from "../hooks/useAsyncState";
 import {
   defaultScope,
   erweitereVorschlaegeFuerScope,
@@ -49,25 +50,68 @@ import {
   einstellungen_laden,
   einstellungen_speichern,
   isTauriRuntime,
-  mietkonditionen_liste,
+  mietkonditionen_nach_vertrag,
   objekte_liste,
   vertraege_liste,
 } from "../lib/tauri";
+import { BookingAssignment } from "./ui/BookingAssignment";
+import { SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { ListCardHeader } from "./ui/ListCardHeader";
 
 interface BankImportViewProps {
   embedded?: boolean;
 }
 
+interface BankImportSnapshot {
+  einstellungen: Einstellungen;
+  objekte: Objekt[];
+  einheiten: Einheit[];
+  vertraege: Vertrag[];
+  umsaetze: BankumsatzMitVorschlag[];
+  konditionenByVertrag: Record<number, Mietkondition[]>;
+}
+
+async function applySuggestion(item: BankumsatzMitVorschlag, index = 0) {
+  const v = item.vorschlaege[index];
+  const u = item.bankumsatz;
+  if (v?.typ === "miete_ist" && v.objekt_id) {
+    await bankumsatz_als_buchung_zuordnen({
+      bankumsatz_id: u.id,
+      buchungsart: "miete_ist",
+      objekt_id: v.objekt_id,
+      einheit_id: v.einheit_id,
+      vertrag_id: v.vertrag_id,
+      kostenart: null,
+      aussteller: v.mietername ?? u.gegenpartei,
+      beschreibung: u.verwendungszweck ?? "Mieteinnahme",
+      leistungszeitraum_von: u.buchungstag,
+      leistungszeitraum_bis: u.buchungstag,
+      lohnanteil_35a_cent: 0,
+    });
+  } else if (v?.typ === "offene_buchung" && v.buchung_id) {
+    await bankumsatz_mit_offener_buchung_abgleichen(u.id, v.buchung_id);
+  } else {
+    throw new Error("Die Zuordnung ist unvollständig. Bitte prüfen Sie diesen Umsatz.");
+  }
+}
+
 export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
-  const [einstellungen, setEinstellungen] = useState<Einstellungen | null>(
-    null,
-  );
-  const [objekte, setObjekte] = useState<Objekt[]>([]);
-  const [einheiten, setEinheiten] = useState<Einheit[]>([]);
-  const [vertraege, setVertraege] = useState<Vertrag[]>([]);
-  const [konditionenByVertrag, setKonditionenByVertrag] = useState<
-    Record<number, Mietkondition[]>
-  >({});
+  const {
+    data: snapshot,
+    error: loadError,
+    hasLoaded,
+    isLoading: loading,
+    showInitialLoading,
+    run: runLoad,
+    setData: setSnapshot,
+  } = useAsyncState<BankImportSnapshot>();
+  const einstellungen = snapshot?.einstellungen ?? null;
+  const objekte = snapshot?.objekte ?? [];
+  const einheiten = snapshot?.einheiten ?? [];
+  const vertraege = snapshot?.vertraege ?? [];
+  const umsaetze = snapshot?.umsaetze ?? [];
+  const konditionenByVertrag = snapshot?.konditionenByVertrag ?? {};
 
   // CSV-Upload & Vorschau
   const [csvPfad, setCsvPfad] = useState<string>("");
@@ -101,7 +145,6 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
   const [statusFilter, setStatusFilter] = useState<BankumsatzStatus | "alle">(
     "offen",
   );
-  const [umsaetze, setUmsaetze] = useState<BankumsatzMitVorschlag[]>([]);
   const [manualOpenId, setManualOpenId] = useState<number | null>(null);
   const [manualArt, setManualArt] = useState<Buchungsart>("ausgabe");
   const [manualObjektId, setManualObjektId] = useState<number>(0);
@@ -112,65 +155,54 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
   >("instandhaltung");
   const [manualBeschreibung, setManualBeschreibung] = useState("");
 
-  const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
   const [savingProfil, setSavingProfil] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [confirmBatch, setConfirmBatch] = useState(false);
+  const [resetTarget, setResetTarget] = useState<BankumsatzMitVorschlag["bankumsatz"] | null>(null);
+  const [previewReady, setPreviewReady] = useState(false);
+  const locked = busyAction || importing || loading;
+  const [actionError, setActionError] = useState<string | null>(null);
+  const error = actionError ?? loadError;
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const loadSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewSeqRef.current += 1;
+    };
+  }, []);
 
   const loadAll = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const [einst, objs, einhs, verts, ums] = await Promise.all([
+    setActionError(null);
+    const result = await runLoad(async () => {
+      const [einst, objs, einhs, verts, ums, kMap] = await Promise.all([
         einstellungen_laden(),
         objekte_liste(),
         einheiten_liste(),
         vertraege_liste(),
-        bankumsaetze_mit_vorschlaegen(
-          statusFilter === "alle" ? null : statusFilter,
-        ),
+        bankumsaetze_mit_vorschlaegen(null),
+        mietkonditionen_nach_vertrag(),
       ]);
-      if (seq !== loadSeqRef.current) return;
 
-      const kondEntries = await Promise.all(
-        verts.map(async (v) => [v.id, await mietkonditionen_liste(v.id)] as const),
-      );
-      if (seq !== loadSeqRef.current) return;
+      return {
+        einstellungen: einst,
+        objekte: objs,
+        einheiten: einhs,
+        vertraege: verts,
+        umsaetze: ums,
+        konditionenByVertrag: kMap,
+      };
+    }, "Bankimport-Daten konnten nicht geladen werden.");
 
-      const kMap: Record<number, Mietkondition[]> = {};
-      for (const [vid, list] of kondEntries) {
-        kMap[vid] = list;
-      }
-
-      setEinstellungen(einst);
-      setObjekte(objs);
-      setEinheiten(einhs);
-      setVertraege(verts);
-      setUmsaetze(ums);
-      setKonditionenByVertrag(kMap);
-
-      if (objs.length > 0) {
-        setManualObjektId((cur) => cur || objs[0].id);
-      }
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Bankimport-Daten konnten nicht geladen werden.",
-      );
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-      }
+    if (result && result.objekte.length > 0) {
+      setManualObjektId((cur) => cur || result.objekte[0].id);
     }
-  }, [statusFilter]);
+  }, [runLoad]);
 
   useEffect(() => {
     void loadAll();
@@ -229,7 +261,8 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       skipOverride?: number,
     ) => {
       const seq = ++previewSeqRef.current;
-      setError(null);
+      setPreviewReady(false);
+      setActionError(null);
       try {
         const res = await csv_vorschau(
           pfad,
@@ -238,13 +271,14 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
           skipOverride ?? ueberspringeZeilen,
           browserText,
         );
-        if (seq !== previewSeqRef.current) return;
+        if (!mountedRef.current || seq !== previewSeqRef.current) return;
         setVorschau(res);
+        setPreviewReady(true);
         setTrennzeichen(res.erkanntes_trennzeichen);
         autoMapColumns(res.spalten);
       } catch (err) {
-        if (seq !== previewSeqRef.current) return;
-        setError(
+        if (!mountedRef.current || seq !== previewSeqRef.current) return;
+        setActionError(
           err instanceof Error
             ? err.message
             : "CSV-Vorschau konnte nicht geladen werden.",
@@ -259,6 +293,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       { name: "CSV-Dateien", extensions: ["csv", "txt"] },
     ]);
     if (!pfad) return;
+    setVorschau(null);
     setCsvPfad(pfad);
     setCsvBrowserInhalt(null);
     setCsvDateiName(pfad.split(/[/\\]/).pop() ?? pfad);
@@ -267,9 +302,12 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
   }
 
   async function handleBrowserFile(file: File) {
-    setError(null);
+    setActionError(null);
     try {
+      const seq = ++previewSeqRef.current;
+      setVorschau(null);
       const buffer = await file.arrayBuffer();
+      if (seq !== previewSeqRef.current || !mountedRef.current) return;
       let text = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
       if (text.includes("\uFFFD")) {
         text = new TextDecoder("windows-1252").decode(buffer);
@@ -280,7 +318,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       setImportErgebnis(null);
       await refreshPreview(file.name, text);
     } catch (err) {
-      setError(
+      setActionError(
         err instanceof Error
           ? err.message
           : "CSV-Datei konnte nicht gelesen werden.",
@@ -299,7 +337,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
         `profil-${Date.now()}`,
       name: profilName.trim() || "Bankprofil",
       trennzeichen: trennzeichen || ";",
-      encoding: encoding === "auto" ? "utf-8" : encoding,
+      encoding: encoding === "auto" ? (vorschau?.erkanntes_encoding ?? "utf-8") : encoding,
       ueberspringe_zeilen: ueberspringeZeilen,
       spalte_buchungstag: spalteDatum,
       spalte_betrag: spalteBetrag,
@@ -311,12 +349,12 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
   async function handleSaveProfil() {
     if (!einstellungen || savingProfil) return;
-    if (!spalteDatum || !spalteBetrag) {
-      setError("Bitte mindestens Buchungstag- und Betrag-Spalte zuordnen.");
+    if (!spalteDatum || !spalteBetrag || spalteDatum === spalteBetrag) {
+      setActionError("Bitte mindestens Buchungstag- und Betrag-Spalte zuordnen.");
       return;
     }
     setSavingProfil(true);
-    setError(null);
+    setActionError(null);
     const profil = buildCurrentProfil();
     const existingIdx = einstellungen.csv_profile.findIndex(
       (p) => p.id === profil.id,
@@ -333,12 +371,14 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
         ...einstellungen,
         csv_profile: nextProfiles,
       });
-      setEinstellungen(updated);
+      setSnapshot((prev) =>
+        prev ? { ...prev, einstellungen: updated } : prev,
+      );
       setSelectedProfilId(profil.id);
       saveProfilScope(profil.id, kontoScope);
       setInfoMsg(`Bankprofil „${profil.name}“ gespeichert.`);
     } catch (err) {
-      setError(
+      setActionError(
         err instanceof Error
           ? err.message
           : "Bankprofil konnte nicht gespeichert werden.",
@@ -349,125 +389,69 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
   }
 
   async function handleImportCsv() {
-    if (!csvPfad || importing) return;
-    if (!spalteDatum || !spalteBetrag) {
-      setError("Bitte Spalten für Buchungstag und Betrag auswählen.");
+    if (!csvPfad || locked || !previewReady) return;
+    if (!spalteDatum || !spalteBetrag || spalteDatum === spalteBetrag) {
+      setActionError("Bitte Spalten für Buchungstag und Betrag auswählen.");
       return;
     }
     setImporting(true);
-    setError(null);
+    setActionError(null);
     setInfoMsg(null);
     setImportAutoStats(null);
+    setImportErgebnis(null);
+    let imported = false;
+    let autoVerbucht = 0;
     try {
       const profil = buildCurrentProfil();
       if (selectedProfilId) {
         saveProfilScope(selectedProfilId, kontoScope);
       }
+      // Nur Umsätze dieses Imports automatisch verbuchen. Bereits offene
+      // Zahlungen können zu einem völlig anderen Bankprofil gehören.
+      const vorher = autoAbgleichAktiv
+        ? new Set((await bankumsaetze_mit_vorschlaegen(null)).map((item) => item.bankumsatz.id))
+        : null;
       const res = await csv_importieren(csvPfad, profil, csvBrowserInhalt);
+      imported = true;
       setImportErgebnis(res);
 
-      const offeneRoh = await bankumsaetze_mit_vorschlaegen("offen");
-      const erweitert = erweitereVorschlaegeFuerScope(
-        offeneRoh,
-        kontoScope,
-        vertraege,
-        einheiten,
-        konditionenByVertrag,
-      );
-
-      let autoVerbucht = 0;
-      if (autoAbgleichAktiv) {
-        for (const item of erweitert) {
-          if (!istSicherFuerAutoAbgleich(item)) continue;
-          const v = item.vorschlaege[0];
-          if (v.typ === "miete_ist" && v.objekt_id) {
-            await bankumsatz_als_buchung_zuordnen({
-              bankumsatz_id: item.bankumsatz.id,
-              buchungsart: "miete_ist",
-              objekt_id: v.objekt_id,
-              einheit_id: v.einheit_id,
-              vertrag_id: v.vertrag_id,
-              kostenart: null,
-              aussteller: v.mietername ?? item.bankumsatz.gegenpartei,
-              beschreibung: item.bankumsatz.verwendungszweck ?? "Mieteinnahme",
-              leistungszeitraum_von: item.bankumsatz.buchungstag,
-              leistungszeitraum_bis: item.bankumsatz.buchungstag,
-              lohnanteil_35a_cent: 0,
-            });
-            autoVerbucht += 1;
-          } else if (v.typ === "offene_buchung" && v.buchung_id) {
-            await bankumsatz_mit_offener_buchung_abgleichen(
-              item.bankumsatz.id,
-              v.buchung_id,
-            );
-            autoVerbucht += 1;
-          }
+      if (vorher && res.neu_importiert > 0) {
+        const neu = (await bankumsaetze_mit_vorschlaegen("offen"))
+          .filter((item) => !vorher.has(item.bankumsatz.id));
+        if (neu.length !== res.neu_importiert) {
+          throw new Error("Die Liste hat sich geändert. Bitte ordnen Sie die neuen Umsätze einzeln zu.");
+        }
+        const items = erweitereVorschlaegeFuerScope(neu, kontoScope, vertraege, einheiten, konditionenByVertrag);
+        for (const item of items.filter(istSicherFuerAutoAbgleich)) {
+          await applySuggestion(item);
+          autoVerbucht++;
         }
       }
-
-      setImportAutoStats({
-        autoVerbucht,
-        nochOffen: Math.max(0, erweitert.length - autoVerbucht),
-      });
+      setImportAutoStats({ autoVerbucht, nochOffen: res.neu_importiert - autoVerbucht });
       await loadAll();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "CSV-Import ist fehlgeschlagen.",
-      );
+      if (imported) await loadAll();
+      const reason = err instanceof Error ? err.message : "Bitte überprüfen Sie die Datei.";
+      setActionError(imported
+        ? `CSV importiert. Nach ${autoVerbucht} Zuordnungen wurde der Abgleich gestoppt. ${reason}`
+        : `CSV-Import fehlgeschlagen. ${reason}`);
     } finally {
       setImporting(false);
     }
   }
 
-  async function acceptMieteVorschlag(
-    item: BankumsatzMitVorschlag,
-    vIdx: number,
-  ) {
-    const v = item.vorschlaege[vIdx];
-    if (!v || !v.objekt_id || busyAction) return;
+  async function runAction(action: () => Promise<unknown>) {
+    if (locked) return;
     setBusyAction(true);
-    setError(null);
+    setActionError(null);
+    setInfoMsg(null);
     try {
-      await bankumsatz_als_buchung_zuordnen({
-        bankumsatz_id: item.bankumsatz.id,
-        buchungsart: "miete_ist",
-        objekt_id: v.objekt_id,
-        einheit_id: v.einheit_id,
-        vertrag_id: v.vertrag_id,
-        kostenart: null,
-        aussteller: v.mietername ?? item.bankumsatz.gegenpartei,
-        beschreibung: item.bankumsatz.verwendungszweck ?? "Mieteinnahme",
-        leistungszeitraum_von: item.bankumsatz.buchungstag,
-        leistungszeitraum_bis: item.bankumsatz.buchungstag,
-        lohnanteil_35a_cent: 0,
-      });
+      await action();
       await loadAll();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Miete konnte nicht verbucht werden.",
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function acceptOffeneBuchung(bankumsatzId: number, buchungId: number) {
-    if (busyAction) return;
-    setBusyAction(true);
-    setError(null);
-    try {
-      await bankumsatz_mit_offener_buchung_abgleichen(bankumsatzId, buchungId);
+      // Bei einem Teilfehler bereits verbuchte Umsätze aus der offenen Liste nehmen.
       await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Offene Rechnung konnte nicht abgeglichen werden.",
-      );
+      setActionError(err instanceof Error ? err.message : "Die Zuordnung konnte nicht gespeichert werden.");
     } finally {
       setBusyAction(false);
     }
@@ -476,71 +460,34 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
   const angezeigteUmsaetze = useMemo(
     () =>
       erweitereVorschlaegeFuerScope(
-        umsaetze,
+        statusFilter === "alle" ? umsaetze : umsaetze.filter((item) => item.bankumsatz.status === statusFilter),
         kontoScope,
         vertraege,
         einheiten,
         konditionenByVertrag,
       ),
-    [umsaetze, kontoScope, vertraege, einheiten, konditionenByVertrag],
+    [umsaetze, statusFilter, kontoScope, vertraege, einheiten, konditionenByVertrag],
   );
 
-  const eindeutigeVorschlaege = angezeigteUmsaetze.filter(
-    (item) =>
-      item.bankumsatz.status === "offen" && item.vorschlaege.length === 1,
-  );
+  const eindeutigeVorschlaege = angezeigteUmsaetze.filter(istSicherFuerAutoAbgleich);
 
   async function acceptAlleEindeutigen() {
-    if (eindeutigeVorschlaege.length === 0 || busyAction) return;
-    setBusyAction(true);
-    setError(null);
-    setInfoMsg(null);
-    try {
+    await runAction(async () => {
       let count = 0;
-      for (const item of eindeutigeVorschlaege) {
-        const v = item.vorschlaege[0];
-        if (!v) continue;
-        if (v.typ === "miete_ist" && v.objekt_id) {
-          await bankumsatz_als_buchung_zuordnen({
-            bankumsatz_id: item.bankumsatz.id,
-            buchungsart: "miete_ist",
-            objekt_id: v.objekt_id,
-            einheit_id: v.einheit_id,
-            vertrag_id: v.vertrag_id,
-            kostenart: null,
-            aussteller: v.mietername ?? item.bankumsatz.gegenpartei,
-            beschreibung: item.bankumsatz.verwendungszweck ?? "Mieteinnahme",
-            leistungszeitraum_von: item.bankumsatz.buchungstag,
-            leistungszeitraum_bis: item.bankumsatz.buchungstag,
-            lohnanteil_35a_cent: 0,
-          });
-          count += 1;
-        } else if (v.typ === "offene_buchung" && v.buchung_id) {
-          await bankumsatz_mit_offener_buchung_abgleichen(
-            item.bankumsatz.id,
-            v.buchung_id,
-          );
-          count += 1;
+      try {
+        for (const item of eindeutigeVorschlaege) {
+          await applySuggestion(item);
+          count++;
         }
+      } finally {
+        setInfoMsg(`${count} von ${eindeutigeVorschlaege.length} Umsätzen zugeordnet.`);
       }
-      setInfoMsg(
-        `${count} eindeutige Bankumsätze automatisch zugeordnet.`,
-      );
-      await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Sammelübernahme konnte nicht abgeschlossen werden.",
-      );
-    } finally {
-      setBusyAction(false);
-    }
+    });
+    setConfirmBatch(false);
   }
 
   function openManualZuordnung(item: BankumsatzMitVorschlag) {
     const u = item.bankumsatz;
-    const heute = getHeuteIso();
     setManualOpenId(u.id);
     setManualArt(u.betrag_cent >= 0 ? "miete_ist" : "ausgabe");
     const defaultObj =
@@ -553,8 +500,8 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       ? vertraege.find(
           (v) =>
             v.einheit_id === defaultEinh &&
-            v.vertragsbeginn <= heute &&
-            (!v.vertragsende || v.vertragsende >= heute),
+            v.vertragsbeginn <= u.buchungstag &&
+            (!v.vertragsende || v.vertragsende >= u.buchungstag),
         )
       : undefined;
     setManualObjektId(defaultObj);
@@ -570,12 +517,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
     e.preventDefault();
     if (busyAction) return;
     if (!manualObjektId) {
-      setError("Bitte ein Objekt für die Zuordnung auswählen.");
+      setActionError("Bitte ein Objekt für die Zuordnung auswählen.");
       return;
     }
-    setBusyAction(true);
-    setError(null);
-    try {
+    await runAction(async () => {
       const u = umsaetze.find((x) => x.bankumsatz.id === bankumsatzId)?.bankumsatz;
       await bankumsatz_als_buchung_zuordnen({
         bankumsatz_id: bankumsatzId,
@@ -594,52 +539,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
         lohnanteil_35a_cent: 0,
       });
       setManualOpenId(null);
-      await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Zuordnung konnte nicht gespeichert werden.",
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function handleIgnorieren(bankumsatzId: number) {
-    if (busyAction) return;
-    setBusyAction(true);
-    setError(null);
-    try {
-      await bankumsatz_ignorieren(bankumsatzId);
-      await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Bankumsatz konnte nicht ignoriert werden.",
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function handleStatusZuruecksetzen(bankumsatzId: number) {
-    if (busyAction) return;
-    setBusyAction(true);
-    setError(null);
-    try {
-      await bankumsatz_status_zuruecksetzen(bankumsatzId);
-      await loadAll();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Status konnte nicht zurückgesetzt werden.",
-      );
-    } finally {
-      setBusyAction(false);
-    }
+    });
   }
 
   return (
@@ -656,20 +556,20 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       )}
 
       {error && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
           {error}
         </div>
       )}
 
       {infoMsg && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 dark:border-emerald-900/70 dark:bg-emerald-950/50 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200">
+        <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 dark:border-emerald-900/70 dark:bg-emerald-950/50 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200">
           {infoMsg}
         </div>
       )}
 
       {/* Bereich 1: CSV-Import & Spaltenzuordnung */}
       <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.25rem]">
           <h2 className="section-heading">
             1. Bank-CSV einlesen
           </h2>
@@ -678,6 +578,8 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[var(--text-muted)]">Gespeichertes Bankprofil:</span>
               <select
+                aria-label="Gespeichertes Bankprofil"
+                disabled={importing}
                 value={selectedProfilId}
                 onChange={(e) => {
                   const p = einstellungen.csv_profile.find(
@@ -709,7 +611,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
           )}
         </div>
 
-        <div className="surface-panel divide-y divide-[var(--border-hairline)] overflow-hidden">
+        <fieldset disabled={importing} className="surface-panel min-w-0 divide-y divide-[var(--border-hairline)] overflow-hidden">
           {/* Datei-Auswahl / Dropzone */}
           <div
             onDragOver={(e) => {
@@ -721,82 +623,86 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
               e.preventDefault();
               setDragOver(false);
               const file = e.dataTransfer.files?.[0];
-              if (file && !isTauriRuntime()) {
+              if (!importing && file && !isTauriRuntime()) {
                 void handleBrowserFile(file);
               }
             }}
-            className={`p-5 flex flex-wrap items-center justify-between gap-4 transition-colors ${
+            className={`p-5 transition-colors ${
               dragOver ? "bg-[var(--accent-soft)]" : ""
             }`}
           >
-            <div className="space-y-1">
-              <div className="text-sm font-medium text-[var(--text-primary)]">
-                {csvDateiName
-                  ? `Gewählte Datei: ${csvDateiName}`
-                  : "Bank-CSV-Datei wählen (UTF-8 oder Windows-1252)"}
-              </div>
-              <p className="text-xs text-[var(--text-muted)]">
-                Sichere Duplikaterkennung auch bei zwei identischen Zahlungen am selben Tag.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {isTauriRuntime() ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSelectTauriCsv()}
-                  className="btn-primary"
-                >
-                  <FolderOpen className="h-4 w-4" />
-                  CSV-Datei wählen
-                </button>
-              ) : (
-                <>
-                  <label className="btn-primary cursor-pointer">
-                    <Upload className="h-4 w-4" />
-                    CSV-Datei wählen
-                    <input
-                      type="file"
-                      accept=".csv,.txt"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) void handleBrowserFile(file);
-                        e.target.value = "";
-                      }}
-                    />
-                  </label>
+            <ListCardHeader
+              stackBelow="lg"
+              className="items-center"
+              actions={
+                isTauriRuntime() ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      const demoCsv =
-                        "Buchungstag;Beguenstigter/Zahlungspflichtiger;Kontonummer/IBAN;Verwendungszweck;Betrag\n" +
-                        "02.04.2026;Hannah Weber;DE44500105175407324931;Miete April 2026;1.090,00\n" +
-                        "03.04.2026;Bezirksschornsteinfeger K. Meier;DE12500105170648489890;Kehrgebuehr 2026-118;-118,50\n";
-                      setCsvPfad("demo-bankauszug.csv");
-                      setCsvBrowserInhalt(demoCsv);
-                      setCsvDateiName("demo-bankauszug.csv");
-                      setImportErgebnis(null);
-                      setImportAutoStats(null);
-                      void refreshPreview("demo-bankauszug.csv", demoCsv);
-                    }}
-                    className="btn-secondary"
+                    onClick={() => void handleSelectTauriCsv()}
+                    className={vorschau ? "btn-secondary" : "btn-primary"}
                   >
-                    Beispiel-CSV laden
+                    <FolderOpen className="h-4 w-4" />
+                    CSV-Datei wählen
                   </button>
-                </>
-              )}
-            </div>
+                ) : (
+                  <>
+                    <label className={`cursor-pointer focus-within:ring-2 focus-within:ring-[var(--accent-ring)] ${vorschau ? "btn-secondary" : "btn-primary"}`}>
+                      <Upload className="h-4 w-4" />
+                      CSV-Datei wählen
+                      <input
+                        type="file"
+                        accept=".csv,.txt"
+                        className="sr-only"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void handleBrowserFile(file);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const demoCsv =
+                          "Buchungstag;Beguenstigter/Zahlungspflichtiger;Kontonummer/IBAN;Verwendungszweck;Betrag\n" +
+                          "02.04.2026;Hannah Weber;DE44500105175407324931;Miete April 2026;1.090,00\n" +
+                          "03.04.2026;Bezirksschornsteinfeger K. Meier;DE12500105170648489890;Kehrgebuehr 2026-118;-118,50\n";
+                        setCsvPfad("demo-bankauszug.csv");
+                        setCsvBrowserInhalt(demoCsv);
+                        setCsvDateiName("demo-bankauszug.csv");
+                        setImportErgebnis(null);
+                        setImportAutoStats(null);
+                        void refreshPreview("demo-bankauszug.csv", demoCsv);
+                      }}
+                      className="btn-secondary"
+                    >
+                      Beispiel-CSV laden
+                    </button>
+                  </>
+                )
+              }
+            >
+              <div className="space-y-1">
+                <div className="text-sm font-medium text-[var(--text-primary)]">
+                  {csvDateiName
+                    ? `Gewählte Datei: ${csvDateiName}`
+                    : "Bank-CSV-Datei wählen (UTF-8 oder Windows-1252)"}
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  {vorschau ? "Prüfen Sie Datum und Betrag in der Vorschau, bevor Sie importieren." : "Zuerst sehen Sie eine Vorschau. Erst beim Import werden Umsätze gespeichert."}
+                </p>
+              </div>
+            </ListCardHeader>
           </div>
 
           {/* Kontozuordnung & Hintergrund-Abgleich */}
           <div className="p-5 space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+              <label htmlFor="BankImportView-kontoScope" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                 Kontozuordnung dieser CSV / dieses Profils
               </label>
-              <select
+              <select id="BankImportView-kontoScope"
                 value={kontoScope.typ}
                 onChange={(e) => {
                   const typ = e.target.value as BankKontoScope["typ"];
@@ -832,10 +738,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
             {kontoScope.typ !== "alle" && (
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BankImportView-kontoObjekt" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Objekt
                 </label>
-                <select
+                <select id="BankImportView-kontoObjekt"
                   value={kontoScope.objektId}
                   onChange={(e) => {
                     const nextObjId = Number(e.target.value);
@@ -864,10 +770,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
             {kontoScope.typ === "einheit" && (
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BankImportView-kontoEinheit" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Einheit
                 </label>
-                <select
+                <select id="BankImportView-kontoEinheit"
                   value={kontoScope.einheitId}
                   onChange={(e) =>
                     setKontoScope({
@@ -890,22 +796,15 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             )}
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={autoAbgleichAktiv}
-              onChange={(e) => {
-                const next = e.target.checked;
-                setAutoAbgleichAktiv(next);
-                saveAutoAbgleichAktiv(next);
-              }}
-              className="h-4 w-4 rounded border-[var(--border-strong)] accent-[var(--accent)]"
-            />
-            <span>
-              Eindeutige Mieten &amp; offene Rechnungen beim Import automatisch
-              im Hintergrund verbuchen
-            </span>
-          </label>
+          <ToggleSwitch
+            checked={autoAbgleichAktiv}
+            onChange={(next) => {
+              setAutoAbgleichAktiv(next);
+              saveAutoAbgleichAktiv(next);
+            }}
+            label="Neue Umsätze beim Import automatisch zuordnen"
+            description="Bei einem passenden Vorschlag wird die Miete gebucht oder die Rechnung als bezahlt markiert. Ausgeschaltet können Sie jeden Vorschlag selbst prüfen."
+          />
         </div>
 
         {/* Vorschau & Spaltenzuordnung */}
@@ -913,10 +812,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
           <div className="space-y-4 p-5">
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BankImportView-trennzeichen" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Trennzeichen
                 </label>
-                <select
+                <select id="BankImportView-trennzeichen"
                   value={trennzeichen}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -931,10 +830,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BankImportView-encoding" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Zeichensatz (Encoding)
                 </label>
-                <select
+                <select id="BankImportView-encoding"
                   value={encoding}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -954,10 +853,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                <label htmlFor="BankImportView-ueberspringeZeilen" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Kopfzeilen überspringen
                 </label>
-                <input
+                <input id="BankImportView-ueberspringeZeilen"
                   type="number"
                   min={0}
                   max={30}
@@ -986,94 +885,29 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
               </div>
             </div>
 
-            {/* Spaltenzuordnung */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                  Buchungstag *
+              {([
+                ["Buchungstag *", spalteDatum, setSpalteDatum],
+                ["Betrag *", spalteBetrag, setSpalteBetrag],
+                ["Gegenpartei", spalteGegenpartei, setSpalteGegenpartei],
+                ["IBAN", spalteIban, setSpalteIban],
+                ["Verwendungszweck", spalteZweck, setSpalteZweck],
+              ] as const).map(([label, value, setValue]) => (
+                <label key={label} className="block min-w-0 text-xs font-semibold text-[var(--text-secondary)]">
+                  {label}
+                  <select value={value} onChange={(e) => setValue(e.target.value)}
+                    className="input-field mt-1 font-normal">
+                    <option value="">{label.endsWith("*") ? "Spalte wählen" : "Optional"}</option>
+                    {vorschau.spalten.map((s, index) => <option key={index} value={s}>{s}</option>)}
+                  </select>
                 </label>
-                <select
-                  value={spalteDatum}
-                  onChange={(e) => setSpalteDatum(e.target.value)}
-                  className="input-field"
-                >
-                  <option value="">— wählen —</option>
-                  {vorschau.spalten.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                  Betrag *
-                </label>
-                <select
-                  value={spalteBetrag}
-                  onChange={(e) => setSpalteBetrag(e.target.value)}
-                  className="input-field"
-                >
-                  <option value="">— wählen —</option>
-                  {vorschau.spalten.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                  Gegenpartei
-                </label>
-                <select
-                  value={spalteGegenpartei}
-                  onChange={(e) => setSpalteGegenpartei(e.target.value)}
-                  className="input-field"
-                >
-                  <option value="">— optional —</option>
-                  {vorschau.spalten.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                  IBAN
-                </label>
-                <select
-                  value={spalteIban}
-                  onChange={(e) => setSpalteIban(e.target.value)}
-                  className="input-field"
-                >
-                  <option value="">— optional —</option>
-                  {vorschau.spalten.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                  Verwendungszweck
-                </label>
-                <select
-                  value={spalteZweck}
-                  onChange={(e) => setSpalteZweck(e.target.value)}
-                  className="input-field"
-                >
-                  <option value="">— optional —</option>
-                  {vorschau.spalten.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              ))}
             </div>
+            {(!spalteDatum || !spalteBetrag || spalteDatum === spalteBetrag) && (
+              <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+                Wählen Sie für Buchungstag und Betrag zwei verschiedene Spalten aus.
+              </p>
+            )}
 
             {/* Beispielzeilen-Vorschau */}
             {vorschau.beispielzeilen.length > 0 && (
@@ -1110,10 +944,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             <div className="flex flex-wrap items-end justify-between gap-3 pt-2">
               <div className="flex flex-wrap items-end gap-2">
                 <div>
-                  <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                  <label htmlFor="BankImportView-profilName" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                     Profilname
                   </label>
-                  <input
+                  <input id="BankImportView-profilName"
                     type="text"
                     value={profilName}
                     onChange={(e) => setProfilName(e.target.value)}
@@ -1123,7 +957,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                 <button
                   type="button"
                   onClick={() => void handleSaveProfil()}
-                  disabled={savingProfil}
+                  disabled={savingProfil || !previewReady}
                   className="btn-secondary"
                 >
                   <Save className="h-4 w-4" />
@@ -1134,7 +968,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
               <button
                 type="button"
                 onClick={() => void handleImportCsv()}
-                disabled={importing || !spalteDatum || !spalteBetrag}
+                disabled={locked || !previewReady || !spalteDatum || !spalteBetrag || spalteDatum === spalteBetrag}
                 className="btn-primary"
               >
                 <Upload className="h-4 w-4" />
@@ -1176,63 +1010,60 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
             )}
           </div>
         )}
-        </div>
+        </fieldset>
       </section>
 
       {/* Bereich 2: Abgleich importierter Bankumsätze */}
       <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.5rem]">
           <div>
-            <h2 className="section-heading">
-              2. Bankumsätze abgleichen ({angezeigteUmsaetze.length})
+            <h2 className="section-heading tabular-nums">
+              2. Bankumsätze abgleichen
+              {hasLoaded ? ` (${angezeigteUmsaetze.length})` : ""}
             </h2>
             <p className="text-xs text-[var(--text-muted)]">
-              Automatische Vorschläge nach Konto-Zuordnung, Mieter-IBAN, Name, Warmmiete und offenen Rechnungen.
+              Prüfen Sie die Vorschläge. Passt keiner, wählen Sie „Manuell zuordnen“.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
-            {statusFilter === "offen" && eindeutigeVorschlaege.length >= 1 && (
+            {hasLoaded && statusFilter === "offen" && eindeutigeVorschlaege.length > 1 && (
               <button
                 type="button"
-                onClick={() => void acceptAlleEindeutigen()}
-                disabled={busyAction}
-                className="btn-primary px-3 py-1.5 text-xs"
+                onClick={() => setConfirmBatch(true)}
+                disabled={locked}
+                className="btn-secondary px-3 py-1.5 text-xs"
               >
                 <Check className="h-3.5 w-3.5" />
-                Alle {eindeutigeVorschlaege.length} eindeutigen Vorschläge übernehmen
+                {eindeutigeVorschlaege.length} Vorschläge übernehmen
               </button>
             )}
-            <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
-              {(["offen", "zugeordnet", "ignoriert", "alle"] as const).map(
-                (st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatusFilter(st)}
-                    className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
-                      statusFilter === st
-                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {st}
-                  </button>
-                ),
-              )}
-            </div>
+            <SegmentedControl ariaLabel="Bankumsätze filtern" size="sm"
+              options={[
+                { value: "offen", label: "Offen" },
+                { value: "zugeordnet", label: "Zugeordnet" },
+                { value: "ignoriert", label: "Ignoriert" },
+                { value: "alle", label: "Alle" },
+              ]} value={statusFilter} onChange={setStatusFilter} />
           </div>
         </div>
 
         <div className="surface-panel overflow-hidden">
 
-        {loading ? (
-          <div className="p-8 text-center text-sm text-[var(--text-muted)]">
-            Bankumsätze werden geladen …
+        {!hasLoaded ? (
+          <div
+            className="p-10 text-center text-sm text-[var(--text-muted)]"
+            aria-busy={loading}
+          >
+            {showInitialLoading ? "Bankumsätze werden geladen …" : "\u00A0"}
           </div>
         ) : angezeigteUmsaetze.length === 0 ? (
           <div className="p-10 text-center text-sm text-[var(--text-muted)]">
-            Keine Bankumsätze in diesem Status vorhanden.
+            {umsaetze.length === 0
+              ? "Wählen Sie oben den Kontoauszug Ihrer Bank als CSV-Datei aus."
+              : statusFilter === "offen"
+                ? "Alle Umsätze sind bearbeitet. Unter „Alle“ sehen Sie den vollständigen Verlauf."
+                : "Für diese Auswahl gibt es keine Umsätze."}
           </div>
         ) : (
           <div className="divide-y divide-[var(--border-hairline)]">
@@ -1241,8 +1072,19 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
               const isManualOpen = manualOpenId === u.id;
               return (
                 <div key={u.id} className="p-5 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="space-y-1 min-w-0">
+                  <ListCardHeader
+                    stackBelow="md"
+                    actions={
+                      <div
+                        className={`text-lg font-bold tabular-nums whitespace-nowrap ${
+                          u.betrag_cent >= 0 ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {formatCent(u.betrag_cent)}
+                      </div>
+                    }
+                  >
+                    <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs font-semibold text-[var(--text-muted)] tabular-nums">
                           {formatDatum(u.buchungstag)}
@@ -1271,15 +1113,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                         {u.verwendungszweck ?? "Kein Verwendungszweck"}
                       </p>
                     </div>
-
-                    <div
-                      className={`text-lg font-bold tabular-nums whitespace-nowrap ${
-                        u.betrag_cent >= 0 ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {formatCent(u.betrag_cent)}
-                    </div>
-                  </div>
+                  </ListCardHeader>
 
                   {/* Automatische Vorschläge */}
                   {u.status === "offen" && item.vorschlaege.length > 0 && (
@@ -1287,45 +1121,49 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                       {item.vorschlaege.map((v, vIdx) => (
                         <div
                           key={vIdx}
-                          className="rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                          className="rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-3.5 py-2.5"
                         >
-                          <div className="flex items-start gap-2 text-xs text-[var(--text-primary)]">
-                            <Sparkles className="h-4 w-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
-                            <div>
-                              <div className="font-semibold">{v.grund}</div>
-                              <div className="text-[var(--accent-text)]">
-                                {v.typ === "miete_ist"
-                                  ? `Mietvertrag: ${v.mietername ?? "Mieter"}`
-                                  : `Offene Rechnung: ${v.aussteller ?? "Aussteller"} · ${
-                                      v.verwendungszweck ?? ""
-                                    }`}
+                          <ListCardHeader
+                            stackBelow="lg"
+                            className="items-center"
+                            actions={
+                              v.typ === "miete_ist" ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void runAction(() => applySuggestion(item, vIdx))}
+                                  disabled={locked}
+                                  className="btn-ghost text-xs px-3 py-1.5"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                  Als Miete (Ist) verbuchen
+                                </button>
+                              ) : v.buchung_id !== null ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void runAction(() => applySuggestion(item, vIdx))}
+                                  disabled={locked}
+                                  className="btn-ghost text-xs px-3 py-1.5"
+                                >
+                                  <Link2 className="h-3.5 w-3.5" />
+                                  Rechnung auf bezahlt setzen
+                                </button>
+                              ) : undefined
+                            }
+                          >
+                            <div className="flex items-start gap-2 text-xs text-[var(--text-primary)]">
+                              <Sparkles className="h-4 w-4 text-[var(--accent-text)] shrink-0 mt-0.5" />
+                              <div>
+                                <div className="font-semibold">{v.grund}</div>
+                                <div className="text-[var(--accent-text)]">
+                                  {v.typ === "miete_ist"
+                                    ? `Mietvertrag: ${v.mietername ?? "Mieter"}`
+                                    : `Offene Rechnung: ${v.aussteller ?? "Aussteller"} · ${
+                                        v.verwendungszweck ?? ""
+                                      }`}
+                                </div>
                               </div>
                             </div>
-                          </div>
-
-                          {v.typ === "miete_ist" ? (
-                            <button
-                              type="button"
-                              onClick={() => void acceptMieteVorschlag(item, vIdx)}
-                              disabled={busyAction}
-                              className="btn-primary text-xs px-3 py-1.5"
-                            >
-                              <Check className="h-3.5 w-3.5" />
-                              Als Miete (Ist) verbuchen
-                            </button>
-                          ) : v.buchung_id !== null ? (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void acceptOffeneBuchung(u.id, v.buchung_id!)
-                              }
-                              disabled={busyAction}
-                              className="btn-primary text-xs px-3 py-1.5"
-                            >
-                              <Link2 className="h-3.5 w-3.5" />
-                              Rechnung auf bezahlt setzen
-                            </button>
-                          ) : null}
+                          </ListCardHeader>
                         </div>
                       ))}
                     </div>
@@ -1342,15 +1180,15 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                               ? setManualOpenId(null)
                               : openManualZuordnung(item)
                           }
-                          disabled={busyAction}
+                          disabled={locked}
                           className="btn-secondary text-xs px-3 py-1.5"
                         >
                           Manuell zuordnen
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleIgnorieren(u.id)}
-                          disabled={busyAction}
+                          onClick={() => void runAction(() => bankumsatz_ignorieren(u.id))}
+                          disabled={locked}
                           className="btn-secondary text-xs px-3 py-1.5 text-[var(--text-secondary)]"
                         >
                           <Ban className="h-3.5 w-3.5" />
@@ -1362,12 +1200,15 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                     {u.status !== "offen" && (
                       <button
                         type="button"
-                        onClick={() => void handleStatusZuruecksetzen(u.id)}
-                        disabled={busyAction}
-                        className="btn-secondary text-xs px-3 py-1.5"
+                        onClick={() => {
+                          if (u.status === "zugeordnet") setResetTarget(u);
+                          else void runAction(() => bankumsatz_status_zuruecksetzen(u.id));
+                        }}
+                        disabled={locked}
+                        className={u.status === "zugeordnet" ? "btn-destructive-outline text-xs" : "btn-secondary text-xs"}
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        Auf offen zurücksetzen
+                        {u.status === "zugeordnet" ? "Zuordnung aufheben" : "Wieder öffnen"}
                       </button>
                     )}
                   </div>
@@ -1380,14 +1221,16 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                     >
                       <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                         <div>
-                          <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                          <label htmlFor="BankImportView-manualArt" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                             Buchungsart
                           </label>
-                          <select
+                          <select id="BankImportView-manualArt"
                             value={manualArt}
-                            onChange={(e) =>
-                              setManualArt(e.target.value as Buchungsart)
-                            }
+                            onChange={(e) => {
+                              const art = e.target.value as Buchungsart;
+                              setManualArt(art);
+                              if (art === "ausgabe" || art === "gutschrift") setManualVertragId(null);
+                            }}
                             className="input-field"
                           >
                             <option value="miete_ist">Miete Ist</option>
@@ -1400,85 +1243,20 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                           </select>
                         </div>
 
-                        <div>
-                          <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                            Objekt *
-                          </label>
-                          <select
-                            value={manualObjektId}
-                            onChange={(e) => {
-                              setManualObjektId(Number(e.target.value));
-                              setManualEinheitId(null);
-                            }}
-                            className="input-field"
-                          >
-                            {objekte.map((o) => (
-                              <option key={o.id} value={o.id}>
-                                {o.bezeichnung}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                            Einheit (optional)
-                          </label>
-                          <select
-                            value={manualEinheitId ?? ""}
-                            onChange={(e) =>
-                              setManualEinheitId(
-                                e.target.value ? Number(e.target.value) : null,
-                              )
-                            }
-                            className="input-field"
-                          >
-                            <option value="">Gesamtobjekt</option>
-                            {einheiten
-                              .filter((e) => e.objekt_id === manualObjektId)
-                              .map((einh) => (
-                                <option key={einh.id} value={einh.id}>
-                                  {einh.bezeichnung}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
-
-                        {(manualArt === "miete_ist" ||
-                          manualArt === "kaution" ||
-                          manualArt === "nk_abrechnung_vorjahr") && (
-                          <div>
-                            <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                              Vertrag
-                            </label>
-                            <select
-                              value={manualVertragId ?? ""}
-                              onChange={(e) =>
-                                setManualVertragId(
-                                  e.target.value
-                                    ? Number(e.target.value)
-                                    : null,
-                                )
-                              }
-                              className="input-field"
-                            >
-                              <option value="">— Vertrag wählen —</option>
-                              {vertraege.map((v) => (
-                                <option key={v.id} value={v.id}>
-                                  {v.mietername}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
+                        <BookingAssignment
+                          objekte={objekte} einheiten={einheiten} vertraege={vertraege}
+                          objektId={manualObjektId} einheitId={manualEinheitId} vertragId={manualVertragId}
+                          onObjekt={setManualObjektId} onEinheit={setManualEinheitId} onVertrag={setManualVertragId}
+                          showVertrag={manualArt !== "ausgabe" && manualArt !== "gutschrift"}
+                        />
 
                         {(manualArt === "ausgabe" ||
                           manualArt === "gutschrift") && (
                           <div>
-                            <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                            <label htmlFor="BankImportView-manualKostenart" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                               Kostenart
                             </label>
-                            <select
+                            <select id="BankImportView-manualKostenart"
                               value={manualKostenart}
                               onChange={(e) =>
                                 setManualKostenart(
@@ -1500,10 +1278,10 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
 
                       <div className="flex flex-wrap items-end gap-3">
                         <div className="flex-1 min-w-[12.5rem]">
-                          <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                          <label htmlFor="BankImportView-manualBeschreibung" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                             Beschreibung
                           </label>
-                          <input
+                          <input id="BankImportView-manualBeschreibung"
                             type="text"
                             value={manualBeschreibung}
                             onChange={(e) =>
@@ -1515,15 +1293,15 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                         <button
                           type="button"
                           onClick={() => setManualOpenId(null)}
-                          disabled={busyAction}
+                          disabled={locked}
                           className="btn-secondary"
                         >
                           Abbrechen
                         </button>
                         <button
                           type="submit"
-                          disabled={busyAction}
-                          className="btn-primary"
+                          disabled={locked}
+                          className="btn-secondary"
                         >
                           {busyAction ? "Speichert …" : "Als Buchung speichern"}
                         </button>
@@ -1537,6 +1315,30 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
         )}
         </div>
       </section>
+      <ConfirmDialog
+        open={resetTarget !== null}
+        title="Zuordnung aufheben?"
+        message={resetTarget
+          ? `Umsatz über ${formatCent(resetTarget.betrag_cent)} vom ${formatDatum(resetTarget.buchungstag)}. Verknüpfte Buchungen ohne Beleg werden gelöscht. Rechnungen mit Beleg werden wieder als offen angezeigt.`
+          : ""}
+        confirmLabel="Zuordnung aufheben"
+        busy={busyAction}
+        onCancel={() => setResetTarget(null)}
+        onConfirm={async () => {
+          if (resetTarget) await runAction(() => bankumsatz_status_zuruecksetzen(resetTarget.id));
+          setResetTarget(null);
+        }}
+      />
+      <ConfirmDialog
+        open={confirmBatch}
+        title="Vorschläge übernehmen?"
+        message={`Anzahl der Zuordnungen: ${eindeutigeVorschlaege.length}. Enhed bucht die vorgeschlagenen Mieten und markiert passende Rechnungen als bezahlt. Prüfen Sie die Vorschläge vor der Bestätigung.`}
+        confirmLabel="Jetzt zuordnen"
+        destructive={false}
+        busy={busyAction}
+        onCancel={() => setConfirmBatch(false)}
+        onConfirm={() => void acceptAlleEindeutigen()}
+      />
     </div>
   );
 }
