@@ -111,6 +111,7 @@ pub fn run() {
             commands_core::einheit_loeschen,
             commands_core::flaechen_aufteilung,
             commands_core::einheit_personen_liste,
+            commands_core::einheit_personen_alle,
             commands_core::einheit_person_speichern,
             commands_core::einheit_person_loeschen,
             commands_core::vertraege_liste,

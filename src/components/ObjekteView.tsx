@@ -49,6 +49,7 @@ import {
   einheit_loeschen,
   einheit_person_loeschen,
   einheit_person_speichern,
+  einheit_personen_alle,
   einheit_personen_liste,
   einheit_speichern,
   einheiten_liste,
@@ -66,6 +67,7 @@ import { useEscapeKey } from "../lib/useEscapeKey";
 import { useDelayedLoading } from "../hooks/useDelayedLoading";
 import { SegmentedControl } from "./ui/ActionControls";
 import { ListCardHeader } from "./ui/ListCardHeader";
+import { PageHeader } from "./ui/PageHeader";
 
 export interface ObjekteViewProps {
   fokus?: string | null;
@@ -165,7 +167,7 @@ function BelegungsTooltip({
     segment.typ === "gekuendigt" && segment.vertrag
       ? findeNachfolgeVertrag(segment.vertrag, alleVertraege)
       : null;
-  const tooltipWidth = 296;
+  const tooltipWidth = 340;
   const padding = 12;
   const viewportWidth =
     typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -864,25 +866,32 @@ export function ObjekteView({
     setLoading(true);
     setError(null);
     try {
-      const [objs, einhs, vertr, med, konditionenMap] = await Promise.all([
+      const [objs, einhs, vertr, med, konditionenMap, allePersonen] = await Promise.all([
         objekte_liste(),
         einheiten_liste(),
         vertraege_liste(),
         medien_auflisten().catch(() => [] as Medium[]),
         mietkonditionen_nach_vertrag(),
+        einheit_personen_alle(),
       ]);
       if (seq !== loadSeqRef.current) return;
 
-      const personenEntries = await Promise.all(
-        einhs.map(async e => [e.id, await einheit_personen_liste(e.id)] as const),
-      );
-      if (seq !== loadSeqRef.current) return;
+      const personenMap: Record<number, EinheitPerson[]> = {};
+      for (const e of einhs) {
+        personenMap[e.id] = [];
+      }
+      for (const p of allePersonen) {
+        (personenMap[p.einheit_id] ??= []).push(p);
+      }
+      for (const liste of Object.values(personenMap)) {
+        liste.sort((a, b) => b.gueltig_ab.localeCompare(a.gueltig_ab));
+      }
 
       setObjekte(objs);
       setEinheiten(einhs);
       setVertraege(vertr);
       setAlleMedien(med);
-      setPersonenByEinheit(Object.fromEntries(personenEntries));
+      setPersonenByEinheit(personenMap);
       setKonditionenByVertrag(konditionenMap);
       setHasLoaded(true);
     } catch (err) {
@@ -1263,57 +1272,35 @@ export function ObjekteView({
 
   return (
     <div className="w-full space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Objekte &amp; Einheiten
-          </h1>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
-            {gespeichert ? <span role="status">„{gespeichert}“ gespeichert. Unter „Übersicht“ sehen Sie die nächsten Schritte.</span>
-              : "Hier verwalten Sie Häuser und Wohnungen und sehen, welche Einheiten vermietet sind."}
-          </p>
-        </div>
-        {hasLoaded && activeTab === "verwalten" && objekte.length > 0 && (
-          <button type="button" onClick={openNewObjekt} className="btn-primary">
-            <Plus className="h-4 w-4" />
-            Neues Objekt
-          </button>
-        )}
-      </div>
-
-      {/* Entkoppelte Underline-Tab-Leiste: feste Höhe, ausschließlich Tabs */}
-      <div
-        className="flex flex-wrap items-end gap-x-6 gap-y-1 border-b border-[var(--border-hairline)] min-h-[2.75rem]"
-        role="tablist"
-        aria-label="Ansicht wählen"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "belegung"}
-          onClick={() => setActiveTab("belegung")}
-          className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
-            activeTab === "belegung"
-              ? "border-[var(--accent)] text-[var(--accent-text)]"
-              : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          Belegung
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "verwalten"}
-          onClick={() => setActiveTab("verwalten")}
-          className={`-mb-px border-b-2 pb-2.5 text-sm font-medium transition-colors cursor-pointer ${
-            activeTab === "verwalten"
-              ? "border-[var(--accent)] text-[var(--accent-text)]"
-              : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-          }`}
-        >
-          Verwalten
-        </button>
-      </div>
+      <PageHeader
+        title="Objekte & Einheiten"
+        subtitle={
+          gespeichert ? (
+            <span role="status">
+              „{gespeichert}“ gespeichert. Unter „Übersicht“ sehen Sie die nächsten Schritte.
+            </span>
+          ) : (
+            "Hier verwalten Sie Häuser und Wohnungen und sehen, welche Einheiten vermietet sind."
+          )
+        }
+        action={
+          hasLoaded && activeTab === "verwalten" && objekte.length > 0 ? (
+            <button type="button" onClick={openNewObjekt} className="btn-primary">
+              <Plus className="h-4 w-4" />
+              Neues Objekt
+            </button>
+          ) : undefined
+        }
+        tabs={{
+          ariaLabel: "Ansicht wählen",
+          activeTab,
+          onTabChange: setActiveTab,
+          items: [
+            { id: "belegung", label: "Belegung" },
+            { id: "verwalten", label: "Verwalten" },
+          ],
+        }}
+      />
 
       {/* Dedizierte Toolbar unterhalb der Tab-Trennlinie mit fester Mindesthöhe */}
       {(!hasLoaded || objekte.length > 0) && (

@@ -1,5 +1,6 @@
 import { KiAuswahl, konfiguration } from "./KiAuswahl";
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Archive,
   ArrowDownToLine,
@@ -21,6 +22,7 @@ import {
   Trash2,
   UserCheck,
   Wand2,
+  X,
 } from "lucide-react";
 import type {
   BestandPruefErgebnis,
@@ -86,8 +88,11 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { NotfallmappeModal } from "./NotfallmappeModal";
 import { ActionDropdown, SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
 import { useAsyncState } from "../hooks/useAsyncState";
+import { useEscapeKey } from "../lib/useEscapeKey";
 
 interface SettingsViewProps {
+  open: boolean;
+  onClose: () => void;
   auftrag?: "datenbank_sichern" | "bestand_waehlen" | "zip_sichern";
   onHandled?: () => void;
   status: DatenordnerStatus;
@@ -134,7 +139,7 @@ const FONT_SIZE_OPTIONS: {
   { id: "large", label: "Groß" },
 ];
 
-export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag, onHandled }: SettingsViewProps) {
+export function SettingsView({ open, onClose, status, onStatusChanged, onStatusUnknown, auftrag, onHandled }: SettingsViewProps) {
   const { mode, resolved, setMode } = useTheme();
   const { fontSize, setFontSize } = useFontSize();
   const [aktiveKategorie, setAktiveKategorie] =
@@ -193,9 +198,15 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
   const [deleteBusy, setDeleteBusy] = useState(false);
   const timersRef = useRef<Record<string, number>>({});
 
+  useEscapeKey(open && !notfallmappeOffen && pendingDelete === null, onClose);
+
   useEffect(() => {
+    if (!open) return;
     void laden();
     void getAppVersion().then((v) => setAppVersion(v));
+  }, [open]);
+
+  useEffect(() => {
     return () => {
       for (const timer of Object.values(timersRef.current)) {
         window.clearTimeout(timer);
@@ -585,54 +596,77 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
       )
     : false;
 
-  return (
-    <div className="w-full max-w-5xl space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-          Einstellungen
-        </h1>
-        <p className="mt-1 text-sm text-[var(--text-secondary)]">
-          Darstellung, Vermieterdaten, KI-Zugang, Bankprofile und lokale
-          Datensicherung.
-        </p>
-      </div>
+  if (!open) return null;
 
-      <div className="flex flex-col md:flex-row gap-6 lg:gap-10 items-start">
-        {/* Linke Unter-Navigation */}
-        <nav
-          aria-label="Einstellungskategorien"
-          className="w-full md:w-max md:min-w-[13rem] shrink-0 md:sticky md:top-6 flex flex-wrap md:flex-col gap-1 overflow-x-visible"
-        >
-          {KATEGORIEN.map((kat) => {
-            const Icon = kat.icon;
-            const aktiv = aktiveKategorie === kat.id;
-            return (
-              <button
-                key={kat.id}
-                type="button"
-                onClick={() => setAktiveKategorie(kat.id)}
-                aria-current={aktiv ? "page" : undefined}
-                className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm whitespace-nowrap transition-colors cursor-pointer ${
-                  aktiv
-                    ? "bg-[var(--bg-hover)] font-semibold text-[var(--text-primary)]"
-                    : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Icon
-                  className={`h-4 w-4 shrink-0 ${
+  const modal = (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !notfallmappeOffen && pendingDelete === null) {
+          onClose();
+        }
+      }}
+    >
+      <div className="card w-full max-w-5xl h-[min(86vh,52rem)] flex flex-col overflow-hidden shadow-2xl">
+        <div className="flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4 shrink-0">
+          <div className="min-w-0">
+            <h2
+              id="settings-modal-title"
+              className="text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]"
+            >
+              Einstellungen
+            </h2>
+            <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+              Darstellung, Vermieterdaten, KI-Zugang, Bankprofile und lokale Datensicherung.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Schließen"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <nav
+            aria-label="Einstellungskategorien"
+            className="w-56 shrink-0 border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] p-3 space-y-1 overflow-y-auto"
+          >
+            {KATEGORIEN.map((kat) => {
+              const Icon = kat.icon;
+              const aktiv = aktiveKategorie === kat.id;
+              return (
+                <button
+                  key={kat.id}
+                  type="button"
+                  onClick={() => setAktiveKategorie(kat.id)}
+                  aria-current={aktiv ? "page" : undefined}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm whitespace-nowrap transition-colors cursor-pointer ${
                     aktiv
-                      ? "text-[var(--text-primary)]"
-                      : "text-[var(--text-muted)]"
+                      ? "bg-[var(--bg-hover)] font-semibold text-[var(--text-primary)]"
+                      : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                   }`}
-                />
-                <span>{kat.label}</span>
-              </button>
-            );
-          })}
-        </nav>
+                >
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      aktiv ? "text-[var(--text-primary)]" : "text-[var(--text-muted)]"
+                    }`}
+                  />
+                  <span>{kat.label}</span>
+                </button>
+              );
+            })}
+          </nav>
 
-        {/* Rechter fokussierter Inhaltsbereich (ruhige Struktur mit Trennlinien statt Kasten-in-Kasten) */}
-        <div className="@container flex-1 min-w-0 max-w-2xl w-full">
+          {/* Fokussierter Inhaltsbereich (ruhige Struktur mit Trennlinien statt Kasten-in-Kasten) */}
+          <div className="flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable] p-6">
+            <div className="@container w-full max-w-3xl">
           {!hasLoaded || !einstellungen ? (
             loadError ? (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
@@ -1607,6 +1641,8 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
           )}
             </>
           )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1640,4 +1676,6 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
       />
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 }

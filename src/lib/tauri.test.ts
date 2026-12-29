@@ -15,6 +15,7 @@ import {
   darlehen_stand_loeschen,
   darlehen_stand_speichern,
   dashboard_daten,
+  einheit_personen_alle,
   einheiten_liste,
   einstellungen_laden,
   einstellungen_speichern,
@@ -52,6 +53,11 @@ import {
   zaehlerstand_speichern,
   zaehlerstaende_liste,
   zaehlerstaende_stapel_speichern,
+  bankumsaetze_mit_vorschlaegen,
+  bankumsatz_mit_offener_buchung_abgleichen,
+  belege_liste,
+  buchung_loeschen,
+  objekt_loeschen,
 } from "./tauri";
 import { getHeuteIso } from "./format";
 import { ermittleAuslaufendeVertraege } from "./vertragsStatus";
@@ -637,5 +643,43 @@ describe("tauri.ts Demo-Fallback", () => {
     });
     expect(gespeicherterGrundriss.kategorie).toBe("grundriss_inserat");
     expect(gespeicherterGrundriss.fuer_inserat).toBe(true);
+  });
+
+  it("liefert valides Demo-PDF #82, einheit_personen_alle und FK-Kaskaden im Demo-Store", async () => {
+    await beispielbestand_laden("C:\\Demo\\Kaskade");
+
+    // 1. Demo-PDF #82 ist ein valides PDF mit xref und %%EOF
+    const pdfInhalt = await medium_datei_lesen(82);
+    const pdfText = atob(pdfInhalt.base64_daten);
+    expect(pdfText.startsWith("%PDF-1.4")).toBe(true);
+    expect(pdfText).toContain("xref");
+    expect(pdfText).toContain("%%EOF");
+
+    // 2. einheit_personen_alle liefert alle Einträge sortiert
+    const allePersonen = await einheit_personen_alle();
+    expect(allePersonen.length).toBeGreaterThanOrEqual(8);
+
+    // 3. Offene Ausgabe (#75) mit Bankumsatz (#61) abgleichen, danach Objekt 1 löschen
+    await bankumsatz_mit_offener_buchung_abgleichen(61, 75);
+    expect(
+      (await bankumsaetze_mit_vorschlaegen("offen")).some((u) => u.bankumsatz.id === 61),
+    ).toBe(false);
+
+    await objekt_loeschen(1);
+
+    // Verwaiste Bankumsatz-Referenz wieder auf 'offen', verwaiste Belege entfernt, Kind-Tabellen bereinigt
+    expect((await objekte_liste()).some((o) => o.id === 1)).toBe(false);
+    expect((await einheiten_liste()).some((e) => e.objekt_id === 1)).toBe(false);
+    expect((await buchungen_liste()).some((b) => b.objekt_id === 1)).toBe(false);
+    expect(
+      (await bankumsaetze_mit_vorschlaegen("offen")).some((u) => u.bankumsatz.id === 61),
+    ).toBe(true);
+    expect((await belege_liste()).some((bel) => bel.id === 50)).toBe(false);
+
+    // 4. Read-Cache wird bei buchung_loeschen sauber invalidiert
+    const buchungenVorher = await buchungen_liste();
+    const zielBuchung = buchungenVorher[0];
+    await buchung_loeschen(zielBuchung.id);
+    expect((await buchungen_liste()).some((b) => b.id === zielBuchung.id)).toBe(false);
   });
 });

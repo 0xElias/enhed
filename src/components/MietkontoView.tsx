@@ -26,6 +26,7 @@ import { getViewSession, setViewSession } from "../lib/viewSessionStore";
 import { useAsyncData } from "../hooks/useAsyncState";
 import { SegmentedControl } from "./ui/ActionControls";
 import { ListCardHeader } from "./ui/ListCardHeader";
+import { PageHeader } from "./ui/PageHeader";
 
 const LazyZahlungserinnerungModal = lazy(() =>
   import("./ZahlungserinnerungModal").then((m) => ({
@@ -227,36 +228,31 @@ export function MietkontoView({
 
   return (
     <div className="w-full flex-1 min-h-0 flex flex-col gap-5">
-      <div className="flex flex-wrap items-end justify-between gap-4 shrink-0 min-h-[3.5rem]">
-        <div>
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Mietkonto
-          </h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Die Monatsmiete wird mit den Zahlungen bis zum gewählten Tag verglichen.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          <label htmlFor="mietkonto-bis">Bis einschließlich</label>
-          <input
-            id="mietkonto-bis"
-            type="date"
-            min="1900-01-01"
-            max="2200-12-31"
-            required
-            value={bisDatum}
-            onChange={(e) => {
-              if (e.target.validity.valid && e.target.value) setStichtag(e.target.value);
-            }}
-            className="input-field !w-auto tabular-nums"
-          />
-          <button type="button" className="btn-secondary" disabled={bisDatum === letzterTag}
-            onClick={() => setStichtag(letzterTag)}>Monatsende</button>
-          <button type="button" className="btn-secondary" disabled={bisDatum === heuteIso}
-            onClick={() => setStichtag(heuteIso)}>Heute</button>
-        </div>
-      </div>
+      <PageHeader
+        title="Mietkonto"
+        subtitle="Die Monatsmiete wird mit den Zahlungen bis zum gewählten Tag verglichen."
+        action={
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <label htmlFor="mietkonto-bis">Bis einschließlich</label>
+            <input
+              id="mietkonto-bis"
+              type="date"
+              min="1900-01-01"
+              max="2200-12-31"
+              required
+              value={bisDatum}
+              onChange={(e) => {
+                if (e.target.validity.valid && e.target.value) setStichtag(e.target.value);
+              }}
+              className="input-field !w-auto tabular-nums"
+            />
+            <button type="button" className="btn-secondary" disabled={bisDatum === letzterTag}
+              onClick={() => setStichtag(letzterTag)}>Monatsende</button>
+            <button type="button" className="btn-secondary" disabled={bisDatum === heuteIso}
+              onClick={() => setStichtag(heuteIso)}>Heute</button>
+          </div>
+        }
+      />
 
       {error && (
         <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-rose-700 dark:text-rose-400">

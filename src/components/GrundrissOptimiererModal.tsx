@@ -233,9 +233,9 @@ function Editor({
 
   return (
     <div role="dialog" aria-modal="true" aria-labelledby="plan-titel"
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
       onMouseDown={e => { if (e.target === e.currentTarget) beenden(); }}>
-      <div className="card @container flex max-h-[90vh] w-full max-w-[80rem] flex-col overflow-hidden">
+      <div className="card @container flex max-h-[90vh] w-full max-w-[80rem] flex-col overflow-hidden shadow-2xl">
         <header className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-6 py-4">
           <div className="min-w-0">
             <h2 id="plan-titel" className="text-xl font-semibold">Grundriss für die Anzeige</h2>

@@ -4,7 +4,7 @@ use std::path::Path;
 
 use chrono::NaiveDate;
 use csv::ReaderBuilder;
-use encoding_rs::WINDOWS_1252;
+use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -93,9 +93,19 @@ pub struct BankumsatzZuordnungInput {
 // ============================================================================
 
 /// Dekodiert CSV-Rohbytes tolerant:
+/// - UTF-16LE / UTF-16BE mit BOM
 /// - UTF-8 (mit oder ohne BOM) hat Vorrang
 /// - Fallback auf Windows-1252, sofern explizit gewählt oder UTF-8 ungültig ist.
 pub fn dekodiere_csv_bytes(bytes: &[u8], encoding_hint: Option<&str>) -> (String, String) {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let (cow, _) = UTF_16LE.decode_without_bom_handling(rest);
+        return (cow.into_owned(), "utf-16le".to_string());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let (cow, _) = UTF_16BE.decode_without_bom_handling(rest);
+        return (cow.into_owned(), "utf-16be".to_string());
+    }
+
     let ohne_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
 
     let hint_norm = encoding_hint
@@ -157,7 +167,7 @@ fn byte_zu_trennzeichen(b: u8) -> String {
 
 /// Erkennt das wahrscheinlichste Trennzeichen (`;`, `,`, `\t`) mittels quote-bewusstem CSV-Parsing.
 pub fn erkenne_trennzeichen(csv_text: &str) -> u8 {
-    let kandidaten = [b';', b',', b'\t'];
+    let kandidaten = *b";,\t";
     let mut bestes = b';';
     let mut bester_score: i64 = -1;
 
@@ -204,6 +214,17 @@ pub fn erkenne_trennzeichen(csv_text: &str) -> u8 {
 // ============================================================================
 // Deterministische Parser (Cent-Ganzzahlen ohne Floats & Datumsformate)
 // ============================================================================
+
+fn validiere_tausender_gruppen(s: &str, sep: char) -> bool {
+    let mut teile = s.split(sep);
+    let Some(erste) = teile.next() else {
+        return false;
+    };
+    if erste.is_empty() || erste.len() > 3 || !erste.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    teile.all(|gruppe| gruppe.len() == 3 && gruppe.chars().all(|c| c.is_ascii_digit()))
+}
 
 /// Parst Geldbeträge streng als ganze Cent (`i64`) ohne jegliche Fließkommazahlen.
 /// Unterstützt u. a.: `-1.250,50`, `850,00`, `1.200,00-`, `-1250.50`, `1,250.50`, `850`, `+45,5`.
@@ -275,7 +296,9 @@ pub fn parse_betrag_cent(eingabe: &str) -> AppResult<i64> {
                 // Deutsch: 1.250,50
                 let (vorn, hinten) = kompakt.split_at(c_idx);
                 let dez = &hinten[1..];
-                if vorn.contains(',') {
+                if vorn.contains(',')
+                    || (vorn.contains('.') && !validiere_tausender_gruppen(vorn, '.'))
+                {
                     return Err(AppError::Validierung(format!(
                         "Ungültiger Betrag '{}'.",
                         eingabe
@@ -286,7 +309,9 @@ pub fn parse_betrag_cent(eingabe: &str) -> AppResult<i64> {
                 // Englisch: 1,250.50
                 let (vorn, hinten) = kompakt.split_at(d_idx);
                 let dez = &hinten[1..];
-                if vorn.contains('.') {
+                if vorn.contains('.')
+                    || (vorn.contains(',') && !validiere_tausender_gruppen(vorn, ','))
+                {
                     return Err(AppError::Validierung(format!(
                         "Ungültiger Betrag '{}'.",
                         eingabe
@@ -298,6 +323,12 @@ pub fn parse_betrag_cent(eingabe: &str) -> AppResult<i64> {
         (Some(c_idx), None) => {
             let anzahl = kompakt.matches(',').count();
             if anzahl > 1 {
+                if !validiere_tausender_gruppen(&kompakt, ',') {
+                    return Err(AppError::Validierung(format!(
+                        "Ungültiger Betrag '{}'.",
+                        eingabe
+                    )));
+                }
                 (kompakt.replace(',', ""), None)
             } else {
                 let (vorn, hinten) = kompakt.split_at(c_idx);
@@ -313,6 +344,12 @@ pub fn parse_betrag_cent(eingabe: &str) -> AppResult<i64> {
         (None, Some(d_idx)) => {
             let anzahl = kompakt.matches('.').count();
             if anzahl > 1 {
+                if !validiere_tausender_gruppen(&kompakt, '.') {
+                    return Err(AppError::Validierung(format!(
+                        "Ungültiger Betrag '{}'.",
+                        eingabe
+                    )));
+                }
                 (kompakt.replace('.', ""), None)
             } else {
                 let (vorn, hinten) = kompakt.split_at(d_idx);
@@ -429,21 +466,33 @@ pub fn normalisiere_zweck(text: &str) -> String {
 }
 
 /// Berechnet den exakten SHA-256-Duplikat-Hash aus:
-/// `buchungstag + betrag_cent + iban + verwendungszweck + tages_laufnummer` (normalisiert).
+/// `buchungstag + betrag_cent + iban_oder_gegenpartei + verwendungszweck + tages_laufnummer` (normalisiert).
 /// Zwei identische Zahlungen am selben Tag erhalten `tages_laufnummer` 1 und 2,
 /// während ein Re-Import derselben Datei dieselben Hashes liefert und dedupliziert wird.
 pub fn berechne_duplikat_hash(
     buchungstag: &str,
     betrag_cent: i64,
     iban: &str,
+    gegenpartei: Option<&str>,
     verwendungszweck: &str,
     tages_laufnummer: u32,
 ) -> String {
+    let iban_norm = normalisiere_iban(iban);
+    let partei_oder_iban = if !iban_norm.is_empty() {
+        iban_norm
+    } else {
+        let g = normalisiere_zweck(gegenpartei.unwrap_or("")).to_lowercase();
+        if g.is_empty() {
+            String::new()
+        } else {
+            format!("partei:{}", g)
+        }
+    };
     let kanonisch = format!(
         "{}|{}|{}|{}|{}",
         buchungstag.trim(),
         betrag_cent,
-        normalisiere_iban(iban),
+        partei_oder_iban,
         normalisiere_zweck(verwendungszweck),
         tages_laufnummer
     );
@@ -586,107 +635,120 @@ pub fn csv_importieren_in_db(
     let mut fehler_zeilen: Vec<CsvZeilenFehler> = Vec::new();
 
     let tx = conn.transaction()?;
-
-    for (rel_idx, rec_res) in rdr.records().enumerate() {
-        let zeilen_nr = rel_idx + 2 + profil.ueberspringe_zeilen;
-        let rec = match rec_res {
-            Ok(r) => r,
-            Err(e) => {
-                gesamt_zeilen += 1;
-                fehler_zeilen.push(CsvZeilenFehler {
-                    zeile: zeilen_nr,
-                    grund: format!("CSV-Lesefehler: {}", e),
-                    rohdaten: None,
-                });
-                continue;
-            }
-        };
-
-        if rec.iter().all(|f| f.trim().is_empty()) {
-            continue;
-        }
-        gesamt_zeilen += 1;
-
-        let roh_datum = rec.get(idx_datum).unwrap_or("").trim();
-        let roh_betrag = rec.get(idx_betrag).unwrap_or("").trim();
-
-        let buchungstag = match parse_datum_csv(roh_datum) {
-            Ok(d) => d,
-            Err(e) => {
-                fehler_zeilen.push(CsvZeilenFehler {
-                    zeile: zeilen_nr,
-                    grund: e.to_string(),
-                    rohdaten: Some(rec.iter().collect::<Vec<_>>().join(";")),
-                });
-                continue;
-            }
-        };
-
-        let betrag_cent = match parse_betrag_cent(roh_betrag) {
-            Ok(b) => b,
-            Err(e) => {
-                fehler_zeilen.push(CsvZeilenFehler {
-                    zeile: zeilen_nr,
-                    grund: e.to_string(),
-                    rohdaten: Some(rec.iter().collect::<Vec<_>>().join(";")),
-                });
-                continue;
-            }
-        };
-
-        let gegenpartei_str = idx_partei
-            .and_then(|i| rec.get(i))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let iban_norm = idx_iban
-            .and_then(|i| rec.get(i))
-            .map(normalisiere_iban)
-            .filter(|s| !s.is_empty());
-        let zweck_str = idx_zweck
-            .and_then(|i| rec.get(i))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let key = (
-            buchungstag.clone(),
-            betrag_cent,
-            iban_norm.clone().unwrap_or_default(),
-            normalisiere_zweck(zweck_str.as_deref().unwrap_or("")),
-        );
-        let laufnummer = {
-            let entry = tages_zaehler.entry(key).or_insert(0);
-            *entry += 1;
-            *entry
-        };
-
-        let hash = berechne_duplikat_hash(
-            &buchungstag,
-            betrag_cent,
-            iban_norm.as_deref().unwrap_or(""),
-            zweck_str.as_deref().unwrap_or(""),
-            laufnummer,
-        );
-
-        let eingefuegt = tx.execute(
+    {
+        let mut insert_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO bankumsaetze
                 (buchungstag, betrag_cent, gegenpartei, iban, verwendungszweck, duplikat_hash, status)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'offen')",
-            params![
+        )?;
+
+        for (rel_idx, rec_res) in rdr.records().enumerate() {
+            let zeilen_nr = rel_idx + 2 + profil.ueberspringe_zeilen;
+            let rec = match rec_res {
+                Ok(r) => r,
+                Err(e) => {
+                    gesamt_zeilen += 1;
+                    fehler_zeilen.push(CsvZeilenFehler {
+                        zeile: zeilen_nr,
+                        grund: format!("CSV-Lesefehler: {}", e),
+                        rohdaten: None,
+                    });
+                    continue;
+                }
+            };
+
+            if rec.iter().all(|f| f.trim().is_empty()) {
+                continue;
+            }
+            gesamt_zeilen += 1;
+
+            let roh_datum = rec.get(idx_datum).unwrap_or("").trim();
+            let roh_betrag = rec.get(idx_betrag).unwrap_or("").trim();
+
+            let buchungstag = match parse_datum_csv(roh_datum) {
+                Ok(d) => d,
+                Err(e) => {
+                    fehler_zeilen.push(CsvZeilenFehler {
+                        zeile: zeilen_nr,
+                        grund: e.to_string(),
+                        rohdaten: Some(rec.iter().collect::<Vec<_>>().join(";")),
+                    });
+                    continue;
+                }
+            };
+
+            let betrag_cent = match parse_betrag_cent(roh_betrag) {
+                Ok(b) => b,
+                Err(e) => {
+                    fehler_zeilen.push(CsvZeilenFehler {
+                        zeile: zeilen_nr,
+                        grund: e.to_string(),
+                        rohdaten: Some(rec.iter().collect::<Vec<_>>().join(";")),
+                    });
+                    continue;
+                }
+            };
+
+            let gegenpartei_str = idx_partei
+                .and_then(|i| rec.get(i))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let iban_norm = idx_iban
+                .and_then(|i| rec.get(i))
+                .map(normalisiere_iban)
+                .filter(|s| !s.is_empty());
+            let zweck_str = idx_zweck
+                .and_then(|i| rec.get(i))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let partei_key = if iban_norm.as_deref().is_some_and(|s| !s.is_empty()) {
+                iban_norm.clone().unwrap_or_default()
+            } else {
+                let g = normalisiere_zweck(gegenpartei_str.as_deref().unwrap_or("")).to_lowercase();
+                if g.is_empty() {
+                    String::new()
+                } else {
+                    format!("partei:{}", g)
+                }
+            };
+            let key = (
+                buchungstag.clone(),
+                betrag_cent,
+                partei_key,
+                normalisiere_zweck(zweck_str.as_deref().unwrap_or("")),
+            );
+            let laufnummer = {
+                let entry = tages_zaehler.entry(key).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+
+            let hash = berechne_duplikat_hash(
+                &buchungstag,
+                betrag_cent,
+                iban_norm.as_deref().unwrap_or(""),
+                gegenpartei_str.as_deref(),
+                zweck_str.as_deref().unwrap_or(""),
+                laufnummer,
+            );
+
+            let eingefuegt = insert_stmt.execute(params![
                 buchungstag,
                 betrag_cent,
                 gegenpartei_str,
                 iban_norm,
                 zweck_str,
                 hash,
-            ],
-        )?;
+            ])?;
 
-        if eingefuegt == 0 {
-            duplikate_uebersprungen += 1;
-        } else {
-            neu_importiert += 1;
+            if eingefuegt == 0 {
+                duplikate_uebersprungen += 1;
+            } else {
+                neu_importiert += 1;
+            }
         }
     }
 
@@ -842,17 +904,31 @@ pub fn bankumsaetze_mit_vorschlaegen_laden(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut vertraege_nach_iban: HashMap<String, Vec<VertragKandidat>> = HashMap::new();
+    for v in vertraege {
+        vertraege_nach_iban
+            .entry(v.iban_norm.clone())
+            .or_default()
+            .push(v);
+    }
+
+    let mut buchungen_nach_betrag: HashMap<i64, Vec<OffeneBuchungKandidat>> = HashMap::new();
+    for b in offene_buchungen {
+        buchungen_nach_betrag
+            .entry(b.betrag_brutto_cent)
+            .or_default()
+            .push(b);
+    }
+
     let mut ergebnis = Vec::with_capacity(umsaetze.len());
     for u in umsaetze {
         let mut vorschlaege: Vec<ZuordnungsVorschlag> = Vec::new();
         let u_iban = normalisiere_iban(u.iban.as_deref().unwrap_or(""));
 
         if u.betrag_cent > 0 && !u_iban.is_empty() {
-            // 1. Aktive Verträge zum Buchungstag zuerst bevorzugen
-            let mut treffer: Vec<&VertragKandidat> = vertraege
-                .iter()
-                .filter(|v| v.iban_norm == u_iban)
-                .collect();
+            if let Some(kandidaten) = vertraege_nach_iban.get(&u_iban) {
+                // 1. Aktive Verträge zum Buchungstag zuerst bevorzugen
+                let mut treffer: Vec<&VertragKandidat> = kandidaten.iter().collect();
             treffer.sort_by_key(|v| {
                 let aktiv = v.vertragsbeginn <= u.buchungstag
                     && v.vertragsende
@@ -880,13 +956,12 @@ pub fn bankumsaetze_mit_vorschlaegen_laden(
                     verwendungszweck: None,
                 });
             }
+            }
         }
 
         if u.betrag_cent < 0 {
-            for b in &offene_buchungen {
-                if b.betrag_brutto_cent != u.betrag_cent {
-                    continue;
-                }
+            if let Some(kandidaten) = buchungen_nach_betrag.get(&u.betrag_cent) {
+                for b in kandidaten {
                 let iban_match = !u_iban.is_empty() && !b.iban_norm.is_empty() && u_iban == b.iban_norm;
                 let zweck_match = zweck_passt(
                     b.verwendungszweck.as_deref(),
@@ -911,9 +986,10 @@ pub fn bankumsaetze_mit_vorschlaegen_laden(
                         buchung_id: Some(b.id),
                         aussteller: b.aussteller.clone(),
                         kostenart: b.kostenart.clone(),
-                        verwendungszweck: b.verwendungszweck.clone(),
-                    });
+                    verwendungszweck: b.verwendungszweck.clone(),
+                });
                 }
+            }
             }
         }
 
@@ -969,6 +1045,11 @@ pub fn bankumsatz_mit_offener_buchung_abgleichen_db(
     if buchung.zahlungsstatus != "offen" {
         return Err(AppError::Validierung(
             "Die ausgewählte Buchung hat nicht den Status 'offen'.".into(),
+        ));
+    }
+    if umsatz.betrag_cent != buchung.betrag_brutto_cent {
+        return Err(AppError::Validierung(
+            "Der Betrag des Bankumsatzes stimmt nicht mit dem Buchungsbetrag überein.".into(),
         ));
     }
 
@@ -1139,7 +1220,7 @@ pub fn bankumsatz_status_zuruecksetzen_db(
 // ============================================================================
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn csv_vorschau(
+pub async fn csv_vorschau(
     datei_pfad: String,
     trennzeichen: Option<String>,
     encoding: Option<String>,
@@ -1155,7 +1236,7 @@ pub fn csv_vorschau(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn csv_importieren(
+pub async fn csv_importieren(
     state: State<'_, AppState>,
     datei_pfad: String,
     profil: CsvProfil,
@@ -1629,5 +1710,64 @@ mod tests {
         assert_eq!(b.zahlungsstatus, "offen");
         assert_eq!(b.zahlungsdatum, None);
         assert_eq!(b.bankumsatz_id, None);
+    }
+
+    #[test]
+    fn utf16_bom_tausendergruppen_gegenpartei_hash_und_betragsmismatch() {
+        // 1. UTF-16LE und UTF-16BE BOM
+        let text = "Buchungstag;Betrag\n01.03.2026;1.250,00\n";
+        let mut le_bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            le_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (dec_le, enc_le) = dekodiere_csv_bytes(&le_bytes, None);
+        assert_eq!(enc_le, "utf-16le");
+        assert_eq!(dec_le, text);
+
+        let mut be_bytes = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            be_bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        let (dec_be, enc_be) = dekodiere_csv_bytes(&be_bytes, None);
+        assert_eq!(enc_be, "utf-16be");
+        assert_eq!(dec_be, text);
+
+        // 2. 3er-Tausendergruppen
+        assert_eq!(parse_betrag_cent("1.234.567,89").unwrap(), 123_456_789);
+        assert_eq!(parse_betrag_cent("1,234,567.89").unwrap(), 123_456_789);
+        assert!(parse_betrag_cent("12.34,50").is_err());
+        assert!(parse_betrag_cent("1.2345,50").is_err());
+        assert!(parse_betrag_cent("1,23,456").is_err());
+        assert!(parse_betrag_cent("1.23.456").is_err());
+
+        // 3. Gegenpartei im Duplikat-Hash bei leerer IBAN
+        let h1 = berechne_duplikat_hash("2026-04-01", -5000, "", Some("Bäcker Müller"), "", 1);
+        let h2 = berechne_duplikat_hash("2026-04-01", -5000, "", Some("Metzger Weber"), "", 1);
+        assert_ne!(h1, h2);
+
+        // 4. Betrags-Mismatch beim Abgleich wird abgelehnt
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus')", [])
+            .unwrap();
+        let obj_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, aussteller, betrag_brutto_cent)
+             VALUES (?1, 'ausgabe', 'offen', 'instandhaltung', 'Maler', -12000)",
+            params![obj_id],
+        )
+        .unwrap();
+        let buchung_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO bankumsaetze (buchungstag, betrag_cent, duplikat_hash, status)
+             VALUES ('2026-04-05', -12500, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'offen')",
+            [],
+        )
+        .unwrap();
+        let umsatz_id = conn.last_insert_rowid();
+        assert!(matches!(
+            bankumsatz_mit_offener_buchung_abgleichen_db(&mut conn, umsatz_id, buchung_id),
+            Err(AppError::Validierung(_))
+        ));
     }
 }

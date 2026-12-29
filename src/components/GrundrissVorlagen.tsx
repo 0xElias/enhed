@@ -81,12 +81,12 @@ export async function fotoFuerKi(url: string) {
 export function PlanVorschau({ bild, titel }: { bild: string; titel: string }) {
   const [gross, setGross] = useState(false);
   useEscapeKey(gross, () => setGross(false));
-  return (
+  const btn = (
     <button
       type="button" aria-label={titel + (gross ? " verkleinern" : " vergrößern")}
       aria-pressed={gross}
       className={gross
-        ? "fixed inset-0 z-[80] flex size-full cursor-zoom-out items-center justify-center bg-black/80 p-6"
+        ? "flex size-full cursor-zoom-out items-center justify-center"
         : "relative block h-[clamp(11rem,31vh,24rem)] w-full cursor-zoom-in overflow-hidden rounded-lg border border-[var(--border-hairline)] bg-white"}
       onClick={() => setGross(!gross)}>
       <img src={bild} alt={titel} className="size-full object-contain" />
@@ -95,6 +95,19 @@ export function PlanVorschau({ bild, titel }: { bild: string; titel: string }) {
       </span>
     </button>
   );
+  if (gross) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={titel}
+        className="fixed inset-0 z-[80] flex size-full items-center justify-center bg-black/80 p-6"
+      >
+        {btn}
+      </div>
+    );
+  }
+  return btn;
 }
 
 interface VorlagenProps {

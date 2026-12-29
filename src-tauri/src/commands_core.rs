@@ -1,17 +1,19 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, Local};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tauri::State;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::anlage_v::{anlage_v_berechnen_db, AnlageVAuswertung};
 use crate::beleg_archiv::{
-    aussteller_gedaechtnis_abfragen, beleg_datei_lesen as archiv_datei_lesen,
-    beleg_und_buchungen_speichern as archiv_und_buchen, buchung_aus_zeile, buchung_lesen,
+    aufloesen_sicherer_beleg_pfad, aussteller_gedaechtnis_abfragen,
+    beleg_datei_lesen as archiv_datei_lesen, beleg_und_buchungen_speichern as archiv_und_buchen,
+    buchung_aus_zeile, buchung_lesen, datei_sicher_entfernen, escape_like,
     normalisiere_ascii_slug, opt_text_trim, sha256_datei, validiere_buchung_input,
 };
 use crate::db::{sicherung_erstellen as db_sicherung_erstellen, AppState};
@@ -126,13 +128,13 @@ pub fn ki_api_schluessel_loeschen() -> AppResult<bool> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn sicherung_erstellen(state: State<'_, AppState>) -> AppResult<SicherungErgebnis> {
+pub async fn sicherung_erstellen(state: State<'_, AppState>) -> AppResult<SicherungErgebnis> {
     let datenordner = state.datenordner()?;
     state.with_conn(|conn| db_sicherung_erstellen(conn, &datenordner, "manuell"))
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn beispielbestand_laden(
+pub async fn beispielbestand_laden(
     state: State<'_, AppState>,
     pfad: Option<String>,
 ) -> AppResult<DatenordnerStatus> {
@@ -250,28 +252,14 @@ pub fn bestand_pruefen_intern(
     let mut geaenderte_belege = Vec::new();
 
     for (rel_pfad, erwarteter_sha) in &eintraege {
-        let mut voll_pfad = datenordner.to_path_buf();
-        let mut gueltig = true;
-        for teil in rel_pfad.split('/') {
-            for comp in Path::new(teil).components() {
-                match comp {
-                    Component::Normal(seg) => voll_pfad.push(seg),
-                    _ => {
-                        gueltig = false;
-                        break;
-                    }
+        match aufloesen_sicherer_beleg_pfad(datenordner, rel_pfad) {
+            Ok(voll_pfad) if voll_pfad.is_file() => match sha256_datei(&voll_pfad) {
+                Ok(ist_sha) if ist_sha.eq_ignore_ascii_case(erwarteter_sha.trim()) => {
+                    belege_ok += 1;
                 }
-            }
-        }
-        if !gueltig || !voll_pfad.is_file() {
-            fehlende_belege.push(rel_pfad.clone());
-            continue;
-        }
-        match sha256_datei(&voll_pfad) {
-            Ok(ist_sha) if ist_sha.eq_ignore_ascii_case(erwarteter_sha.trim()) => {
-                belege_ok += 1;
-            }
-            _ => geaenderte_belege.push(rel_pfad.clone()),
+                _ => geaenderte_belege.push(rel_pfad.clone()),
+            },
+            _ => fehlende_belege.push(rel_pfad.clone()),
         }
     }
 
@@ -322,7 +310,7 @@ pub fn bestand_pruefen_intern(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn bestand_pruefen(state: State<'_, AppState>) -> AppResult<BestandPruefErgebnis> {
+pub async fn bestand_pruefen(state: State<'_, AppState>) -> AppResult<BestandPruefErgebnis> {
     let datenordner = state.datenordner()?;
     state.with_conn(|conn| bestand_pruefen_intern(conn, &datenordner))
 }
@@ -468,7 +456,7 @@ pub fn bestand_zip_exportieren_intern(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn bestand_zip_exportieren(
+pub async fn bestand_zip_exportieren(
     state: State<'_, AppState>,
     ziel_pfad: String,
 ) -> AppResult<ZipExportErgebnis> {
@@ -621,12 +609,103 @@ pub fn objekt_speichern(
     })
 }
 
+fn verwaiste_referenzen_bereinigen(
+    tx: &rusqlite::Transaction<'_>,
+    bankumsatz_ids: &[i64],
+    beleg_ids: &[i64],
+) -> AppResult<Vec<String>> {
+    let mut bank_set = BTreeSet::new();
+    for &bid in bankumsatz_ids {
+        bank_set.insert(bid);
+    }
+    for bid in bank_set {
+        let anzahl: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM buchungen WHERE bankumsatz_id = ?1",
+            params![bid],
+            |r| r.get(0),
+        )?;
+        if anzahl == 0 {
+            tx.execute(
+                "UPDATE bankumsaetze SET status = 'offen' WHERE id = ?1 AND status = 'zugeordnet'",
+                params![bid],
+            )?;
+        }
+    }
+
+    let mut beleg_set = BTreeSet::new();
+    for &bid in beleg_ids {
+        beleg_set.insert(bid);
+    }
+    let mut zu_loeschende_pfade = Vec::new();
+    for bel_id in beleg_set {
+        let anzahl: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM buchungen WHERE beleg_id = ?1",
+            params![bel_id],
+            |r| r.get(0),
+        )?;
+        if anzahl == 0 {
+            if let Some(rel_pfad) = tx
+                .query_row(
+                    "SELECT relativer_pfad FROM belege WHERE id = ?1",
+                    params![bel_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                tx.execute("DELETE FROM belege WHERE id = ?1", params![bel_id])?;
+                zu_loeschende_pfade.push(rel_pfad);
+            }
+        }
+    }
+
+    Ok(zu_loeschende_pfade)
+}
+
+fn entferne_beleg_dateien(datenordner: &Path, pfade: &[String]) {
+    for rel in pfade {
+        if let Ok(voll_pfad) = aufloesen_sicherer_beleg_pfad(datenordner, rel) {
+            datei_sicher_entfernen(&voll_pfad);
+        }
+    }
+}
+
+pub fn objekt_loeschen_db(conn: &mut Connection, datenordner: &Path, id: i64) -> AppResult<()> {
+    let zu_loeschen = {
+        let tx = conn.transaction()?;
+
+        let bankumsatz_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT bankumsatz_id FROM buchungen WHERE objekt_id = ?1 AND bankumsatz_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let beleg_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT beleg_id FROM buchungen WHERE objekt_id = ?1 AND beleg_id IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        tx.execute("DELETE FROM objekte WHERE id = ?1", params![id])?;
+        let pfade = verwaiste_referenzen_bereinigen(&tx, &bankumsatz_ids, &beleg_ids)?;
+        tx.commit()?;
+        pfade
+    };
+    entferne_beleg_dateien(datenordner, &zu_loeschen);
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn objekt_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state.with_conn(|conn| {
-        conn.execute("DELETE FROM objekte WHERE id = ?1", params![id])?;
-        Ok(())
-    })
+    let datenordner = state.datenordner()?;
+    state.with_conn_mut(|conn| objekt_loeschen_db(conn, &datenordner, id))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -819,12 +898,33 @@ pub fn einheit_personen_liste(
     einheit_id: i64,
 ) -> AppResult<Vec<EinheitPerson>> {
     state.with_conn(|conn| {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, einheit_id, gueltig_ab, anzahl
              FROM einheit_personen WHERE einheit_id = ?1 ORDER BY gueltig_ab DESC",
         )?;
         let liste = stmt
             .query_map(params![einheit_id], |r| {
+                Ok(EinheitPerson {
+                    id: r.get(0)?,
+                    einheit_id: r.get(1)?,
+                    gueltig_ab: r.get(2)?,
+                    anzahl: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(liste)
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn einheit_personen_alle(state: State<'_, AppState>) -> AppResult<Vec<EinheitPerson>> {
+    state.with_conn(|conn| {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, einheit_id, gueltig_ab, anzahl
+             FROM einheit_personen ORDER BY einheit_id, gueltig_ab DESC",
+        )?;
+        let liste = stmt
+            .query_map([], |r| {
                 Ok(EinheitPerson {
                     id: r.get(0)?,
                     einheit_id: r.get(1)?,
@@ -942,11 +1042,16 @@ fn vertrag_speichern_db(
             "Der Mietername darf nicht leer sein.".into(),
         ));
     }
-    parse_datum(&input.vertragsbeginn)?;
+    let beginn = parse_datum(&input.vertragsbeginn)?;
     parse_datum(&input.mietkonto_ab)?;
     let vertragsende = opt_text_trim(&input.vertragsende);
     if let Some(ref ende) = vertragsende {
-        parse_datum(ende)?;
+        let ende_datum = parse_datum(ende)?;
+        if ende_datum < beginn {
+            return Err(AppError::Validierung(
+                "Das Vertragsende darf nicht vor dem Vertragsbeginn liegen.".into(),
+            ));
+        }
     }
     if input.kaution_soll_cent < 0 || input.kaution_erhalten_cent < 0 {
         return Err(AppError::Validierung(
@@ -1214,103 +1319,86 @@ pub(crate) fn mietkonten_laden(
 // Buchungen (Stufe 1: normal bearbeitbar & löschbar) & GiroCode
 // ============================================================================
 
+pub fn buchungen_liste_db(conn: &Connection, f: &BuchungsFilter) -> AppResult<Vec<Buchung>> {
+    let buchungsart = f
+        .buchungsart
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let zahlungsstatus = f
+        .zahlungsstatus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kostenart = f
+        .kostenart
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jahr_str = f.jahr.map(|j| format!("{:04}", j));
+    let such_muster = f
+        .suchtext
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|q| format!("%{}%", escape_like(&q.to_lowercase())));
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
+                buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
+                verwendungszweck, beschreibung, zahlungsdatum,
+                leistungszeitraum_von, leistungszeitraum_bis,
+                betrag_brutto_cent, lohnanteil_35a_cent
+         FROM buchungen
+         WHERE (?1 IS NULL OR objekt_id = ?1)
+           AND (?2 IS NULL OR einheit_id = ?2)
+           AND (?3 IS NULL OR vertrag_id = ?3)
+           AND (?4 IS NULL OR buchungsart = ?4)
+           AND (?5 IS NULL OR zahlungsstatus = ?5)
+           AND (?6 IS NULL OR kostenart = ?6)
+           AND (?7 IS NULL OR substr(COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10)), 1, 4) = ?7)
+           AND (?8 IS NULL OR (
+                 unicode_lower(COALESCE(aussteller, '')) LIKE ?8 ESCAPE '\\'
+              OR unicode_lower(COALESCE(beschreibung, '')) LIKE ?8 ESCAPE '\\'
+              OR unicode_lower(COALESCE(verwendungszweck, '')) LIKE ?8 ESCAPE '\\'
+              OR unicode_lower(COALESCE(empfaenger_iban, '')) LIKE ?8 ESCAPE '\\'
+           ))
+         ORDER BY CASE WHEN zahlungsstatus = 'offen' THEN 0 ELSE 1 END,
+                  COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10)) DESC,
+                  id DESC",
+    )?;
+
+    let liste = stmt
+        .query_map(
+            params![
+                f.objekt_id,
+                f.einheit_id,
+                f.vertrag_id,
+                buchungsart,
+                zahlungsstatus,
+                kostenart,
+                jahr_str,
+                such_muster,
+            ],
+            buchung_aus_zeile,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(liste)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn buchungen_liste(
     state: State<'_, AppState>,
     filter: Option<BuchungsFilter>,
 ) -> AppResult<Vec<Buchung>> {
     let f = filter.unwrap_or_default();
-    state.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
-                    buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
-                    verwendungszweck, beschreibung, zahlungsdatum,
-                    leistungszeitraum_von, leistungszeitraum_bis,
-                    betrag_brutto_cent, lohnanteil_35a_cent
-             FROM buchungen
-             ORDER BY CASE WHEN zahlungsstatus = 'offen' THEN 0 ELSE 1 END,
-                      COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10)) DESC,
-                      id DESC",
-        )?;
-
-        let alle = stmt
-            .query_map([], buchung_aus_zeile)?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let such = f
-            .suchtext
-            .as_deref()
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty());
-
-        let gefiltert = alle
-            .into_iter()
-            .filter(|b| {
-                if let Some(oid) = f.objekt_id {
-                    if b.objekt_id != oid {
-                        return false;
-                    }
-                }
-                if let Some(eid) = f.einheit_id {
-                    if b.einheit_id != Some(eid) {
-                        return false;
-                    }
-                }
-                if let Some(vid) = f.vertrag_id {
-                    if b.vertrag_id != Some(vid) {
-                        return false;
-                    }
-                }
-                if let Some(ref art) = f.buchungsart {
-                    if !art.is_empty() && &b.buchungsart != art {
-                        return false;
-                    }
-                }
-                if let Some(ref st) = f.zahlungsstatus {
-                    if !st.is_empty() && &b.zahlungsstatus != st {
-                        return false;
-                    }
-                }
-                if let Some(ref ka) = f.kostenart {
-                    if !ka.is_empty() && b.kostenart.as_deref() != Some(ka.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(jahr) = f.jahr {
-                    let j_str = format!("{:04}", jahr);
-                    let ref_datum = b
-                        .zahlungsdatum
-                        .as_deref()
-                        .or(b.leistungszeitraum_von.as_deref());
-                    if !ref_datum.is_some_and(|d| d.starts_with(&j_str)) {
-                        return false;
-                    }
-                }
-                if let Some(ref q) = such {
-                    let match_text = [
-                        b.aussteller.as_deref(),
-                        b.beschreibung.as_deref(),
-                        b.verwendungszweck.as_deref(),
-                        b.empfaenger_iban.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|t| t.to_lowercase().contains(q));
-                    if !match_text {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        Ok(gefiltert)
-    })
+    state.with_conn(|conn| buchungen_liste_db(conn, &f))
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub fn buchung_speichern(
-    state: State<'_, AppState>,
+pub fn buchung_speichern_db(
+    conn: &mut Connection,
+    datenordner: &Path,
     id: Option<i64>,
     mut input: BuchungInput,
 ) -> AppResult<Buchung> {
@@ -1328,9 +1416,23 @@ pub fn buchung_speichern(
     let lz_von = opt_text_trim(&input.leistungszeitraum_von);
     let lz_bis = opt_text_trim(&input.leistungszeitraum_bis);
 
-    state.with_conn(|conn| {
+    let (gespeichert, zu_loeschen) = {
+        let tx = conn.transaction()?;
+        let mut alte_bank_ids = Vec::new();
+        let mut alte_beleg_ids = Vec::new();
+
         let buchung_id = if let Some(existing_id) = id {
-            let geaendert = conn.execute(
+            let alt: Option<(Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT beleg_id, bankumsatz_id FROM buchungen WHERE id = ?1",
+                    params![existing_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (alt_beleg_id, alt_bank_id) =
+                alt.ok_or_else(|| AppError::NichtGefunden(format!("Buchung ID {}", existing_id)))?;
+
+            tx.execute(
                 "UPDATE buchungen SET
                     objekt_id = ?1, einheit_id = ?2, vertrag_id = ?3, beleg_id = ?4,
                     bankumsatz_id = ?5, buchungsart = ?6, zahlungsstatus = ?7, kostenart = ?8,
@@ -1360,12 +1462,20 @@ pub fn buchung_speichern(
                     existing_id,
                 ],
             )?;
-            if geaendert == 0 {
-                return Err(AppError::NichtGefunden(format!("Buchung ID {}", existing_id)));
+
+            if let Some(old_bel) = alt_beleg_id {
+                if Some(old_bel) != input.beleg_id {
+                    alte_beleg_ids.push(old_bel);
+                }
+            }
+            if let Some(old_bank) = alt_bank_id {
+                if Some(old_bank) != input.bankumsatz_id {
+                    alte_bank_ids.push(old_bank);
+                }
             }
             existing_id
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO buchungen (
                     objekt_id, einheit_id, vertrag_id, beleg_id, bankumsatz_id,
                     buchungsart, zahlungsstatus, kostenart, aussteller, empfaenger_iban,
@@ -1393,11 +1503,27 @@ pub fn buchung_speichern(
                     input.lohnanteil_35a_cent,
                 ],
             )?;
-            conn.last_insert_rowid()
+            tx.last_insert_rowid()
         };
 
-        buchung_lesen(conn, buchung_id)
-    })
+        let pfade = verwaiste_referenzen_bereinigen(&tx, &alte_bank_ids, &alte_beleg_ids)?;
+        let buchung = buchung_lesen(&tx, buchung_id)?;
+        tx.commit()?;
+        (buchung, pfade)
+    };
+
+    entferne_beleg_dateien(datenordner, &zu_loeschen);
+    Ok(gespeichert)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn buchung_speichern(
+    state: State<'_, AppState>,
+    id: Option<i64>,
+    input: BuchungInput,
+) -> AppResult<Buchung> {
+    let datenordner = state.datenordner()?;
+    state.with_conn_mut(|conn| buchung_speichern_db(conn, &datenordner, id, input))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1419,12 +1545,37 @@ pub fn buchung_als_bezahlt_markieren(
     })
 }
 
+pub fn buchung_loeschen_db(conn: &mut Connection, datenordner: &Path, id: i64) -> AppResult<()> {
+    let zu_loeschen = {
+        let tx = conn.transaction()?;
+        let alt: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT beleg_id, bankumsatz_id FROM buchungen WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((alt_beleg_id, alt_bank_id)) = alt {
+            tx.execute("DELETE FROM buchungen WHERE id = ?1", params![id])?;
+            let bank_ids: Vec<i64> = alt_bank_id.into_iter().collect();
+            let beleg_ids: Vec<i64> = alt_beleg_id.into_iter().collect();
+            let pfade = verwaiste_referenzen_bereinigen(&tx, &bank_ids, &beleg_ids)?;
+            tx.commit()?;
+            pfade
+        } else {
+            tx.commit()?;
+            Vec::new()
+        }
+    };
+    entferne_beleg_dateien(datenordner, &zu_loeschen);
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn buchung_loeschen(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state.with_conn(|conn| {
-        conn.execute("DELETE FROM buchungen WHERE id = ?1", params![id])?;
-        Ok(())
-    })
+    let datenordner = state.datenordner()?;
+    state.with_conn_mut(|conn| buchung_loeschen_db(conn, &datenordner, id))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1488,7 +1639,7 @@ pub fn belege_liste(state: State<'_, AppState>) -> AppResult<Vec<Beleg>> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn beleg_datei_lesen(
+pub async fn beleg_datei_lesen(
     state: State<'_, AppState>,
     beleg_id: i64,
 ) -> AppResult<BelegDateiInhalt> {
@@ -1497,7 +1648,7 @@ pub fn beleg_datei_lesen(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn beleg_und_buchungen_speichern(
+pub async fn beleg_und_buchungen_speichern(
     state: State<'_, AppState>,
     input: BelegUndBuchungenSpeichernInput,
 ) -> AppResult<BelegUndBuchungenSpeichernErgebnis> {
@@ -1522,22 +1673,95 @@ pub fn anlage_v_berechnen(
     state.with_conn(|conn| anlage_v_berechnen_db(conn, jahr, objekt_id))
 }
 
+fn pfad_mit_vorfahre_kanonisieren(pfad: &Path) -> AppResult<PathBuf> {
+    let absolut = if pfad.is_absolute() {
+        pfad.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(pfad)
+    };
+    let mut aktuell = absolut.as_path();
+    let mut rest = Vec::new();
+    while !aktuell.exists() {
+        let name = aktuell.file_name().ok_or_else(|| {
+            AppError::Validierung("Der Zielpfad hat keinen gültigen Basisordner.".into())
+        })?;
+        rest.push(name.to_os_string());
+        aktuell = aktuell.parent().ok_or_else(|| {
+            AppError::Validierung("Der Zielpfad hat keinen gültigen Basisordner.".into())
+        })?;
+    }
+    let mut erg = aktuell.canonicalize()?;
+    for seg in rest.into_iter().rev() {
+        erg.push(seg);
+    }
+    Ok(erg)
+}
+
+pub fn text_datei_speichern_intern(
+    datenordner: Option<&Path>,
+    ziel_pfad: &Path,
+    inhalt: &str,
+) -> AppResult<()> {
+    if ziel_pfad
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(AppError::Validierung(
+            "Relative '..'-Pfadsegmente sind beim Speichern nicht erlaubt.".into(),
+        ));
+    }
+
+    let ext = ziel_pfad
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "csv" | "txt" | "md" | "json" | "svg" | "xml" | "html" | "htm"
+    ) {
+        return Err(AppError::Validierung(
+            "Nur Textdateien (.csv, .txt, .md, .json, .svg, .xml, .html) dürfen gespeichert werden."
+                .into(),
+        ));
+    }
+
+    if let Some(ordner) = datenordner {
+        if ordner.exists() {
+            let basis_canon = ordner.canonicalize()?;
+            let ziel_canon = pfad_mit_vorfahre_kanonisieren(ziel_pfad)?;
+            if ziel_canon == basis_canon || ziel_canon.starts_with(&basis_canon) {
+                return Err(AppError::Validierung(
+                    "Textdateien dürfen nicht innerhalb des Enhed-Datenordners gespeichert werden."
+                        .into(),
+                ));
+            }
+        }
+    }
+
+    if let Some(parent) = ziel_pfad.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(ziel_pfad, inhalt.as_bytes())?;
+    Ok(())
+}
+
 #[tauri::command(rename_all = "snake_case")]
-pub fn text_datei_speichern(ziel_pfad: String, inhalt: String) -> AppResult<()> {
+pub async fn text_datei_speichern(
+    state: State<'_, AppState>,
+    ziel_pfad: String,
+    inhalt: String,
+) -> AppResult<()> {
     let bereinigt = ziel_pfad.trim();
     if bereinigt.is_empty() {
         return Err(AppError::Validierung(
             "Bitte einen gültigen Zieldateipfad angeben.".into(),
         ));
     }
-    let pfad = PathBuf::from(bereinigt);
-    if let Some(parent) = pfad.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(&pfad, inhalt.as_bytes())?;
-    Ok(())
+    let datenordner = state.datenordner().ok();
+    text_datei_speichern_intern(datenordner.as_deref(), Path::new(bereinigt), &inhalt)
 }
 
 #[cfg(target_os = "windows")]
@@ -1751,5 +1975,223 @@ mod tests {
         let check2 = bestand_pruefen_intern(&conn, &bestand_dir).unwrap();
         assert!(!check2.alles_ok);
         assert_eq!(check2.geaenderte_belege.len(), 1);
+    }
+
+    #[test]
+    fn text_datei_speichern_blockiert_datenordner_und_nicht_text_endungen() {
+        let dir = tempdir().unwrap();
+        let datenordner = dir.path().join("bestand");
+        fs::create_dir_all(&datenordner).unwrap();
+        let export_dir = dir.path().join("export");
+        fs::create_dir_all(&export_dir).unwrap();
+
+        // Nicht erlaubte Endungen und ..-Traversal ablehnen
+        assert!(text_datei_speichern_intern(
+            Some(&datenordner),
+            &export_dir.join("programm.exe"),
+            "x"
+        )
+        .is_err());
+        assert!(text_datei_speichern_intern(
+            Some(&datenordner),
+            &export_dir.join("../ausbruch.csv"),
+            "a;b"
+        )
+        .is_err());
+
+        // Ziel im Datenordner ablehnen (auch wenn Unterordner noch nicht existiert)
+        assert!(text_datei_speichern_intern(
+            Some(&datenordner),
+            &datenordner.join("belege").join("export.csv"),
+            "a;b"
+        )
+        .is_err());
+
+        // Gültige Textdatei außerhalb des Datenordners wird gespeichert
+        let ok_pfad = export_dir.join("anlage_v.csv");
+        text_datei_speichern_intern(Some(&datenordner), &ok_pfad, "zeile1\n").unwrap();
+        assert_eq!(fs::read_to_string(&ok_pfad).unwrap(), "zeile1\n");
+    }
+
+    #[test]
+    fn vertrag_ende_vor_beginn_wird_abgelehnt() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        conn.execute_batch(
+            "INSERT INTO objekte (id, bezeichnung) VALUES (1, 'Hof');
+             INSERT INTO einheiten (id, objekt_id, bezeichnung, nutzungsart, wohnflaeche_hundertstel)
+             VALUES (1, 1, 'EG', 'vermietet', 8000);",
+        )
+        .unwrap();
+        let input: VertragInput = serde_json::from_value(serde_json::json!({
+            "einheit_id": 1,
+            "mietername": "Max Mustermann",
+            "vertragsbeginn": "2026-05-01",
+            "vertragsende": "2026-04-30",
+            "mietkonto_ab": "2026-05-01"
+        }))
+        .unwrap();
+        assert!(matches!(
+            vertrag_speichern_db(&mut conn, None, input),
+            Err(AppError::Validierung(_))
+        ));
+    }
+
+    #[test]
+    fn buchungen_liste_sql_filter_inkl_erstellt_am_fallback_und_unicode_suche() {
+        let dir = tempdir().unwrap();
+        let (conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        conn.execute(
+            "INSERT INTO objekte (id, bezeichnung) VALUES (1, 'Haus Eins'), (2, 'Haus Zwei')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, aussteller, zahlungsdatum, betrag_brutto_cent, erstellt_am)
+             VALUES (1, 'ausgabe', 'offen', 'instandhaltung', 'MÜLLER GMBH', NULL, -12000, '2026-04-01 10:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, aussteller, zahlungsdatum, betrag_brutto_cent, erstellt_am)
+             VALUES (2, 'ausgabe', 'bezahlt', 'versicherung', 'Allianz', '2025-05-01', -30000, '2025-05-01 10:00:00')",
+            [],
+        )
+        .unwrap();
+
+        // Jahr 2026 greift auf erstellt_am-Fallback für offene Buchung ohne Zahlungsdatum/Leistungszeitraum
+        let f_jahr = BuchungsFilter {
+            jahr: Some(2026),
+            ..Default::default()
+        };
+        let erg_jahr = buchungen_liste_db(&conn, &f_jahr).unwrap();
+        assert_eq!(erg_jahr.len(), 1);
+        assert_eq!(erg_jahr[0].aussteller.as_deref(), Some("MÜLLER GMBH"));
+
+        // Unicode-Suchtext + Wildcard-Schutz
+        let f_suche = BuchungsFilter {
+            suchtext: Some("müller".into()),
+            ..Default::default()
+        };
+        assert_eq!(buchungen_liste_db(&conn, &f_suche).unwrap().len(), 1);
+
+        let f_wildcard = BuchungsFilter {
+            suchtext: Some("100%".into()),
+            ..Default::default()
+        };
+        assert!(buchungen_liste_db(&conn, &f_wildcard).unwrap().is_empty());
+    }
+
+    #[test]
+    fn verwaiste_bankumsaetze_und_belege_werden_bei_loeschen_und_update_aufgeraeumt() {
+        let dir = tempdir().unwrap();
+        let bestand_dir = dir.path().join("bestand");
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(&bestand_dir).unwrap();
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus Süd')", [])
+            .unwrap();
+        let obj_id = conn.last_insert_rowid();
+
+        let quell_pdf = dir.path().join("rechnung.pdf");
+        fs::write(&quell_pdf, b"%PDF-1.4 Rechnung").unwrap();
+        let saved = archiv_speichern(
+            &mut conn,
+            &bestand_dir,
+            &BelegUndBuchungenSpeichernInput {
+                quell_pfad: Some(quell_pdf.to_string_lossy().to_string()),
+                datei_base64: None,
+                original_dateiname: "rechnung.pdf".into(),
+                mime_type: "application/pdf".into(),
+                belegdatum: Some("2026-04-10".into()),
+                aussteller: "Sanitär Test".into(),
+                gesamtbetrag_cent: -10000,
+                objekt_id: obj_id,
+                buchungen: vec![BelegArchivBuchungInput {
+                    objekt_id: obj_id,
+                    einheit_id: None,
+                    vertrag_id: None,
+                    buchungsart: "ausgabe".into(),
+                    zahlungsstatus: "offen".into(),
+                    kostenart: Some("instandhaltung".into()),
+                    aussteller: Some("Sanitär Test".into()),
+                    empfaenger_iban: None,
+                    verwendungszweck: None,
+                    beschreibung: None,
+                    zahlungsdatum: None,
+                    leistungszeitraum_von: None,
+                    leistungszeitraum_bis: None,
+                    betrag_brutto_cent: -10000,
+                    lohnanteil_35a_cent: 0,
+                }],
+            },
+        )
+        .unwrap();
+        let buchung_id = saved.buchungen[0].id;
+        let archiv_pfad = bestand_dir.join(&saved.beleg.relativer_pfad);
+        assert!(archiv_pfad.is_file());
+
+        // Bankumsatz als zugeordnet verknüpfen
+        conn.execute(
+            "INSERT INTO bankumsaetze (buchungstag, betrag_cent, duplikat_hash, status)
+             VALUES ('2026-04-12', -10000, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'zugeordnet')",
+            [],
+        )
+        .unwrap();
+        let bank_id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE buchungen SET bankumsatz_id = ?1, zahlungsstatus = 'bezahlt', zahlungsdatum = '2026-04-12' WHERE id = ?2",
+            params![bank_id, buchung_id],
+        )
+        .unwrap();
+
+        // 1. Update entfernt Verknüpfung zum Bankumsatz -> Bankumsatz wird wieder 'offen'
+        let mut update_input: BuchungInput = serde_json::from_value(serde_json::json!({
+            "objekt_id": obj_id,
+            "beleg_id": saved.beleg.id,
+            "bankumsatz_id": null,
+            "buchungsart": "ausgabe",
+            "zahlungsstatus": "offen",
+            "kostenart": "instandhaltung",
+            "aussteller": "Sanitär Test",
+            "betrag_brutto_cent": -10000,
+            "lohnanteil_35a_cent": 0
+        }))
+        .unwrap();
+        buchung_speichern_db(&mut conn, &bestand_dir, Some(buchung_id), update_input.clone())
+            .unwrap();
+        let status_nach_update: String = conn
+            .query_row(
+                "SELECT status FROM bankumsaetze WHERE id = ?1",
+                params![bank_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_nach_update, "offen");
+        assert!(archiv_pfad.is_file());
+
+        // 2. Buchung wieder mit Bankumsatz verknüpfen und Objekt löschen -> Bankumsatz wieder 'offen' & Beleg + Datei gelöscht
+        conn.execute(
+            "UPDATE bankumsaetze SET status = 'zugeordnet' WHERE id = ?1",
+            params![bank_id],
+        )
+        .unwrap();
+        update_input.bankumsatz_id = Some(bank_id);
+        update_input.zahlungsstatus = "bezahlt".into();
+        update_input.zahlungsdatum = Some("2026-04-12".into());
+        buchung_speichern_db(&mut conn, &bestand_dir, Some(buchung_id), update_input).unwrap();
+
+        objekt_loeschen_db(&mut conn, &bestand_dir, obj_id).unwrap();
+        let status_nach_obj_del: String = conn
+            .query_row(
+                "SELECT status FROM bankumsaetze WHERE id = ?1",
+                params![bank_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_nach_obj_del, "offen");
+        let beleg_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM belege", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(beleg_cnt, 0);
+        assert!(!archiv_pfad.exists());
     }
 }

@@ -1,5 +1,12 @@
 # Versionshinweise
 
+## 0.3.2
+
+- **Belege & Bankimport:** Verwaiste Bankumsätze werden beim Löschen oder Ändern einer Buchung automatisch wieder auf `offen` zurückgesetzt, verwaiste Belege samt Archivdatei sauber aufgeräumt. Der Kontoabgleich prüft nun auch die exakte Betragsübereinstimmung.
+- **CSV-Import & Suche:** Unterstützung für UTF-16-CSV-Dateien, strengere Tausendertrennzeichen-Prüfung, verbesserte Duplikaterkennung bei fehlender IBAN sowie schnellere Suche und Filterung über alle Buchungen (inkl. Umlauten).
+- **Sicherheit & Stabilität:** Striktere Pfad- und Größenprüfung (50 MB) beim Belegarchiv, geschützter Textdatei-Export außerhalb des Datenordners sowie durchgängige Fokus-Führung und Tastaturbedienung (`Tab`, `Shift+Tab`, `Escape`) in allen Dialogen.
+- **Leistung & Oberfläche:** Schnellerer Programmstart durch gezielte Bundle-Aufteilung und Bedarfs-Laden der PDF-Vorschau, flüssigere Objektansicht ohne Einzelabfragen, einheitlicher Seitenkopf (`PageHeader`) über alle Hauptansichten hinweg sowie **Einstellungen** als Pop-up-Dialog mit vertikaler Kategorie-Navigation.
+
 ## 0.3.1
 
 - Auf der Beispielübersicht führt **Zur Einrichtung** zurück zur Startauswahl. Beim Verlassen des Beispiels wird kein leerer Bestand mehr automatisch angelegt.

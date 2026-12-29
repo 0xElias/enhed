@@ -616,7 +616,7 @@ export function MedienAkte({
       }}
     >
       <div inert={!!optimiererMedium || !!previewMedium || !!loeschen}
-        className="card w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+        className="card w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
         {/* Kopfzeile */}
         <div className="flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4 shrink-0">
           <div className="min-w-0">
@@ -1105,7 +1105,7 @@ export function MedienAkte({
             }
           }}
         >
-          <div className="card w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+          <div className="card w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
               <div className="min-w-0">
                 <h3

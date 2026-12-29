@@ -226,6 +226,76 @@ function nextDemoId(): number {
   return demoStore.nextId;
 }
 
+function buildMinimalValidPdf(text: string): string {
+  const safeText = text.replace(/[()\\]/g, "\\$&");
+  const streamBody = `BT\n/F1 14 Tf\n50 750 Td\n(${safeText}) Tj\nET\n`;
+  const objects = [
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+    "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+    `4 0 obj\n<< /Length ${streamBody.length} >>\nstream\n${streamBody}endstream\nendobj\n`,
+    "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return pdf;
+}
+
+const SAMPLE_ENERGIEAUSWEIS_PDF = buildMinimalValidPdf(
+  "Bedarfsausweis Lindenstrasse 14 - 112 kWh/(m2*a)",
+);
+
+function cleanupDemoOrphanRefs(
+  bankIds: Iterable<number | null | undefined>,
+  belegIds: Iterable<number | null | undefined>,
+): void {
+  const bankSet = new Set<number>();
+  for (const id of bankIds) {
+    if (id !== null && id !== undefined) bankSet.add(id);
+  }
+  for (const bid of bankSet) {
+    if (!demoStore.buchungen.some((b) => b.bankumsatz_id === bid)) {
+      const u = demoStore.bankumsaetze.find((item) => item.id === bid);
+      if (u && u.status === "zugeordnet") {
+        u.status = "offen";
+      }
+    }
+  }
+
+  const belegSet = new Set<number>();
+  for (const id of belegIds) {
+    if (id !== null && id !== undefined) belegSet.add(id);
+  }
+  for (const belId of belegSet) {
+    if (!demoStore.buchungen.some((b) => b.beleg_id === belId)) {
+      demoStore.belege = demoStore.belege.filter((bel) => bel.id !== belId);
+      delete demoStore.belegDateien[belId];
+    }
+  }
+}
+
+function deleteDemoMedien(predicate: (m: Medium) => boolean): void {
+  const keep: Medium[] = [];
+  for (const m of demoStore.medien) {
+    if (predicate(m)) {
+      delete demoStore.medienDateien[m.id];
+    } else {
+      keep.push(m);
+    }
+  }
+  demoStore.medien = keep;
+}
+
 function seedDemoBestand(ordner?: string): void {
   const jahr = new Date().getFullYear();
   const vorjahr = jahr - 1;
@@ -795,7 +865,7 @@ function seedDemoBestand(ordner?: string): void {
         datei_relativ: "medien/lindenstrasse-14/energieausweis_lindenstrasse-14.pdf",
         original_dateiname: "Energieausweis_Lindenstrasse_14.pdf",
         mime_type: "application/pdf",
-        groesse_bytes: 120,
+        groesse_bytes: SAMPLE_ENERGIEAUSWEIS_PDF.length,
         sha256: "a3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         erstellt_am: `${jahr}-01-10 10:05:00`,
       },
@@ -855,7 +925,7 @@ function seedDemoBestand(ordner?: string): void {
         medium_id: 82,
         dateiname: "Energieausweis_Lindenstrasse_14.pdf",
         mime_type: "application/pdf",
-        base64_daten: btoa("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF"),
+        base64_daten: btoa(SAMPLE_ENERGIEAUSWEIS_PDF),
       },
       83: {
         medium_id: 83,
@@ -2418,22 +2488,90 @@ function parseDemoCsvDatum(raw: string): string | null {
 }
 
 // ============================================================================
+// Leichter Read-Cache mit TTL + In-Flight-Deduplizierung & Mutations-Invalidierung
+// ============================================================================
+
+const READ_CACHE_TTL_MS = 10_000;
+const readCache = new Map<string, { value: unknown; expiresAt: number }>();
+const inFlightReads = new Map<string, Promise<unknown>>();
+let cacheEpoch = 0;
+
+export function invalidateReadCache(): void {
+  cacheEpoch += 1;
+  readCache.clear();
+  inFlightReads.clear();
+}
+
+function cloneCached<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item && typeof item === "object" ? { ...(item as Record<string, unknown>) } : item,
+    ) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    return { ...(value as Record<string, unknown>) } as T;
+  }
+  return value;
+}
+
+async function cachedRead<T>(key: string, loader: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const hit = readCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    return cloneCached(hit.value as T);
+  }
+  const pending = inFlightReads.get(key);
+  if (pending) {
+    return cloneCached((await pending) as T);
+  }
+  const epochAtStart = cacheEpoch;
+  const promise = loader()
+    .then((res) => {
+      if (epochAtStart === cacheEpoch) {
+        readCache.set(key, {
+          value: cloneCached(res),
+          expiresAt: Date.now() + READ_CACHE_TTL_MS,
+        });
+      }
+      return res;
+    })
+    .finally(() => {
+      if (inFlightReads.get(key) === promise) {
+        inFlightReads.delete(key);
+      }
+    });
+  inFlightReads.set(key, promise);
+  return cloneCached(await promise);
+}
+
+async function withCacheInvalidation<T>(fn: () => Promise<T>): Promise<T> {
+  invalidateReadCache();
+  try {
+    return await fn();
+  } finally {
+    invalidateReadCache();
+  }
+}
+
+// ============================================================================
 // Öffentliche IPC-API (delegiert an Tauri `invoke` oder Demo-Fallback)
 // ============================================================================
 
 export async function einstellungen_laden(): Promise<Einstellungen> {
-  if (isTauriRuntime()) {
-    return invoke<Einstellungen>("einstellungen_laden");
-  }
-  return {
-    ...demoStore.einstellungen,
-    hat_api_schluessel: demoStore.hatApiSchluessel,
-    instandhaltung_ruecklage_aktiv:
-      demoStore.einstellungen.instandhaltung_ruecklage_aktiv ?? false,
-    instandhaltung_satz_cent_pro_qm:
-      demoStore.einstellungen.instandhaltung_satz_cent_pro_qm ??
-      STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
-  };
+  return cachedRead("einstellungen_laden", async () => {
+    if (isTauriRuntime()) {
+      return invoke<Einstellungen>("einstellungen_laden");
+    }
+    return {
+      ...demoStore.einstellungen,
+      hat_api_schluessel: demoStore.hatApiSchluessel,
+      instandhaltung_ruecklage_aktiv:
+        demoStore.einstellungen.instandhaltung_ruecklage_aktiv ?? false,
+      instandhaltung_satz_cent_pro_qm:
+        demoStore.einstellungen.instandhaltung_satz_cent_pro_qm ??
+        STANDARD_INSTANDHALTUNG_SATZ_CENT_PRO_QM,
+    };
+  });
 }
 
 export async function einstellungen_speichern(
@@ -2443,56 +2581,62 @@ export async function einstellungen_speichern(
   if (!Number.isFinite(satz) || !Number.isInteger(satz) || satz < 0) {
     throw new Error("Der Instandhaltungssatz darf nicht negativ sein.");
   }
-  if (isTauriRuntime()) {
-    return invoke<Einstellungen>("einstellungen_speichern", { einstellungen });
-  }
-  demoStore.einstellungen = {
-    ...einstellungen,
-    hat_api_schluessel: demoStore.hatApiSchluessel,
-    instandhaltung_ruecklage_aktiv: Boolean(
-      einstellungen.instandhaltung_ruecklage_aktiv,
-    ),
-    instandhaltung_satz_cent_pro_qm: satz,
-  };
-  return { ...demoStore.einstellungen };
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Einstellungen>("einstellungen_speichern", { einstellungen });
+    }
+    demoStore.einstellungen = {
+      ...einstellungen,
+      hat_api_schluessel: demoStore.hatApiSchluessel,
+      instandhaltung_ruecklage_aktiv: Boolean(
+        einstellungen.instandhaltung_ruecklage_aktiv,
+      ),
+      instandhaltung_satz_cent_pro_qm: satz,
+    };
+    return { ...demoStore.einstellungen };
+  });
 }
 
 export async function datenordner_waehlen_und_oeffnen(
   pfad: string,
 ): Promise<DatenordnerStatus> {
-  if (isTauriRuntime()) {
-    return invoke<DatenordnerStatus>("datenordner_waehlen_und_oeffnen", {
-      pfad,
-    });
-  }
-  return aktiviereDemoOrdner(pfad, pfad.split(/[\\/]/).filter(Boolean).pop() ?? "Mein Bestand");
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<DatenordnerStatus>("datenordner_waehlen_und_oeffnen", {
+        pfad,
+      });
+    }
+    return aktiviereDemoOrdner(pfad, pfad.split(/[\\/]/).filter(Boolean).pop() ?? "Mein Bestand");
+  });
 }
 
 export async function bestand_neu_anlegen(
   name: string,
   pfad?: string | null,
 ): Promise<DatenordnerStatus> {
-  if (isTauriRuntime()) {
-    return invoke<DatenordnerStatus>("bestand_neu_anlegen", {
-      name,
-      pfad: pfad ?? null,
-    });
-  }
-  const slug =
-    name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "") || "bestand";
-  const basis =
-    pfad?.trim() ||
-    `C:\\Users\\Vermieter\\AppData\\Local\\Enhed\\bestaende\\${slug}`;
-  let ziel = basis;
-  let nr = 2;
-  while (!pfad?.trim() && demoBestaende.has(normalizeBestandScopeKey(ziel)!)) {
-    ziel = basis + "-" + nr++;
-  }
-  return aktiviereDemoOrdner(ziel, name.trim(), true);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<DatenordnerStatus>("bestand_neu_anlegen", {
+        name,
+        pfad: pfad ?? null,
+      });
+    }
+    const slug =
+      name
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "bestand";
+    const basis =
+      pfad?.trim() ||
+      `C:\\Users\\Vermieter\\AppData\\Local\\Enhed\\bestaende\\${slug}`;
+    let ziel = basis;
+    let nr = 2;
+    while (!pfad?.trim() && demoBestaende.has(normalizeBestandScopeKey(ziel)!)) {
+      ziel = basis + "-" + nr++;
+    }
+    return aktiviereDemoOrdner(ziel, name.trim(), true);
+  });
 }
 
 export async function bestand_pruefen(): Promise<BestandPruefErgebnis> {
@@ -2561,21 +2705,25 @@ export async function datenordner_status(): Promise<DatenordnerStatus> {
 export async function ki_api_schluessel_speichern(
   schluessel: string,
 ): Promise<boolean> {
-  if (isTauriRuntime()) {
-    return invoke<boolean>("ki_api_schluessel_speichern", { schluessel });
-  }
-  demoStore.hatApiSchluessel = schluessel.trim().length > 0;
-  demoStore.einstellungen.hat_api_schluessel = demoStore.hatApiSchluessel;
-  return demoStore.hatApiSchluessel;
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("ki_api_schluessel_speichern", { schluessel });
+    }
+    demoStore.hatApiSchluessel = schluessel.trim().length > 0;
+    demoStore.einstellungen.hat_api_schluessel = demoStore.hatApiSchluessel;
+    return demoStore.hatApiSchluessel;
+  });
 }
 
 export async function ki_api_schluessel_loeschen(): Promise<boolean> {
-  if (isTauriRuntime()) {
-    return invoke<boolean>("ki_api_schluessel_loeschen");
-  }
-  demoStore.hatApiSchluessel = false;
-  demoStore.einstellungen.hat_api_schluessel = false;
-  return true;
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("ki_api_schluessel_loeschen");
+    }
+    demoStore.hatApiSchluessel = false;
+    demoStore.einstellungen.hat_api_schluessel = false;
+    return true;
+  });
 }
 
 export async function sicherung_erstellen(): Promise<SicherungErgebnis> {
@@ -2600,13 +2748,15 @@ export async function sicherung_erstellen(): Promise<SicherungErgebnis> {
 export async function beispielbestand_laden(
   ordner?: string | null,
 ): Promise<DatenordnerStatus> {
-  if (isTauriRuntime()) {
-    return invoke<DatenordnerStatus>("beispielbestand_laden", {
-      pfad: ordner ?? null,
-    });
-  }
-  seedDemoBestand(ordner ?? undefined);
-  return datenordner_status();
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<DatenordnerStatus>("beispielbestand_laden", {
+        pfad: ordner ?? null,
+      });
+    }
+    seedDemoBestand(ordner ?? undefined);
+    return datenordner_status();
+  });
 }
 
 export async function dialog_ordner_waehlen(): Promise<string | null> {
@@ -2658,69 +2808,159 @@ export async function dialog_medien_waehlen(): Promise<string[]> {
 // ---- Objekte, Einheiten, Personen ----
 
 export async function objekte_liste(): Promise<Objekt[]> {
-  if (isTauriRuntime()) return invoke<Objekt[]>("objekte_liste");
-  return [...demoStore.objekte];
+  return cachedRead("objekte_liste", async () => {
+    if (isTauriRuntime()) return invoke<Objekt[]>("objekte_liste");
+    return [...demoStore.objekte];
+  });
 }
 
 export async function objekt_speichern(
   id: number | null,
   input: ObjektInput,
 ): Promise<Objekt> {
-  if (isTauriRuntime()) {
-    return invoke<Objekt>("objekt_speichern", { id, input });
-  }
-  if (id !== null) {
-    const idx = demoStore.objekte.findIndex((o) => o.id === id);
-    if (idx >= 0) {
-      demoStore.objekte[idx] = { id, ...input };
-      return demoStore.objekte[idx];
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Objekt>("objekt_speichern", { id, input });
     }
-  }
-  const created: Objekt = { id: nextDemoId(), ...input };
-  demoStore.objekte.push(created);
-  return created;
+    if (id !== null) {
+      const idx = demoStore.objekte.findIndex((o) => o.id === id);
+      if (idx >= 0) {
+        demoStore.objekte[idx] = { id, ...input };
+        return demoStore.objekte[idx];
+      }
+    }
+    const created: Objekt = { id: nextDemoId(), ...input };
+    demoStore.objekte.push(created);
+    return created;
+  });
 }
 
 export async function objekt_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("objekt_loeschen", { id });
-  demoStore.objekte = demoStore.objekte.filter((o) => o.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("objekt_loeschen", { id });
+    const einheitIds = new Set(
+      demoStore.einheiten.filter((e) => e.objekt_id === id).map((e) => e.id),
+    );
+    const vertragIds = new Set(
+      demoStore.vertraege
+        .filter((v) => einheitIds.has(v.einheit_id))
+        .map((v) => v.id),
+    );
+    const removedBuchungen = demoStore.buchungen.filter((b) => b.objekt_id === id);
+
+    demoStore.objekte = demoStore.objekte.filter((o) => o.id !== id);
+    demoStore.einheiten = demoStore.einheiten.filter((e) => e.objekt_id !== id);
+    demoStore.personen = demoStore.personen.filter(
+      (p) => !einheitIds.has(p.einheit_id),
+    );
+    demoStore.vertraege = demoStore.vertraege.filter(
+      (v) => !einheitIds.has(v.einheit_id),
+    );
+    demoStore.mietkonditionen = demoStore.mietkonditionen.filter(
+      (k) => !vertragIds.has(k.vertrag_id),
+    );
+    demoStore.buchungen = demoStore.buchungen.filter((b) => b.objekt_id !== id);
+    cleanupDemoOrphanRefs(
+      removedBuchungen.map((b) => b.bankumsatz_id),
+      removedBuchungen.map((b) => b.beleg_id),
+    );
+    deleteDemoMedien(
+      (m) =>
+        m.objekt_id === id ||
+        (m.einheit_id !== null && einheitIds.has(m.einheit_id)) ||
+        (m.vertrag_id !== null && vertragIds.has(m.vertrag_id)),
+    );
+    for (const d of demoStore.darlehen) {
+      d.objekte = d.objekte.filter((o) => o.objekt_id !== id);
+    }
+    const zaehlerIds = new Set(
+      demoStore.zaehler.filter((z) => z.objekt_id === id).map((z) => z.id),
+    );
+    demoStore.zaehler = demoStore.zaehler.filter((z) => z.objekt_id !== id);
+    demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter(
+      (s) => !zaehlerIds.has(s.zaehler_id),
+    );
+    demoStore.nkUmlageschluessel = demoStore.nkUmlageschluessel.filter(
+      (s) => s.objekt_id !== id,
+    );
+    demoStore.nkDirektzuordnungen = demoStore.nkDirektzuordnungen.filter(
+      (d) => d.objekt_id !== id,
+    );
+    const prefix = `${id}|`;
+    for (const key of Object.keys(demoStore.nkAbrechnungen)) {
+      if (key.startsWith(prefix)) {
+        delete demoStore.nkAbrechnungen[key];
+      }
+    }
+  });
 }
 
 export async function einheiten_liste(
   objektId?: number | null,
 ): Promise<Einheit[]> {
-  if (isTauriRuntime()) {
-    return invoke<Einheit[]>("einheiten_liste", {
-      objekt_id: objektId ?? null,
-    });
-  }
-  return objektId
-    ? demoStore.einheiten.filter((e) => e.objekt_id === objektId)
-    : [...demoStore.einheiten];
+  return cachedRead(`einheiten_liste:${objektId ?? "all"}`, async () => {
+    if (isTauriRuntime()) {
+      return invoke<Einheit[]>("einheiten_liste", {
+        objekt_id: objektId ?? null,
+      });
+    }
+    return objektId
+      ? demoStore.einheiten.filter((e) => e.objekt_id === objektId)
+      : [...demoStore.einheiten];
+  });
 }
 
 export async function einheit_speichern(
   id: number | null,
   input: EinheitInput,
 ): Promise<Einheit> {
-  if (isTauriRuntime()) {
-    return invoke<Einheit>("einheit_speichern", { id, input });
-  }
-  if (id !== null) {
-    const idx = demoStore.einheiten.findIndex((e) => e.id === id);
-    if (idx >= 0) {
-      demoStore.einheiten[idx] = { id, ...input };
-      return demoStore.einheiten[idx];
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Einheit>("einheit_speichern", { id, input });
     }
-  }
-  const created: Einheit = { id: nextDemoId(), ...input };
-  demoStore.einheiten.push(created);
-  return created;
+    if (id !== null) {
+      const idx = demoStore.einheiten.findIndex((e) => e.id === id);
+      if (idx >= 0) {
+        demoStore.einheiten[idx] = { id, ...input };
+        return demoStore.einheiten[idx];
+      }
+    }
+    const created: Einheit = { id: nextDemoId(), ...input };
+    demoStore.einheiten.push(created);
+    return created;
+  });
 }
 
 export async function einheit_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("einheit_loeschen", { id });
-  demoStore.einheiten = demoStore.einheiten.filter((e) => e.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("einheit_loeschen", { id });
+    const vertragIds = new Set(
+      demoStore.vertraege.filter((v) => v.einheit_id === id).map((v) => v.id),
+    );
+    demoStore.einheiten = demoStore.einheiten.filter((e) => e.id !== id);
+    demoStore.personen = demoStore.personen.filter((p) => p.einheit_id !== id);
+    demoStore.vertraege = demoStore.vertraege.filter((v) => v.einheit_id !== id);
+    demoStore.mietkonditionen = demoStore.mietkonditionen.filter(
+      (k) => !vertragIds.has(k.vertrag_id),
+    );
+    demoStore.buchungen = demoStore.buchungen.map((b) => ({
+      ...b,
+      einheit_id: b.einheit_id === id ? null : b.einheit_id,
+      vertrag_id:
+        b.vertrag_id !== null && vertragIds.has(b.vertrag_id) ? null : b.vertrag_id,
+    }));
+    deleteDemoMedien(
+      (m) =>
+        m.einheit_id === id ||
+        (m.vertrag_id !== null && vertragIds.has(m.vertrag_id)),
+    );
+    demoStore.zaehler = demoStore.zaehler.map((z) =>
+      z.einheit_id === id ? { ...z, einheit_id: null } : z,
+    );
+    demoStore.nkDirektzuordnungen = demoStore.nkDirektzuordnungen.filter(
+      (d) => d.einheit_id !== id,
+    );
+  });
 }
 
 export async function einheit_personen_liste(
@@ -2736,76 +2976,110 @@ export async function einheit_personen_liste(
     .sort((a, b) => b.gueltig_ab.localeCompare(a.gueltig_ab));
 }
 
+export async function einheit_personen_alle(): Promise<EinheitPerson[]> {
+  return cachedRead("einheit_personen_alle", async () => {
+    if (isTauriRuntime()) {
+      return invoke<EinheitPerson[]>("einheit_personen_alle");
+    }
+    return [...demoStore.personen]
+      .sort(
+        (a, b) =>
+          a.einheit_id - b.einheit_id ||
+          b.gueltig_ab.localeCompare(a.gueltig_ab),
+      )
+      .map((p) => ({ ...p }));
+  });
+}
+
 export async function einheit_person_speichern(
   input: EinheitPersonInput,
 ): Promise<EinheitPerson> {
-  if (isTauriRuntime()) {
-    return invoke<EinheitPerson>("einheit_person_speichern", { input });
-  }
-  const created: EinheitPerson = { id: nextDemoId(), ...input };
-  demoStore.personen.push(created);
-  return created;
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<EinheitPerson>("einheit_person_speichern", { input });
+    }
+    const created: EinheitPerson = { id: nextDemoId(), ...input };
+    demoStore.personen.push(created);
+    return created;
+  });
 }
 
 export async function einheit_person_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("einheit_person_loeschen", { id });
-  demoStore.personen = demoStore.personen.filter((p) => p.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("einheit_person_loeschen", { id });
+    demoStore.personen = demoStore.personen.filter((p) => p.id !== id);
+  });
 }
 
 // ---- Verträge & Mietkonditionen ----
 
 export async function vertraege_liste(): Promise<Vertrag[]> {
-  if (isTauriRuntime()) return invoke<Vertrag[]>("vertraege_liste");
-  return [...demoStore.vertraege];
+  return cachedRead("vertraege_liste", async () => {
+    if (isTauriRuntime()) return invoke<Vertrag[]>("vertraege_liste");
+    return [...demoStore.vertraege];
+  });
 }
 
 export async function vertrag_speichern(
   id: number | null,
   input: VertragInput,
 ): Promise<Vertrag> {
-  if (isTauriRuntime()) {
-    return invoke<Vertrag>("vertrag_speichern", { id, input });
-  }
-  const { erste_miete, ...vertrag } = input;
-  if (id !== null) {
-    if (erste_miete) throw new Error("Die erste Miete ist nur bei einem neuen Vertrag möglich.");
-    const idx = demoStore.vertraege.findIndex((v) => v.id === id);
-    if (idx < 0) throw new Error(`Vertrag ${id} nicht gefunden.`);
-    demoStore.vertraege[idx] = { ...vertrag, id };
-    return demoStore.vertraege[idx];
-  }
-  if (erste_miete) {
-    const datum = parseIsoParts(erste_miete.gueltig_ab);
-    const betraege = [erste_miete.kaltmiete_cent, erste_miete.nk_vorauszahlung_cent];
-    if (!datum || datum[0] < 1900 || datum[0] > 2200 ||
-        betraege.some(cent => !Number.isSafeInteger(cent) || cent < 0)) {
-      throw new Error("Bitte prüfen Sie das Datum und die Beträge der ersten Miete.");
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Vertrag>("vertrag_speichern", { id, input });
     }
-  }
-  const created: Vertrag = { ...vertrag, id: nextDemoId() };
-  if (erste_miete) {
-    demoStore.mietkonditionen.push({ ...erste_miete, id: nextDemoId(), vertrag_id: created.id });
-  }
-  demoStore.vertraege.push(created);
-  return created;
+    const { erste_miete, ...vertrag } = input;
+    if (id !== null) {
+      if (erste_miete) throw new Error("Die erste Miete ist nur bei einem neuen Vertrag möglich.");
+      const idx = demoStore.vertraege.findIndex((v) => v.id === id);
+      if (idx < 0) throw new Error(`Vertrag ${id} nicht gefunden.`);
+      demoStore.vertraege[idx] = { ...vertrag, id };
+      return demoStore.vertraege[idx];
+    }
+    if (erste_miete) {
+      const datum = parseIsoParts(erste_miete.gueltig_ab);
+      const betraege = [erste_miete.kaltmiete_cent, erste_miete.nk_vorauszahlung_cent];
+      if (!datum || datum[0] < 1900 || datum[0] > 2200 ||
+          betraege.some(cent => !Number.isSafeInteger(cent) || cent < 0)) {
+        throw new Error("Bitte prüfen Sie das Datum und die Beträge der ersten Miete.");
+      }
+    }
+    const created: Vertrag = { ...vertrag, id: nextDemoId() };
+    if (erste_miete) {
+      demoStore.mietkonditionen.push({ ...erste_miete, id: nextDemoId(), vertrag_id: created.id });
+    }
+    demoStore.vertraege.push(created);
+    return created;
+  });
 }
 
 export async function vertrag_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("vertrag_loeschen", { id });
-  demoStore.vertraege = demoStore.vertraege.filter((v) => v.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("vertrag_loeschen", { id });
+    demoStore.vertraege = demoStore.vertraege.filter((v) => v.id !== id);
+    demoStore.mietkonditionen = demoStore.mietkonditionen.filter(
+      (k) => k.vertrag_id !== id,
+    );
+    demoStore.buchungen = demoStore.buchungen.map((b) =>
+      b.vertrag_id === id ? { ...b, vertrag_id: null } : b,
+    );
+    deleteDemoMedien((m) => m.vertrag_id === id);
+  });
 }
 
 export async function mietkonditionen_liste(
   vertragId: number | null,
 ): Promise<Mietkondition[]> {
-  if (isTauriRuntime()) {
-    return invoke<Mietkondition[]>("mietkonditionen_liste", {
-      vertrag_id: vertragId,
-    });
-  }
-  return demoStore.mietkonditionen
-    .filter((k) => vertragId === null || k.vertrag_id === vertragId)
-    .sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+  return cachedRead(`mietkonditionen_liste:${vertragId ?? "all"}`, async () => {
+    if (isTauriRuntime()) {
+      return invoke<Mietkondition[]>("mietkonditionen_liste", {
+        vertrag_id: vertragId,
+      });
+    }
+    return demoStore.mietkonditionen
+      .filter((k) => vertragId === null || k.vertrag_id === vertragId)
+      .sort((a, b) => a.gueltig_ab.localeCompare(b.gueltig_ab));
+  });
 }
 
 export async function mietkonditionen_nach_vertrag(): Promise<Record<number, Mietkondition[]>> {
@@ -2819,21 +3093,25 @@ export async function mietkonditionen_nach_vertrag(): Promise<Record<number, Mie
 export async function mietkondition_speichern(
   input: MietkonditionInput,
 ): Promise<Mietkondition> {
-  if (isTauriRuntime()) {
-    return invoke<Mietkondition>("mietkondition_speichern", { input });
-  }
-  const vorhanden = demoStore.mietkonditionen.find(
-    k => k.vertrag_id === input.vertrag_id && k.gueltig_ab === input.gueltig_ab,
-  );
-  if (vorhanden) return Object.assign(vorhanden, input);
-  const created: Mietkondition = { id: nextDemoId(), ...input };
-  demoStore.mietkonditionen.push(created);
-  return created;
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Mietkondition>("mietkondition_speichern", { input });
+    }
+    const vorhanden = demoStore.mietkonditionen.find(
+      k => k.vertrag_id === input.vertrag_id && k.gueltig_ab === input.gueltig_ab,
+    );
+    if (vorhanden) return Object.assign(vorhanden, input);
+    const created: Mietkondition = { id: nextDemoId(), ...input };
+    demoStore.mietkonditionen.push(created);
+    return created;
+  });
 }
 
 export async function mietkondition_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("mietkondition_loeschen", { id });
-  demoStore.mietkonditionen = demoStore.mietkonditionen.filter((k) => k.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("mietkondition_loeschen", { id });
+    demoStore.mietkonditionen = demoStore.mietkonditionen.filter((k) => k.id !== id);
+  });
 }
 
 // ---- Mietkonto ----
@@ -2900,48 +3178,63 @@ export async function buchung_speichern(
   id: number | null,
   input: BuchungInput,
 ): Promise<Buchung> {
-  if (isTauriRuntime()) {
-    return invoke<Buchung>("buchung_speichern", { id, input });
-  }
-  const normalized: BuchungInput = {
-    ...input,
-    zahlungsdatum: input.zahlungsstatus === "offen" ? null : input.zahlungsdatum,
-  };
-  if (id !== null) {
-    const idx = demoStore.buchungen.findIndex((b) => b.id === id);
-    if (idx >= 0) {
-      demoStore.buchungen[idx] = { id, ...normalized };
-      return demoStore.buchungen[idx];
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Buchung>("buchung_speichern", { id, input });
     }
-  }
-  const created: Buchung = { id: nextDemoId(), ...normalized };
-  demoStore.buchungen.unshift(created);
-  return created;
+    const normalized: BuchungInput = {
+      ...input,
+      zahlungsdatum: input.zahlungsstatus === "offen" ? null : input.zahlungsdatum,
+    };
+    if (id !== null) {
+      const idx = demoStore.buchungen.findIndex((b) => b.id === id);
+      if (idx >= 0) {
+        const old = demoStore.buchungen[idx];
+        demoStore.buchungen[idx] = { id, ...normalized };
+        cleanupDemoOrphanRefs(
+          old.bankumsatz_id !== normalized.bankumsatz_id ? [old.bankumsatz_id] : [],
+          old.beleg_id !== normalized.beleg_id ? [old.beleg_id] : [],
+        );
+        return demoStore.buchungen[idx];
+      }
+    }
+    const created: Buchung = { id: nextDemoId(), ...normalized };
+    demoStore.buchungen.unshift(created);
+    return created;
+  });
 }
 
 export async function buchung_als_bezahlt_markieren(
   id: number,
   zahlungsdatum: string,
 ): Promise<Buchung> {
-  if (isTauriRuntime()) {
-    return invoke<Buchung>("buchung_als_bezahlt_markieren", {
-      id,
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Buchung>("buchung_als_bezahlt_markieren", {
+        id,
+        zahlungsdatum,
+      });
+    }
+    const idx = demoStore.buchungen.findIndex((b) => b.id === id);
+    if (idx < 0) throw new Error(`Buchung ${id} nicht gefunden`);
+    demoStore.buchungen[idx] = {
+      ...demoStore.buchungen[idx],
+      zahlungsstatus: "bezahlt",
       zahlungsdatum,
-    });
-  }
-  const idx = demoStore.buchungen.findIndex((b) => b.id === id);
-  if (idx < 0) throw new Error(`Buchung ${id} nicht gefunden`);
-  demoStore.buchungen[idx] = {
-    ...demoStore.buchungen[idx],
-    zahlungsstatus: "bezahlt",
-    zahlungsdatum,
-  };
-  return demoStore.buchungen[idx];
+    };
+    return demoStore.buchungen[idx];
+  });
 }
 
 export async function buchung_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) return invoke<void>("buchung_loeschen", { id });
-  demoStore.buchungen = demoStore.buchungen.filter((b) => b.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke<void>("buchung_loeschen", { id });
+    const old = demoStore.buchungen.find((b) => b.id === id);
+    demoStore.buchungen = demoStore.buchungen.filter((b) => b.id !== id);
+    if (old) {
+      cleanupDemoOrphanRefs([old.bankumsatz_id], [old.beleg_id]);
+    }
+  });
 }
 
 export async function girocode_erzeugen(
@@ -2963,8 +3256,10 @@ export async function girocode_erzeugen(
 // ---- Belege, Archiv & Aussteller-Gedächtnis ----
 
 export async function belege_liste(): Promise<Beleg[]> {
-  if (isTauriRuntime()) return invoke<Beleg[]>("belege_liste");
-  return [...demoStore.belege];
+  return cachedRead("belege_liste", async () => {
+    if (isTauriRuntime()) return invoke<Beleg[]>("belege_liste");
+    return [...demoStore.belege];
+  });
 }
 
 export async function beleg_datei_lesen(
@@ -2983,12 +3278,13 @@ export async function beleg_datei_lesen(
 export async function beleg_und_buchungen_speichern(
   input: BelegUndBuchungenSpeichernInput,
 ): Promise<BelegUndBuchungenSpeichernErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<BelegUndBuchungenSpeichernErgebnis>(
-      "beleg_und_buchungen_speichern",
-      { input },
-    );
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<BelegUndBuchungenSpeichernErgebnis>(
+        "beleg_und_buchungen_speichern",
+        { input },
+      );
+    }
   const belegId = nextDemoId();
   const safeName = input.original_dateiname.replace(/[^a-zA-Z0-9._-]/g, "_");
   const beleg: Beleg = {
@@ -3029,6 +3325,7 @@ export async function beleg_und_buchungen_speichern(
   }));
   demoStore.buchungen.unshift(...createdBuchungen);
   return { beleg, buchungen: createdBuchungen };
+  });
 }
 
 export async function aussteller_gedaechtnis(
@@ -3175,12 +3472,13 @@ export async function csv_importieren(
   profil: CsvProfil,
   browserInhalt?: string | null,
 ): Promise<CsvImportErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<CsvImportErgebnis>("csv_importieren", {
-      datei_pfad: dateiPfad,
-      profil,
-    });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<CsvImportErgebnis>("csv_importieren", {
+        datei_pfad: dateiPfad,
+        profil,
+      });
+    }
   const text = (browserInhalt ?? "").replace(/\r\n/g, "\n");
   const lines = text
     .split("\n")
@@ -3261,6 +3559,7 @@ export async function csv_importieren(
     duplikate_uebersprungen: dup,
     fehler_zeilen: fehler,
   };
+  });
 }
 
 export async function bankumsaetze_mit_vorschlaegen(
@@ -3342,70 +3641,74 @@ export async function bankumsatz_mit_offener_buchung_abgleichen(
   bankumsatzId: number,
   buchungId: number,
 ): Promise<Buchung> {
-  if (isTauriRuntime()) {
-    return invoke<Buchung>("bankumsatz_mit_offener_buchung_abgleichen", {
-      bankumsatz_id: bankumsatzId,
-      buchung_id: buchungId,
-    });
-  }
-  const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
-  const bIdx = demoStore.buchungen.findIndex((item) => item.id === buchungId);
-  if (!u || bIdx < 0) throw new Error("Bankumsatz oder Buchung nicht gefunden");
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Buchung>("bankumsatz_mit_offener_buchung_abgleichen", {
+        bankumsatz_id: bankumsatzId,
+        buchung_id: buchungId,
+      });
+    }
+    const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
+    const bIdx = demoStore.buchungen.findIndex((item) => item.id === buchungId);
+    if (!u || bIdx < 0) throw new Error("Bankumsatz oder Buchung nicht gefunden");
 
-  u.status = "zugeordnet";
-  demoStore.buchungen[bIdx] = {
-    ...demoStore.buchungen[bIdx],
-    zahlungsstatus: "bezahlt",
-    zahlungsdatum: u.buchungstag,
-    bankumsatz_id: u.id,
-  };
-  return demoStore.buchungen[bIdx];
+    u.status = "zugeordnet";
+    demoStore.buchungen[bIdx] = {
+      ...demoStore.buchungen[bIdx],
+      zahlungsstatus: "bezahlt",
+      zahlungsdatum: u.buchungstag,
+      bankumsatz_id: u.id,
+    };
+    return demoStore.buchungen[bIdx];
+  });
 }
 
 export async function bankumsatz_als_buchung_zuordnen(
   input: BankumsatzZuordnungInput,
 ): Promise<Buchung> {
-  if (isTauriRuntime()) {
-    return invoke<Buchung>("bankumsatz_als_buchung_zuordnen", { input });
-  }
-  const u = demoStore.bankumsaetze.find(
-    (item) => item.id === input.bankumsatz_id,
-  );
-  if (!u) throw new Error("Bankumsatz nicht gefunden");
-
-  u.status = "zugeordnet";
-  const created: Buchung = {
-    id: nextDemoId(),
-    objekt_id: input.objekt_id,
-    einheit_id: input.einheit_id,
-    vertrag_id: input.vertrag_id,
-    beleg_id: null,
-    bankumsatz_id: u.id,
-    buchungsart: input.buchungsart,
-    zahlungsstatus: "bezahlt",
-    kostenart: input.kostenart,
-    aussteller: input.aussteller ?? u.gegenpartei,
-    empfaenger_iban: u.iban,
-    verwendungszweck: u.verwendungszweck,
-    beschreibung: input.beschreibung ?? u.verwendungszweck,
-    zahlungsdatum: u.buchungstag,
-    leistungszeitraum_von: input.leistungszeitraum_von,
-    leistungszeitraum_bis: input.leistungszeitraum_bis,
-    betrag_brutto_cent: u.betrag_cent,
-    lohnanteil_35a_cent: input.lohnanteil_35a_cent ?? 0,
-  };
-  demoStore.buchungen.unshift(created);
-  if (input.buchungsart === "miete_ist" && input.vertrag_id !== null && u.iban) {
-    const normIban = normalizeIban(u.iban);
-    const vIdx = demoStore.vertraege.findIndex((v) => v.id === input.vertrag_id);
-    if (normIban && vIdx >= 0 && !demoStore.vertraege[vIdx].mieter_iban?.trim()) {
-      demoStore.vertraege[vIdx] = {
-        ...demoStore.vertraege[vIdx],
-        mieter_iban: normIban,
-      };
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Buchung>("bankumsatz_als_buchung_zuordnen", { input });
     }
-  }
-  return created;
+    const u = demoStore.bankumsaetze.find(
+      (item) => item.id === input.bankumsatz_id,
+    );
+    if (!u) throw new Error("Bankumsatz nicht gefunden");
+
+    u.status = "zugeordnet";
+    const created: Buchung = {
+      id: nextDemoId(),
+      objekt_id: input.objekt_id,
+      einheit_id: input.einheit_id,
+      vertrag_id: input.vertrag_id,
+      beleg_id: null,
+      bankumsatz_id: u.id,
+      buchungsart: input.buchungsart,
+      zahlungsstatus: "bezahlt",
+      kostenart: input.kostenart,
+      aussteller: input.aussteller ?? u.gegenpartei,
+      empfaenger_iban: u.iban,
+      verwendungszweck: u.verwendungszweck,
+      beschreibung: input.beschreibung ?? u.verwendungszweck,
+      zahlungsdatum: u.buchungstag,
+      leistungszeitraum_von: input.leistungszeitraum_von,
+      leistungszeitraum_bis: input.leistungszeitraum_bis,
+      betrag_brutto_cent: u.betrag_cent,
+      lohnanteil_35a_cent: input.lohnanteil_35a_cent ?? 0,
+    };
+    demoStore.buchungen.unshift(created);
+    if (input.buchungsart === "miete_ist" && input.vertrag_id !== null && u.iban) {
+      const normIban = normalizeIban(u.iban);
+      const vIdx = demoStore.vertraege.findIndex((v) => v.id === input.vertrag_id);
+      if (normIban && vIdx >= 0 && !demoStore.vertraege[vIdx].mieter_iban?.trim()) {
+        demoStore.vertraege[vIdx] = {
+          ...demoStore.vertraege[vIdx],
+          mieter_iban: normIban,
+        };
+      }
+    }
+    return created;
+  });
 }
 
 export async function extern_oeffnen(url: string): Promise<void> {
@@ -3433,43 +3736,47 @@ export async function frontend_fehler_loggen(
 export async function bankumsatz_ignorieren(
   bankumsatzId: number,
 ): Promise<Bankumsatz> {
-  if (isTauriRuntime()) {
-    return invoke<Bankumsatz>("bankumsatz_ignorieren", {
-      bankumsatz_id: bankumsatzId,
-    });
-  }
-  const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
-  if (!u) throw new Error("Bankumsatz nicht gefunden");
-  u.status = "ignoriert";
-  return { ...u };
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Bankumsatz>("bankumsatz_ignorieren", {
+        bankumsatz_id: bankumsatzId,
+      });
+    }
+    const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
+    if (!u) throw new Error("Bankumsatz nicht gefunden");
+    u.status = "ignoriert";
+    return { ...u };
+  });
 }
 
 export async function bankumsatz_status_zuruecksetzen(
   bankumsatzId: number,
 ): Promise<Bankumsatz> {
-  if (isTauriRuntime()) {
-    return invoke<Bankumsatz>("bankumsatz_status_zuruecksetzen", {
-      bankumsatz_id: bankumsatzId,
-    });
-  }
-  const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
-  if (!u) throw new Error("Bankumsatz nicht gefunden");
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Bankumsatz>("bankumsatz_status_zuruecksetzen", {
+        bankumsatz_id: bankumsatzId,
+      });
+    }
+    const u = demoStore.bankumsaetze.find((item) => item.id === bankumsatzId);
+    if (!u) throw new Error("Bankumsatz nicht gefunden");
 
-  demoStore.buchungen = demoStore.buchungen
-    .filter((b) => !(b.bankumsatz_id === bankumsatzId && b.beleg_id === null))
-    .map((b) =>
-      b.bankumsatz_id === bankumsatzId
-        ? {
-            ...b,
-            zahlungsstatus: "offen",
-            zahlungsdatum: null,
-            bankumsatz_id: null,
-          }
-        : b,
-    );
+    demoStore.buchungen = demoStore.buchungen
+      .filter((b) => !(b.bankumsatz_id === bankumsatzId && b.beleg_id === null))
+      .map((b) =>
+        b.bankumsatz_id === bankumsatzId
+          ? {
+              ...b,
+              zahlungsstatus: "offen",
+              zahlungsdatum: null,
+              bankumsatz_id: null,
+            }
+          : b,
+      );
 
-  u.status = "offen";
-  return { ...u };
+    u.status = "offen";
+    return { ...u };
+  });
 }
 
 // ---- Steuer-Auswertung (Anlage V, Stufe 2A) ----
@@ -4090,9 +4397,10 @@ export async function medien_auflisten(
 export async function medium_hinzufuegen(
   input: MediumHinzufuegenInput,
 ): Promise<Medium> {
-  if (isTauriRuntime()) {
-    return invoke<Medium>("medium_hinzufuegen", { input });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Medium>("medium_hinzufuegen", { input });
+    }
   const mime = demoNormalizeMime(input.original_dateiname, input.mime_type);
   const istBild = mime === "image/jpeg" || mime === "image/png" || mime === "image/webp";
   const resolvedObjId =
@@ -4162,15 +4470,17 @@ export async function medium_hinzufuegen(
     base64_daten: base64Clean,
   };
   return created;
+  });
 }
 
 export async function medium_aktualisieren(
   id: number,
   input: MediumAktualisierenInput,
 ): Promise<Medium> {
-  if (isTauriRuntime()) {
-    return invoke<Medium>("medium_aktualisieren", { id, input });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Medium>("medium_aktualisieren", { id, input });
+    }
   const idx = demoStore.medien.findIndex((m) => m.id === id);
   if (idx < 0) throw new Error(`Medium ID ${id} nicht gefunden`);
   const alt = demoStore.medien[idx];
@@ -4201,14 +4511,17 @@ export async function medium_aktualisieren(
   };
   demoStore.medien[idx] = updated;
   return updated;
+  });
 }
 
 export async function medium_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("medium_loeschen", { id });
-  }
-  demoStore.medien = demoStore.medien.filter((m) => m.id !== id);
-  delete demoStore.medienDateien[id];
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<void>("medium_loeschen", { id });
+    }
+    demoStore.medien = demoStore.medien.filter((m) => m.id !== id);
+    delete demoStore.medienDateien[id];
+  });
 }
 
 export async function medium_datei_lesen(id: number): Promise<MediumDateiInhalt> {
@@ -4513,9 +4826,10 @@ export async function darlehen_speichern(
   id: number | null,
   input: DarlehenInput,
 ): Promise<Darlehen> {
-  if (isTauriRuntime()) {
-    return invoke<Darlehen>("darlehen_speichern", { id, input });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Darlehen>("darlehen_speichern", { id, input });
+    }
   const summeProzent = input.objekte.reduce(
     (acc, o) => acc + o.anteil_prozent,
     0,
@@ -4551,49 +4865,56 @@ export async function darlehen_speichern(
   };
   demoStore.darlehen.push(neu);
   return neu;
+  });
 }
 
 export async function darlehen_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("darlehen_loeschen", { id });
-  }
-  demoStore.darlehen = demoStore.darlehen.filter((d) => d.id !== id);
-  demoStore.medien = demoStore.medien.filter((m) => m.darlehen_id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<void>("darlehen_loeschen", { id });
+    }
+    demoStore.darlehen = demoStore.darlehen.filter((d) => d.id !== id);
+    deleteDemoMedien((m) => m.darlehen_id === id);
+  });
 }
 
 export async function darlehen_stand_speichern(
   input: DarlehenStandInput,
 ): Promise<DarlehenStand> {
-  if (isTauriRuntime()) {
-    return invoke<DarlehenStand>("darlehen_stand_speichern", { input });
-  }
-  const d = demoStore.darlehen.find((item) => item.id === input.darlehen_id);
-  if (!d) throw new Error(`Darlehen ID ${input.darlehen_id} nicht gefunden.`);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<DarlehenStand>("darlehen_stand_speichern", { input });
+    }
+    const d = demoStore.darlehen.find((item) => item.id === input.darlehen_id);
+    if (!d) throw new Error(`Darlehen ID ${input.darlehen_id} nicht gefunden.`);
 
-  const existingIdx = d.staende.findIndex((s) => s.stichtag === input.stichtag);
-  if (existingIdx >= 0) {
-    const updated: DarlehenStand = {
-      ...d.staende[existingIdx],
+    const existingIdx = d.staende.findIndex((s) => s.stichtag === input.stichtag);
+    if (existingIdx >= 0) {
+      const updated: DarlehenStand = {
+        ...d.staende[existingIdx],
+        ...input,
+      };
+      d.staende[existingIdx] = updated;
+      return updated;
+    }
+    const created: DarlehenStand = {
+      id: nextDemoId(),
       ...input,
     };
-    d.staende[existingIdx] = updated;
-    return updated;
-  }
-  const created: DarlehenStand = {
-    id: nextDemoId(),
-    ...input,
-  };
-  d.staende.push(created);
-  return created;
+    d.staende.push(created);
+    return created;
+  });
 }
 
 export async function darlehen_stand_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("darlehen_stand_loeschen", { id });
-  }
-  for (const d of demoStore.darlehen) {
-    d.staende = d.staende.filter((s) => s.id !== id);
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<void>("darlehen_stand_loeschen", { id });
+    }
+    for (const d of demoStore.darlehen) {
+      d.staende = d.staende.filter((s) => s.id !== id);
+    }
+  });
 }
 
 export async function darlehen_berechnen(
@@ -4792,52 +5113,57 @@ export async function zaehler_speichern(
   id: number | null,
   input: ZaehlerInput,
 ): Promise<Zaehler> {
-  if (isTauriRuntime()) {
-    return invoke<Zaehler>("zaehler_speichern", { id, input });
-  }
-  if (id !== null) {
-    const idx = demoStore.zaehler.findIndex((z) => z.id === id);
-    if (idx < 0) throw new Error(`Zähler ID ${id} nicht gefunden.`);
-    const updated: Zaehler = {
-      ...demoStore.zaehler[idx],
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Zaehler>("zaehler_speichern", { id, input });
+    }
+    if (id !== null) {
+      const idx = demoStore.zaehler.findIndex((z) => z.id === id);
+      if (idx < 0) throw new Error(`Zähler ID ${id} nicht gefunden.`);
+      const updated: Zaehler = {
+        ...demoStore.zaehler[idx],
+        ...input,
+        bezeichnung: input.bezeichnung.trim(),
+        zaehlernummer: input.zaehlernummer.trim(),
+        eichfrist_bis: input.eichfrist_bis?.trim() || null,
+      };
+      demoStore.zaehler[idx] = updated;
+      return { ...updated };
+    }
+    const created: Zaehler = {
+      id: nextDemoId(),
       ...input,
       bezeichnung: input.bezeichnung.trim(),
       zaehlernummer: input.zaehlernummer.trim(),
       eichfrist_bis: input.eichfrist_bis?.trim() || null,
+      ersetzt_durch_id: null,
     };
-    demoStore.zaehler[idx] = updated;
-    return { ...updated };
-  }
-  const created: Zaehler = {
-    id: nextDemoId(),
-    ...input,
-    bezeichnung: input.bezeichnung.trim(),
-    zaehlernummer: input.zaehlernummer.trim(),
-    eichfrist_bis: input.eichfrist_bis?.trim() || null,
-    ersetzt_durch_id: null,
-  };
-  demoStore.zaehler.push(created);
-  return { ...created };
+    demoStore.zaehler.push(created);
+    return { ...created };
+  });
 }
 
 export async function zaehler_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("zaehler_loeschen", { id });
-  }
-  demoStore.zaehler = demoStore.zaehler
-    .filter((z) => z.id !== id)
-    .map((z) => (z.ersetzt_durch_id === id ? { ...z, ersetzt_durch_id: null } : z));
-  demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter(
-    (s) => s.zaehler_id !== id,
-  );
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<void>("zaehler_loeschen", { id });
+    }
+    demoStore.zaehler = demoStore.zaehler
+      .filter((z) => z.id !== id)
+      .map((z) => (z.ersetzt_durch_id === id ? { ...z, ersetzt_durch_id: null } : z));
+    demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter(
+      (s) => s.zaehler_id !== id,
+    );
+  });
 }
 
 export async function zaehler_wechseln(
   input: ZaehlerWechselnInput,
 ): Promise<ZaehlerWechselnErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<ZaehlerWechselnErgebnis>("zaehler_wechseln", { input });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<ZaehlerWechselnErgebnis>("zaehler_wechseln", { input });
+    }
   const altIdx = demoStore.zaehler.findIndex(
     (z) => z.id === input.alter_zaehler_id,
   );
@@ -4884,6 +5210,7 @@ export async function zaehler_wechseln(
     },
   );
   return { alter_zaehler: updatedAlt, neuer_zaehler: neuer };
+  });
 }
 
 export async function zaehlerstaende_liste(
@@ -4903,66 +5230,72 @@ export async function zaehlerstaende_liste(
 export async function zaehlerstand_speichern(
   input: ZaehlerstandInput,
 ): Promise<ZaehlerstandSpeichernErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<ZaehlerstandSpeichernErgebnis>("zaehlerstand_speichern", {
-      input,
-    });
-  }
-  const vorher = demoStore.zaehlerstaende
-    .filter((s) => s.zaehler_id === input.zaehler_id && s.datum <= input.datum)
-    .sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id)[0];
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<ZaehlerstandSpeichernErgebnis>("zaehlerstand_speichern", {
+        input,
+      });
+    }
+    const vorher = demoStore.zaehlerstaende
+      .filter((s) => s.zaehler_id === input.zaehler_id && s.datum <= input.datum)
+      .sort((a, b) => b.datum.localeCompare(a.datum) || b.id - a.id)[0];
 
-  let warnung: string | null = null;
-  if (vorher && input.stand_tausendstel < vorher.stand_tausendstel) {
-    warnung = `Der neue Stand liegt unter dem vorherigen Stand vom ${formatDatum(vorher.datum)}.`;
-  }
+    let warnung: string | null = null;
+    if (vorher && input.stand_tausendstel < vorher.stand_tausendstel) {
+      warnung = `Der neue Stand liegt unter dem vorherigen Stand vom ${formatDatum(vorher.datum)}.`;
+    }
 
-  const created: Zaehlerstand = {
-    id: nextDemoId(),
-    zaehler_id: input.zaehler_id,
-    datum: input.datum,
-    stand_tausendstel: input.stand_tausendstel,
-    anlass: input.anlass,
-    notiz: input.notiz?.trim() || null,
-  };
-  demoStore.zaehlerstaende.push(created);
-  return { stand: created, warnung_ruecklaeufig: warnung };
+    const created: Zaehlerstand = {
+      id: nextDemoId(),
+      zaehler_id: input.zaehler_id,
+      datum: input.datum,
+      stand_tausendstel: input.stand_tausendstel,
+      anlass: input.anlass,
+      notiz: input.notiz?.trim() || null,
+    };
+    demoStore.zaehlerstaende.push(created);
+    return { stand: created, warnung_ruecklaeufig: warnung };
+  });
 }
 
 export async function zaehlerstaende_stapel_speichern(
   input: ZaehlerStapelInput,
 ): Promise<ZaehlerStapelErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<ZaehlerStapelErgebnis>("zaehlerstaende_stapel_speichern", {
-      input,
-    });
-  }
-  let gespeichert = 0;
-  const warnungen: string[] = [];
-  for (const e of input.eintraege) {
-    const res = await zaehlerstand_speichern({
-      zaehler_id: e.zaehler_id,
-      datum: input.datum,
-      stand_tausendstel: e.stand_tausendstel,
-      anlass: input.anlass,
-      notiz: e.notiz,
-    });
-    gespeichert += 1;
-    if (res.warnung_ruecklaeufig) {
-      const z = demoStore.zaehler.find((item) => item.id === e.zaehler_id);
-      warnungen.push(
-        `${z?.bezeichnung ?? `Zähler #${e.zaehler_id}`}: ${res.warnung_ruecklaeufig}`,
-      );
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<ZaehlerStapelErgebnis>("zaehlerstaende_stapel_speichern", {
+        input,
+      });
     }
-  }
-  return { gespeichert, warnungen };
+    let gespeichert = 0;
+    const warnungen: string[] = [];
+    for (const e of input.eintraege) {
+      const res = await zaehlerstand_speichern({
+        zaehler_id: e.zaehler_id,
+        datum: input.datum,
+        stand_tausendstel: e.stand_tausendstel,
+        anlass: input.anlass,
+        notiz: e.notiz,
+      });
+      gespeichert += 1;
+      if (res.warnung_ruecklaeufig) {
+        const z = demoStore.zaehler.find((item) => item.id === e.zaehler_id);
+        warnungen.push(
+          `${z?.bezeichnung ?? `Zähler #${e.zaehler_id}`}: ${res.warnung_ruecklaeufig}`,
+        );
+      }
+    }
+    return { gespeichert, warnungen };
+  });
 }
 
 export async function zaehlerstand_loeschen(id: number): Promise<void> {
-  if (isTauriRuntime()) {
-    return invoke<void>("zaehlerstand_loeschen", { id });
-  }
-  demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter((s) => s.id !== id);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<void>("zaehlerstand_loeschen", { id });
+    }
+    demoStore.zaehlerstaende = demoStore.zaehlerstaende.filter((s) => s.id !== id);
+  });
 }
 
 export async function zaehler_verbrauch_uebersicht(
@@ -5099,12 +5432,13 @@ export async function nk_umlageschluessel_speichern(
   objektId: number,
   eintraege: NkUmlageschluesselInput[],
 ): Promise<NkUmlageschluessel[]> {
-  if (isTauriRuntime()) {
-    return invoke<NkUmlageschluessel[]>("nk_umlageschluessel_speichern", {
-      objekt_id: objektId,
-      eintraege,
-    });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<NkUmlageschluessel[]>("nk_umlageschluessel_speichern", {
+        objekt_id: objektId,
+        eintraege,
+      });
+    }
   for (const e of eintraege) {
     const kaInfo = getKostenartInfo(e.kostenart);
     const betrkvMatch = kaInfo
@@ -5128,6 +5462,7 @@ export async function nk_umlageschluessel_speichern(
     else demoStore.nkUmlageschluessel.push(item);
   }
   return demoDefaultUmlageschluessel(objektId);
+  });
 }
 
 export async function nk_direktzuordnungen_liste(
@@ -5158,29 +5493,31 @@ export async function nk_direktzuordnungen_speichern(
   zeitraumBis: string,
   eintraege: NkDirektzuordnungInput[],
 ): Promise<NkDirektzuordnung[]> {
-  if (isTauriRuntime()) {
-    return invoke<NkDirektzuordnung[]>("nk_direktzuordnungen_speichern", {
-      objekt_id: objektId,
-      zeitraum_von: zeitraumVon,
-      zeitraum_bis: zeitraumBis,
-      eintraege,
-    });
-  }
-  demoStore.nkDirektzuordnungen = demoStore.nkDirektzuordnungen.filter(
-    (d) =>
-      !(
-        d.objekt_id === objektId &&
-        d.zeitraum_von === zeitraumVon &&
-        d.zeitraum_bis === zeitraumBis
-      ),
-  );
-  for (const e of eintraege) {
-    demoStore.nkDirektzuordnungen.push({
-      id: nextDemoId(),
-      ...e,
-    });
-  }
-  return nk_direktzuordnungen_liste(objektId, zeitraumVon, zeitraumBis);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<NkDirektzuordnung[]>("nk_direktzuordnungen_speichern", {
+        objekt_id: objektId,
+        zeitraum_von: zeitraumVon,
+        zeitraum_bis: zeitraumBis,
+        eintraege,
+      });
+    }
+    demoStore.nkDirektzuordnungen = demoStore.nkDirektzuordnungen.filter(
+      (d) =>
+        !(
+          d.objekt_id === objektId &&
+          d.zeitraum_von === zeitraumVon &&
+          d.zeitraum_bis === zeitraumBis
+        ),
+    );
+    for (const e of eintraege) {
+      demoStore.nkDirektzuordnungen.push({
+        id: nextDemoId(),
+        ...e,
+      });
+    }
+    return nk_direktzuordnungen_liste(objektId, zeitraumVon, zeitraumBis);
+  });
 }
 
 export async function nk_abrechnung_berechnen(
@@ -5574,13 +5911,14 @@ export async function nk_abrechnung_abschliessen(
   zeitraumVon: string,
   zeitraumBis: string,
 ): Promise<NkAbschliessenErgebnis> {
-  if (isTauriRuntime()) {
-    return invoke<NkAbschliessenErgebnis>("nk_abrechnung_abschliessen", {
-      objekt_id: objektId,
-      zeitraum_von: zeitraumVon,
-      zeitraum_bis: zeitraumBis,
-    });
-  }
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<NkAbschliessenErgebnis>("nk_abrechnung_abschliessen", {
+        objekt_id: objektId,
+        zeitraum_von: zeitraumVon,
+        zeitraum_bis: zeitraumBis,
+      });
+    }
   const erg = await nk_abrechnung_berechnen(objektId, zeitraumVon, zeitraumBis);
   let erzeugt = 0;
   let aktualisiert = 0;
@@ -5641,6 +5979,7 @@ export async function nk_abrechnung_abschliessen(
     erzeugte_buchungen: erzeugt,
     aktualisierte_buchungen: aktualisiert,
   };
+  });
 }
 
 // ---- Dashboard (Workstream 2) ----
@@ -6134,10 +6473,12 @@ export async function grundriss_plan_rendern(
 export async function grundriss_als_inserat_speichern(
   input: GrundrissInseratSpeichernInput,
 ): Promise<Medium> {
-  if (isTauriRuntime()) {
-    return invoke<Medium>("grundriss_als_inserat_speichern", { input });
-  }
-  return demoGrundrissSpeichern(input, true);
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) {
+      return invoke<Medium>("grundriss_als_inserat_speichern", { input });
+    }
+    return demoGrundrissSpeichern(input, true);
+  });
 }
 
 function demoGrundrissSpeichern(input: GrundrissInseratSpeichernInput, freigabe: boolean) {
@@ -6155,19 +6496,21 @@ function demoGrundrissSpeichern(input: GrundrissInseratSpeichernInput, freigabe:
 }
 
 export async function grundriss_entwurf_speichern(input: GrundrissEntwurfInput): Promise<Medium> {
-  if (isTauriRuntime()) return invoke("grundriss_entwurf_speichern", { input });
-  if (!input.titel.trim() || input.titel.trim().length > 120) {
-    throw new Error("Bitte einen Titel mit 1 bis 120 Zeichen angeben.");
-  }
-  const store = demoStore;
-  if (!store.objekte.some(o => o.id === input.objekt_id) ||
-      (input.einheit_id != null && !store.einheiten.some(e => e.id === input.einheit_id && e.objekt_id === input.objekt_id))) {
-    throw new Error("Bitte die zugehörige Wohnung und das Objekt prüfen.");
-  }
-  demoRenderGrundrissSvg(input.plan);
-  const medium = await demoGrundrissSpeichern(input, input.fuer_inserat ?? false);
-  demoEntwuerfe.set(store.medienDateien[medium.id], structuredClone(input.plan));
-  return medium;
+  return withCacheInvalidation(async () => {
+    if (isTauriRuntime()) return invoke("grundriss_entwurf_speichern", { input });
+    if (!input.titel.trim() || input.titel.trim().length > 120) {
+      throw new Error("Bitte einen Titel mit 1 bis 120 Zeichen angeben.");
+    }
+    const store = demoStore;
+    if (!store.objekte.some(o => o.id === input.objekt_id) ||
+        (input.einheit_id != null && !store.einheiten.some(e => e.id === input.einheit_id && e.objekt_id === input.objekt_id))) {
+      throw new Error("Bitte die zugehörige Wohnung und das Objekt prüfen.");
+    }
+    demoRenderGrundrissSvg(input.plan);
+    const medium = await demoGrundrissSpeichern(input, input.fuer_inserat ?? false);
+    demoEntwuerfe.set(store.medienDateien[medium.id], structuredClone(input.plan));
+    return medium;
+  });
 }
 
 export async function grundriss_entwurf_laden(mediumId: number): Promise<GrundrissRenderErgebnis | null> {

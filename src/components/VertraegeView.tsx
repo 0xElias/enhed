@@ -50,6 +50,7 @@ import { useEscapeKey } from "../lib/useEscapeKey";
 import { useAsyncData } from "../hooks/useAsyncState";
 import { SegmentedControl } from "./ui/ActionControls";
 import { ListCardHeader } from "./ui/ListCardHeader";
+import { PageHeader } from "./ui/PageHeader";
 
 function optionalerBetrag(text: string) {
   return text.trim() ? parseEuroToCent(text) : 0;
@@ -504,32 +505,28 @@ export function VertraegeView({
 
   return (
     <div className="w-full space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
-        <div>
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Mietverträge
-          </h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Hier ändern Sie Mieten, prüfen Vertragsenden und legen Nachfolgeverträge an.
-          </p>
-        </div>
-        {hasLoaded && (einheiten.length === 0 || vertraege.length > 0) && (
-          <button
-            type="button"
-            onClick={() => openNewVertrag()}
-            disabled={einheiten.length === 0}
-            className="btn-primary"
-            title={
-              einheiten.length === 0
-                ? "Bitte zuerst eine Einheit unter Objekte & Einheiten anlegen"
-                : undefined
-            }
-          >
-            <Plus className="h-4 w-4" />
-            Neuer Mietvertrag
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title="Mietverträge"
+        subtitle="Hier ändern Sie Mieten, prüfen Vertragsenden und legen Nachfolgeverträge an."
+        action={
+          hasLoaded && (einheiten.length === 0 || vertraege.length > 0) ? (
+            <button
+              type="button"
+              onClick={() => openNewVertrag()}
+              disabled={einheiten.length === 0}
+              className="btn-primary"
+              title={
+                einheiten.length === 0
+                  ? "Bitte zuerst eine Einheit unter Objekte & Einheiten anlegen"
+                  : undefined
+              }
+            >
+              <Plus className="h-4 w-4" />
+              Neuer Mietvertrag
+            </button>
+          ) : undefined
+        }
+      />
 
       {!modalOpen && !kondVertrag && fehlermeldung}
 

@@ -18,6 +18,7 @@ import { ermittleAuslaufendeVertraege } from "../lib/vertragsStatus";
 import { getViewSession, setViewSession } from "../lib/viewSessionStore";
 import { useAsyncData } from "../hooks/useAsyncState";
 import { SegmentedControl } from "./ui/ActionControls";
+import { PageHeader } from "./ui/PageHeader";
 import { ResponsiveChartContainer, computeTickStep } from "./ui/ResponsiveChart";
 
 const LazyGiroCodeModal = lazy(() =>
@@ -623,12 +624,10 @@ export function DashboardView(props: DashboardViewProps) {
 
   return (
     <div className="w-full space-y-5 tabular-nums [overflow-wrap:anywhere]">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">Übersicht</h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">Offene Aufgaben und Zahlungen{data && ` · Stand ${formatDatum(data.daten.stichtag)}`}</p>
-        </div>
-      </div>
+      <PageHeader
+        title="Übersicht"
+        subtitle={`Offene Aufgaben und Zahlungen${data ? ` · Stand ${formatDatum(data.daten.stichtag)}` : ""}`}
+      />
       {props.beispiel && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] p-4">
           <div className="min-w-[14rem] flex-1">

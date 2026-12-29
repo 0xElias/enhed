@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import * as pdfjsLib from "pdfjs-dist";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type * as PdfJsLib from "pdfjs-dist";
 import {
   ChevronLeft,
   ChevronRight,
@@ -9,18 +9,22 @@ import {
   ZoomOut,
 } from "lucide-react";
 
-let workerConfigured = false;
-function ensurePdfWorker(): void {
-  if (workerConfigured) return;
-  workerConfigured = true;
-  try {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
-      "pdfjs-dist/build/pdf.worker.min.mjs",
-      import.meta.url,
-    ).toString();
-  } catch {
-    // Fallback, falls URL-Auflösung in Testumgebung nicht unterstützt wird
+let pdfjsPromise: Promise<typeof PdfJsLib> | null = null;
+async function loadPdfJs(): Promise<typeof PdfJsLib> {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import("pdfjs-dist").then((mod) => {
+      try {
+        mod.GlobalWorkerOptions.workerSrc = new URL(
+          "pdfjs-dist/build/pdf.worker.min.mjs",
+          import.meta.url,
+        ).toString();
+      } catch {
+        // Fallback, falls URL-Auflösung in Testumgebung nicht unterstützt wird
+      }
+      return mod;
+    });
   }
+  return pdfjsPromise;
 }
 
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
@@ -64,7 +68,7 @@ export async function renderPdfToPngBase64(
   maxPages = 4,
   scale = 1.6,
 ): Promise<string[]> {
-  ensurePdfWorker();
+  const pdfjsLib = await loadPdfJs();
   const copy = new Uint8Array(bytes);
   const doc = await pdfjsLib.getDocument({ data: copy }).promise;
   try {
@@ -103,7 +107,7 @@ export async function extractPdfText(
   bytes: Uint8Array,
   maxPages = 6,
 ): Promise<string> {
-  ensurePdfWorker();
+  const pdfjsLib = await loadPdfJs();
   const copy = new Uint8Array(bytes);
   const doc = await pdfjsLib.getDocument({ data: copy }).promise;
   try {
@@ -150,7 +154,7 @@ export function PdfPreview({
   className = "",
 }: PdfPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<PdfJsLib.PDFDocumentProxy | null>(null);
   const [pageNum, setPageNum] = useState(1);
   const [numPages, setNumPages] = useState(0);
   const [zoom, setZoom] = useState(1.0);
@@ -172,14 +176,15 @@ export function PdfPreview({
     }
 
     let cancelled = false;
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
-    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: PdfJsLib.PDFDocumentLoadingTask | null = null;
+    let loadedDoc: PdfJsLib.PDFDocumentProxy | null = null;
 
     async function loadPdf() {
       setLoading(true);
       setError(null);
       try {
-        ensurePdfWorker();
+        const pdfjsLib = await loadPdfJs();
+        if (cancelled) return;
         let rawBytes: Uint8Array | null = null;
         if (bytes && bytes.length > 0) {
           rawBytes = new Uint8Array(bytes);
@@ -230,11 +235,11 @@ export function PdfPreview({
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current) return;
     let cancelled = false;
-    let renderTask: pdfjsLib.RenderTask | null = null;
+    let renderTask: PdfJsLib.RenderTask | null = null;
 
     async function renderPage() {
       if (!pdfDoc || !canvasRef.current) return;
-      let page: pdfjsLib.PDFPageProxy | null = null;
+      let page: PdfJsLib.PDFPageProxy | null = null;
       try {
         page = await pdfDoc.getPage(pageNum);
         if (cancelled || !canvasRef.current) return;
@@ -279,7 +284,7 @@ export function PdfPreview({
     };
   }, [pdfDoc, pageNum, zoom]);
 
-  const imageSrc = (() => {
+  const imageSrc = useMemo(() => {
     if (!isImage) return null;
     if (base64Daten) {
       return base64Daten.startsWith("data:")
@@ -290,7 +295,7 @@ export function PdfPreview({
       return `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
     }
     return null;
-  })();
+  }, [isImage, base64Daten, bytes, mimeType]);
 
   return (
     <div
@@ -313,6 +318,7 @@ export function PdfPreview({
                 onClick={() => setPageNum((p) => Math.max(1, p - 1))}
                 disabled={pageNum <= 1}
                 className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+                aria-label="Vorherige Seite"
                 title="Vorherige Seite"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -325,6 +331,7 @@ export function PdfPreview({
                 onClick={() => setPageNum((p) => Math.min(numPages, p + 1))}
                 disabled={pageNum >= numPages}
                 className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+                aria-label="Nächste Seite"
                 title="Nächste Seite"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -337,6 +344,7 @@ export function PdfPreview({
             onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.2).toFixed(2))))}
             disabled={zoom <= 0.5}
             className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            aria-label="Verkleinern"
             title="Verkleinern"
           >
             <ZoomOut className="h-4 w-4" />
@@ -349,6 +357,7 @@ export function PdfPreview({
             onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(2))))}
             disabled={zoom >= 2.6}
             className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
+            aria-label="Vergrößern"
             title="Vergrößern"
           >
             <ZoomIn className="h-4 w-4" />
@@ -357,6 +366,7 @@ export function PdfPreview({
             type="button"
             onClick={() => setZoom(1.0)}
             className="rounded p-1 hover:bg-[var(--bg-hover)] cursor-pointer"
+            aria-label="Zoom zurücksetzen (100 %)"
             title="Zoom zurücksetzen (100 %)"
           >
             <RotateCcw className="h-3.5 w-3.5" />

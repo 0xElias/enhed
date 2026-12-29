@@ -680,7 +680,7 @@ export function NotfallmappeModal({ open, onClose }: NotfallmappeModalProps) {
   return (
     <>
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 print:hidden"
+        className="fixed inset-0 z-[85] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 print:hidden"
         role="dialog"
         aria-modal="true"
         aria-labelledby="notfallmappe-modal-title"
@@ -688,7 +688,7 @@ export function NotfallmappeModal({ open, onClose }: NotfallmappeModalProps) {
           if (e.target === e.currentTarget) onClose();
         }}
       >
-        <div className="card w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="card w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
           <div className="flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4 shrink-0">
             <div className="min-w-0">
               <h3

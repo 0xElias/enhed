@@ -31,14 +31,11 @@ pub fn validiere_instandhaltung_satz(satz_cent_pro_qm: i64) -> AppResult<i64> {
     Ok(satz_cent_pro_qm)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum KiAnbieter {
+    #[default]
     Aus, Codex, Agy, Claude, Manuell, Api,
-}
-
-impl Default for KiAnbieter {
-    fn default() -> Self { Self::Aus }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

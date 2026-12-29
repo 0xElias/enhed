@@ -260,7 +260,7 @@ unsafe extern "C" fn sqlite_unicode_lower(
         if len == 0 {
             rusqlite::ffi::sqlite3_result_text(
                 ctx,
-                b"\0".as_ptr().cast(),
+                c"".as_ptr().cast(),
                 0,
                 rusqlite::ffi::SQLITE_STATIC(),
             );
@@ -289,7 +289,7 @@ fn registriere_sql_funktionen(conn: &Connection) -> AppResult<()> {
     let rc = unsafe {
         rusqlite::ffi::sqlite3_create_function_v2(
             conn.handle(),
-            b"unicode_lower\0".as_ptr().cast(),
+            c"unicode_lower".as_ptr().cast(),
             1,
             rusqlite::ffi::SQLITE_UTF8 | rusqlite::ffi::SQLITE_DETERMINISTIC,
             std::ptr::null_mut(),

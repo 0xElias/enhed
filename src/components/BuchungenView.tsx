@@ -62,6 +62,7 @@ import {
 } from "./ui/TableFilters";
 import { BookingAssignment } from "./ui/BookingAssignment";
 import { SegmentedControl } from "./ui/ActionControls";
+import { PageHeader } from "./ui/PageHeader";
 import { useDelayedLoading } from "../hooks/useDelayedLoading";
 
 const BUCHUNGSART_META: Record<
@@ -649,20 +650,16 @@ export function BuchungenView({
 
   return (
     <div className="w-full space-y-4">
-      <div className="min-h-[3.5rem] flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Buchungen
-          </h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Über die Spaltenüberschriften können Sie filtern. Der Saldo enthält nur bezahlte Buchungen.
-          </p>
-        </div>
-        <button type="button" onClick={openNewBuchung} disabled={!hasLoaded || objekte.length === 0} className="btn-primary">
-          <Plus className="h-4 w-4" />
-          Neue Buchung
-        </button>
-      </div>
+      <PageHeader
+        title="Buchungen"
+        subtitle="Über die Spaltenüberschriften können Sie filtern. Der Saldo enthält nur bezahlte Buchungen."
+        action={
+          <button type="button" onClick={openNewBuchung} disabled={!hasLoaded || objekte.length === 0} className="btn-primary">
+            <Plus className="h-4 w-4" />
+            Neue Buchung
+          </button>
+        }
+      />
 
       {!editModalOpen && !bezahltModalBuchung && errorMessage}
 

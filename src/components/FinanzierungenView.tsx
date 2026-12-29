@@ -47,6 +47,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { MedienAkte } from "./MedienAkte";
 import { SegmentedControl } from "./ui/ActionControls";
 import { ListCardHeader } from "./ui/ListCardHeader";
+import { PageHeader } from "./ui/PageHeader";
 import {
   computeTickStep,
   ResponsiveChartContainer,
@@ -542,49 +543,43 @@ export function FinanzierungenView({ focusDarlehenId, onHandled }: {
 
   return (
     <div className="w-full space-y-5">
-      {/* Einheitlicher Seitenkopf */}
-      <div className="flex flex-wrap items-center justify-between gap-4 min-h-[3.5rem]">
-        <div>
-          <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Finanzierungen
-          </h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Darlehen, Restschulden, Zinsbindungen und Tilgungspläne im Überblick.
-          </p>
-        </div>
+      <PageHeader
+        title="Finanzierungen"
+        subtitle="Darlehen, Restschulden, Zinsbindungen und Tilgungspläne im Überblick."
+        action={
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="sr-only" htmlFor="finanzierungen-objekt-filter">
+              Objektfilter
+            </label>
+            <select
+              id="finanzierungen-objekt-filter"
+              value={objektFilterId === null ? "" : String(objektFilterId)}
+              onChange={(e) =>
+                setObjektFilterId(
+                  e.target.value === "" ? null : Number(e.target.value),
+                )
+              }
+              className="input-field w-auto min-w-[12rem]"
+            >
+              <option value="">Alle Objekte</option>
+              {objekte.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.bezeichnung}
+                </option>
+              ))}
+            </select>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <label className="sr-only" htmlFor="finanzierungen-objekt-filter">
-            Objektfilter
-          </label>
-          <select
-            id="finanzierungen-objekt-filter"
-            value={objektFilterId === null ? "" : String(objektFilterId)}
-            onChange={(e) =>
-              setObjektFilterId(
-                e.target.value === "" ? null : Number(e.target.value),
-              )
-            }
-            className="input-field w-auto min-w-[12rem]"
-          >
-            <option value="">Alle Objekte</option>
-            {objekte.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.bezeichnung}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={openNeuesDarlehen}
-            className="btn-primary"
-          >
-            <Plus className="h-4 w-4" />
-            Neues Darlehen
-          </button>
-        </div>
-      </div>
+            <button
+              type="button"
+              onClick={openNeuesDarlehen}
+              className="btn-primary"
+            >
+              <Plus className="h-4 w-4" />
+              Neues Darlehen
+            </button>
+          </div>
+        }
+      />
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">

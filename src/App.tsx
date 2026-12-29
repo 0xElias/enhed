@@ -34,6 +34,7 @@ import {
   type UpdateFortschritt,
 } from "./lib/updater";
 import { syncAbsenderFromEinstellungen } from "./lib/absender";
+import { useAutoDialogFocus } from "./hooks/useDialogFocus";
 import {
   istBeispielBestandPfad,
   setAktiverBestandPfad,
@@ -98,6 +99,7 @@ const zielSeite = {
 } satisfies Record<Exclude<Ziel["kind"], "notfallmappe">, AppSeite>;
 
 export function App() {
+  useAutoDialogFocus();
   const [history, setHistory] = useState<AppSeite[]>(["dashboard"]);
   const [historyIdx, setHistoryIdx] = useState(0);
   const aktiveSeite = history[historyIdx] ?? "dashboard";
@@ -111,6 +113,10 @@ export function App() {
 
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [notfallmappeOpen, setNotfallmappeOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsAuftrag, setSettingsAuftrag] = useState<
+    "datenbank_sichern" | "bestand_waehlen" | "zip_sichern" | undefined
+  >(undefined);
 
   const [status, setStatus] = useState<DatenordnerStatus | null>(null);
   const [einstellungen, setEinstellungen] = useState<Einstellungen | null>(
@@ -293,6 +299,16 @@ export function App() {
     const { kind } = action;
     if (kind === "notfallmappe") {
       setNotfallmappeOpen(true);
+      return;
+    }
+    if (
+      kind === "einstellungen" ||
+      kind === "datenbank_sichern" ||
+      kind === "bestand_waehlen" ||
+      kind === "zip_sichern"
+    ) {
+      setSettingsAuftrag(kind === "einstellungen" ? undefined : kind);
+      setSettingsOpen(true);
       return;
     }
     const seite = zielSeite[kind];
@@ -586,6 +602,11 @@ export function App() {
         onNavigate={navigate}
         onPreload={preloadSeite}
         onOpenSearch={() => setCommandPaletteOpen(true)}
+        settingsOpen={settingsOpen}
+        onOpenSettings={() => {
+          setSettingsAuftrag(undefined);
+          setSettingsOpen(true);
+        }}
         canGoBack={historyIdx > 0}
         canGoForward={historyIdx < history.length - 1}
         onBack={() => { erledigt(); setHistoryIdx(historyIdx - 1); }}
@@ -657,7 +678,10 @@ export function App() {
               <LazyMietkontoView
                 initialVertragId={ziel?.kind === "open_mietkonto" ? ziel.vertragId : null}
                 onInitialVertragHandled={erledigt}
-                onOpenSettings={() => setAktiveSeite("einstellungen")}
+                onOpenSettings={() => {
+                  setSettingsAuftrag(undefined);
+                  setSettingsOpen(true);
+                }}
                 onNavigateBankImport={() => navigate("belege_import", "bankimport")}
               />
             )}
@@ -694,24 +718,34 @@ export function App() {
                 onOpenFinanzierungen={() => setAktiveSeite("finanzierungen")}
               />
             )}
-            {aktiveSeite === "einstellungen" && (
-              <LazySettingsView
-                status={status}
-                auftrag={ziel?.kind === "datenbank_sichern" || ziel?.kind === "bestand_waehlen" || ziel?.kind === "zip_sichern" ? ziel.kind : undefined}
-                onHandled={erledigt}
-                onStatusUnknown={setLadefehler}
-                onStatusChanged={async (neu) => {
-                  try {
-                    zeigeBestand(neu, await einstellungen_laden());
-                  } catch {
-                    setLadefehler("Der Bestand wurde geöffnet, aber die Einstellungen konnten nicht geladen werden.");
-                  }
-                }}
-              />
-            )}
           </Suspense>
         </ErrorBoundary>
       </Layout>
+
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <LazySettingsView
+            open
+            onClose={() => {
+              setSettingsOpen(false);
+              setSettingsAuftrag(undefined);
+            }}
+            status={status}
+            auftrag={settingsAuftrag}
+            onHandled={() => setSettingsAuftrag(undefined)}
+            onStatusUnknown={setLadefehler}
+            onStatusChanged={async (neu) => {
+              try {
+                setSettingsOpen(false);
+                setSettingsAuftrag(undefined);
+                zeigeBestand(neu, await einstellungen_laden());
+              } catch {
+                setLadefehler("Der Bestand wurde geöffnet, aber die Einstellungen konnten nicht geladen werden.");
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       {commandPaletteOpen && (
         <Suspense fallback={null}>

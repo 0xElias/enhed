@@ -9,9 +9,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function klicken(name: string) {
-  const button = await screen.findByRole("button", { name }, { timeout: 4000 });
-  await act(async () => { fireEvent.click(button); });
+async function klicken(name: string, role: "button" | "tab" = "button") {
+  const element = await screen.findByRole(role, { name }, { timeout: 4000 });
+  await act(async () => { fireEvent.click(element); });
 }
 
 it("lässt beim Verlassen des Beispiels zwischen mehreren eigenen Beständen wählen", async () => {

@@ -24,4 +24,5 @@
   - Keine überladenen Seitenleisten-Logos (`[E]`-Kästchen, „Stufe 1“-Untertitel) oder Datenbank-Widgets in der Seitenleiste (gehört nach **Einstellungen**).
 - **Ruhige, dichte Arbeitsfläche:** Klare 1-px-Rahmen (`var(--border-hairline)`), dezente Hintergrundabstufung, tabellarische Ziffern (`tabular-nums`) für alle Geldbeträge und Daten.
 - **Eine Funktion = ein klarer Einstieg:** Keine doppelten Knöpfe (Belege hochladen und Bank-CSVs einlesen gehören ausschließlich unter **Belege & Import**, nicht auf die **Übersicht**).
+- **Gemeinsame UI-Bausteine statt Duplikate:** Hauptansichten nutzen zwingend `PageHeader` (`src/components/ui/PageHeader.tsx`) für Seitenkopf & horizontale Tabs sowie `ListCardHeader`, `ActionControls` und `ConfirmDialog` — niemals eigene `<h1>`- oder `role="tablist"`-Köpfe nachbauen.
 - **Sichere Lösch-Dialoge:** Niemals `window.confirm()`, `window.alert()` oder `window.prompt()` verwenden (in Tauri/WebView2 fehleranfällig); immer die eigene `ConfirmDialog`-Komponente nutzen.

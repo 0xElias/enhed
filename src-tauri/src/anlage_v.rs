@@ -794,7 +794,7 @@ pub fn anlage_v_berechnen_daten(
                 if let Some(eid) = b.einheit_id {
                     if einheiten_map
                         .get(&eid)
-                        .map_or(false, |e| e.nutzungsart == "eigengenutzt")
+                        .is_some_and(|e| e.nutzungsart == "eigengenutzt")
                     {
                         pruef_hinweise.push(AnlageVPruefHinweis {
                             kategorie: "eigennutzung_aufteilung".to_string(),
@@ -885,7 +885,7 @@ pub fn anlage_v_berechnen_daten(
 
     let mut objekte_auswertung: Vec<AnlageVObjektAuswertung> = Vec::new();
     for o in objekte {
-        if objekt_id.map_or(false, |fid| fid != o.id) {
+        if objekt_id.is_some_and(|fid| fid != o.id) {
             continue;
         }
         let oe = obj_einnahmen.remove(&o.id).unwrap_or_default();
@@ -1526,7 +1526,7 @@ fn pruefe_zielpfad_ausserhalb_datenordner(datenordner: &Path, zielpfad: &Path) -
         z_low == d_clean
             || z_low
                 .strip_prefix(d_clean)
-                .map_or(false, |rest| rest.starts_with('\\') || rest.starts_with('/'))
+                .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
     } else {
         canon_ziel.starts_with(&canon_daten)
     };

@@ -21,6 +21,8 @@ interface LayoutProps {
   onNavigate: (seite: AppSeite) => void;
   onPreload?: (seite: AppSeite) => void;
   onOpenSearch?: () => void;
+  settingsOpen?: boolean;
+  onOpenSettings?: () => void;
   canGoBack?: boolean;
   canGoForward?: boolean;
   onBack?: () => void;
@@ -59,6 +61,8 @@ export function Layout({
   onNavigate,
   onPreload,
   onOpenSearch,
+  settingsOpen = false,
+  onOpenSettings,
   canGoBack = false,
   canGoForward = false,
   onBack,
@@ -197,7 +201,17 @@ export function Layout({
             )}
 
             <div className="border-t border-[var(--border-hairline)] px-2.5 py-2.5">
-              {navButton(settings)}
+              <button
+                type="button"
+                aria-current={settingsOpen || aktiveSeite === "einstellungen" ? "page" : undefined}
+                onMouseEnter={() => onPreload?.("einstellungen")}
+                onFocus={() => onPreload?.("einstellungen")}
+                onClick={() => (onOpenSettings ? onOpenSettings() : onNavigate("einstellungen"))}
+                className="nav-item"
+              >
+                <settings.icon className="h-[1.125rem] w-[1.125rem] shrink-0" />
+                {settings.label}
+              </button>
             </div>
           </aside>
         )}
@@ -207,8 +221,8 @@ export function Layout({
           aria-label={seitenTitel}
           className={
             fullHeight
-              ? "print-main flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden bg-[var(--bg-canvas)]"
-              : "print-main flex-1 min-w-0 overflow-y-auto bg-[var(--bg-canvas)]"
+              ? "print-main flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden [scrollbar-gutter:stable] bg-[var(--bg-canvas)]"
+              : "print-main flex-1 min-w-0 overflow-y-auto [scrollbar-gutter:stable] bg-[var(--bg-canvas)]"
           }
         >
           {status.schreibgeschuetzt && (

@@ -15,6 +15,66 @@ use crate::models::{
     BelegUndBuchungenSpeichernInput, Buchung, BuchungInput,
 };
 
+/// Maximale Dateigröße für Belege (50 MiB).
+pub const MAX_BELEG_BYTES: usize = 50 * 1024 * 1024;
+
+/// Escaped SQL-LIKE-Metazeichen (`\`, `%`, `_`) für `ESCAPE '\'`.
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Löst einen relativen Pfad unter `belege/...` sicher auf (schützt vor Path-Traversal & Symlinks).
+pub fn aufloesen_sicherer_beleg_pfad(datenordner: &Path, relativer_pfad: &str) -> AppResult<PathBuf> {
+    if relativer_pfad.contains('\\') || relativer_pfad.contains('\0') {
+        return Err(AppError::Validierung(
+            "Ungültiger Belegpfad (Backslash/Nullbyte nicht erlaubt).".into(),
+        ));
+    }
+    let teile: Vec<&str> = relativer_pfad.split('/').collect();
+    if teile.len() < 2 || teile[0] != "belege" {
+        return Err(AppError::Validierung(
+            "Ungültiger Belegpfad (muss unter belege/ liegen).".into(),
+        ));
+    }
+
+    let mut ziel = datenordner.to_path_buf();
+    for teil in teile {
+        if teil.is_empty() || teil == "." || teil == ".." {
+            return Err(AppError::Validierung(
+                "Ungültiges Pfadsegment im Belegpfad.".into(),
+            ));
+        }
+        let mut comps = Path::new(teil).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(seg)), None) => ziel.push(seg),
+            _ => {
+                return Err(AppError::Validierung(
+                    "Pfad-Traversal im Belegpfad abgelehnt.".into(),
+                ));
+            }
+        }
+    }
+
+    let basis_canon = datenordner.join("belege").canonicalize()?;
+    let ziel_canon = ziel.canonicalize()?;
+    if !ziel_canon.starts_with(&basis_canon) {
+        return Err(AppError::Validierung(
+            "Belegpfad verlässt das Belegarchiv.".into(),
+        ));
+    }
+    Ok(ziel_canon)
+}
+
 /// Normalisiert einen Textteil für Archiv-Dateinamen auf reines ASCII
 /// (`a-z`, `0-9`, `-`, `_`; Umlaute `ä->ae`, `ö->oe`, `ü->ue`, `ß->ss`).
 pub fn normalisiere_ascii_slug(eingabe: &str) -> String {
@@ -150,6 +210,7 @@ pub fn opt_text_trim(v: &Option<String>) -> Option<String> {
 }
 
 /// Validiert eine Buchung strikt nach den Stufe-1-Fachregeln (Abschnitt 5 & 6).
+#[allow(clippy::too_many_arguments)]
 pub fn validiere_buchung_felder(
     buchungsart: &str,
     zahlungsstatus: &str,
@@ -285,16 +346,37 @@ pub fn beleg_und_buchungen_speichern(
     let datum_prefix = datum.format("%Y-%m-%d").to_string();
 
     let daten: Vec<u8> = if let Some(quell_pfad) = opt_text_trim(&input.quell_pfad) {
-        fs::read(PathBuf::from(quell_pfad))?
+        let pfad = PathBuf::from(quell_pfad);
+        let meta = fs::metadata(&pfad)?;
+        if meta.len() > MAX_BELEG_BYTES as u64 {
+            return Err(AppError::Validierung(format!(
+                "Die Belegdatei überschreitet das Limit von {} MB.",
+                MAX_BELEG_BYTES / (1024 * 1024)
+            )));
+        }
+        fs::read(pfad)?
     } else if let Some(b64) = opt_text_trim(&input.datei_base64) {
         let sauber = b64
             .split_once(",")
             .map(|(_, rest)| rest)
             .unwrap_or(&b64)
             .trim();
-        base64::engine::general_purpose::STANDARD
+        if sauber.len() > (MAX_BELEG_BYTES / 3 + 2) * 4 {
+            return Err(AppError::Validierung(format!(
+                "Die Belegdatei überschreitet das Limit von {} MB.",
+                MAX_BELEG_BYTES / (1024 * 1024)
+            )));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
             .decode(sauber)
-            .map_err(|e| AppError::Validierung(format!("Ungültige Base64-Belegdaten: {}", e)))?
+            .map_err(|e| AppError::Validierung(format!("Ungültige Base64-Belegdaten: {}", e)))?;
+        if decoded.len() > MAX_BELEG_BYTES {
+            return Err(AppError::Validierung(format!(
+                "Die Belegdatei überschreitet das Limit von {} MB.",
+                MAX_BELEG_BYTES / (1024 * 1024)
+            )));
+        }
+        decoded
     } else {
         return Err(AppError::Validierung(
             "Entweder quell_pfad oder datei_base64 muss angegeben werden.".into(),
@@ -520,19 +602,13 @@ pub fn beleg_datei_lesen(
         .optional()?
         .ok_or_else(|| AppError::NichtGefunden(format!("Beleg ID {}", beleg_id)))?;
 
-    let mut voll_pfad = datenordner.to_path_buf();
-    for teil in beleg.relativer_pfad.split('/') {
-        let p = Path::new(teil);
-        for comp in p.components() {
-            match comp {
-                Component::Normal(seg) => voll_pfad.push(seg),
-                _ => {
-                    return Err(AppError::Validierung(
-                        "Ungültiger relativer Archivpfad.".into(),
-                    ))
-                }
-            }
-        }
+    let voll_pfad = aufloesen_sicherer_beleg_pfad(datenordner, &beleg.relativer_pfad)?;
+    let meta = fs::metadata(&voll_pfad)?;
+    if meta.len() > MAX_BELEG_BYTES as u64 {
+        return Err(AppError::Validierung(format!(
+            "Die Belegdatei überschreitet das Limit von {} MB.",
+            MAX_BELEG_BYTES / (1024 * 1024)
+        )));
     }
 
     let bytes = fs::read(&voll_pfad)?;
@@ -572,7 +648,7 @@ pub fn aussteller_gedaechtnis_abfragen(
                       beschreibung, empfaenger_iban,
                       COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10))
                FROM buchungen
-               WHERE aussteller IS NOT NULL AND LOWER(TRIM(aussteller)) = LOWER(TRIM(?1))
+               WHERE aussteller IS NOT NULL AND unicode_lower(TRIM(aussteller)) = unicode_lower(TRIM(?1))
                ORDER BY COALESCE(zahlungsdatum, erstellt_am) DESC, id DESC
                LIMIT 1";
 
@@ -580,13 +656,13 @@ pub fn aussteller_gedaechtnis_abfragen(
         return Ok(Some(treffer));
     }
 
-    if gesucht.len() >= 4 {
-        let like_muster = format!("%{}%", gesucht.to_lowercase());
+    if gesucht.chars().count() >= 4 {
+        let like_muster = format!("%{}%", escape_like(&gesucht.to_lowercase()));
         let sql_like = "SELECT aussteller, id, kostenart, objekt_id, einheit_id,
                                beschreibung, empfaenger_iban,
                                COALESCE(zahlungsdatum, leistungszeitraum_von, substr(erstellt_am, 1, 10))
                         FROM buchungen
-                        WHERE aussteller IS NOT NULL AND LOWER(aussteller) LIKE ?1
+                        WHERE aussteller IS NOT NULL AND unicode_lower(aussteller) LIKE ?1 ESCAPE '\\'
                         ORDER BY COALESCE(zahlungsdatum, erstellt_am) DESC, id DESC
                         LIMIT 1";
         return Ok(conn
@@ -715,5 +791,114 @@ mod tests {
         assert!(fs::metadata(&archiv_datei).unwrap().permissions().readonly());
         datei_sicher_entfernen(&archiv_datei);
         assert!(!archiv_datei.exists());
+    }
+
+    #[test]
+    fn aussteller_gedaechtnis_unicode_umlaute_und_like_escape() {
+        let dir = tempdir().unwrap();
+        let (conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Haus Nord')", [])
+            .unwrap();
+        let oid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO buchungen (objekt_id, buchungsart, zahlungsstatus, kostenart, aussteller, zahlungsdatum, betrag_brutto_cent)
+             VALUES (?1, 'ausgabe', 'bezahlt', 'instandhaltung', 'MÜLLER SANITÄR GMBH', '2026-01-10', -5000)",
+            params![oid],
+        )
+        .unwrap();
+
+        // Exakter Treffer trotz Groß-/Kleinschreibung bei Umlauten
+        let exakt = aussteller_gedaechtnis_abfragen(&conn, "müller sanitär gmbh")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exakt.aussteller, "MÜLLER SANITÄR GMBH");
+
+        // Teilsuche mit Umlauten über unicode_lower
+        let teil = aussteller_gedaechtnis_abfragen(&conn, "sanitär")
+            .unwrap()
+            .unwrap();
+        assert_eq!(teil.aussteller, "MÜLLER SANITÄR GMBH");
+
+        // Wildcard-Zeichen % und _ dürfen nicht unescaped als Platzhalter matchen
+        assert!(aussteller_gedaechtnis_abfragen(&conn, "100%")
+            .unwrap()
+            .is_none());
+        assert!(aussteller_gedaechtnis_abfragen(&conn, "____")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn sicherer_beleg_pfad_und_50mb_limit() {
+        let dir = tempdir().unwrap();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
+        fs::write(dir.path().join("geheim.txt"), b"secret").unwrap();
+        fs::write(dir.path().join("belege").join("test.pdf"), b"%PDF-1.4").unwrap();
+
+        // Gültiger Pfad unter belege/
+        assert!(aufloesen_sicherer_beleg_pfad(dir.path(), "belege/test.pdf").is_ok());
+
+        // Traversal und Nicht-belege-Pfade werden abgelehnt
+        assert!(aufloesen_sicherer_beleg_pfad(dir.path(), "medien/test.pdf").is_err());
+        assert!(aufloesen_sicherer_beleg_pfad(dir.path(), "belege/../geheim.txt").is_err());
+        assert!(aufloesen_sicherer_beleg_pfad(dir.path(), "belege\\test.pdf").is_err());
+        assert!(aufloesen_sicherer_beleg_pfad(dir.path(), "geheim.txt").is_err());
+
+        // 50-MB-Limit bei quell_pfad und datei_base64
+        conn.execute("INSERT INTO objekte (bezeichnung) VALUES ('Objekt 1')", [])
+            .unwrap();
+        let oid = conn.last_insert_rowid();
+        let grosse_datei = dir.path().join("riesig.pdf");
+        let f = fs::File::create(&grosse_datei).unwrap();
+        f.set_len((MAX_BELEG_BYTES as u64) + 1).unwrap();
+
+        let err = beleg_und_buchungen_speichern(
+            &mut conn,
+            dir.path(),
+            &BelegUndBuchungenSpeichernInput {
+                quell_pfad: Some(grosse_datei.to_string_lossy().to_string()),
+                datei_base64: None,
+                original_dateiname: "riesig.pdf".into(),
+                mime_type: "application/pdf".into(),
+                belegdatum: Some("2026-04-01".into()),
+                objekt_id: oid,
+                aussteller: "Test".into(),
+                gesamtbetrag_cent: -1000,
+                buchungen: vec![BelegArchivBuchungInput {
+                    objekt_id: oid,
+                    einheit_id: None,
+                    vertrag_id: None,
+                    buchungsart: "ausgabe".into(),
+                    zahlungsstatus: "offen".into(),
+                    kostenart: Some("instandhaltung".into()),
+                    aussteller: Some("Test".into()),
+                    empfaenger_iban: None,
+                    verwendungszweck: None,
+                    beschreibung: None,
+                    zahlungsdatum: None,
+                    leistungszeitraum_von: None,
+                    leistungszeitraum_bis: None,
+                    betrag_brutto_cent: -1000,
+                    lohnanteil_35a_cent: 0,
+                }],
+            },
+        );
+        assert!(matches!(err, Err(AppError::Validierung(_))));
+
+        // Auch beim direkten Lesen wird >50 MB blockiert
+        let beleg_pfad = dir.path().join("belege").join("gross.pdf");
+        let bf = fs::File::create(&beleg_pfad).unwrap();
+        bf.set_len((MAX_BELEG_BYTES as u64) + 1).unwrap();
+        conn.execute(
+            "INSERT INTO belege (original_dateiname, relativer_pfad, sha256, mime_type)
+             VALUES ('gross.pdf', 'belege/gross.pdf', '1111111111111111111111111111111111111111111111111111111111111111', 'application/pdf')",
+            [],
+        )
+        .unwrap();
+        let bid = conn.last_insert_rowid();
+        assert!(matches!(
+            beleg_datei_lesen(&conn, dir.path(), bid),
+            Err(AppError::Validierung(_))
+        ));
     }
 }

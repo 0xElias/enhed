@@ -693,7 +693,7 @@ fn simuliere_bis_datum(
     let mut quartal_zins_akku: i64 = 0;
     let mut monate_seit_rate: u32 = 0;
 
-    while monatsende_datum(jahr, monat).map_or(false, |d| d <= ziel_stichtag) && restschuld > 0 {
+    while monatsende_datum(jahr, monat).is_some_and(|d| d <= ziel_stichtag) && restschuld > 0 {
         let zins = berechne_monatszins_cent(restschuld, darlehen.zinssatz_bp);
 
         if darlehen.typ != "endfaellig" && darlehen.rate_cent > 0 {
