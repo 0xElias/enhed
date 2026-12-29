@@ -31,7 +31,8 @@ describe("Erster Start", () => {
     fireEvent.click(screen.getByRole("button", { name: "Mit eigenem Bestand starten" }));
     fireEvent.change(await screen.findByLabelText("Startdatum"), { target: { value: "2025-02-01" } });
     const vorher = await api.einstellungen_laden();
-    fireEvent.click(screen.getByRole("button", { name: /Belege mit KI/ }));
+    fireEvent.click(screen.getByRole("button", { name: /KI verbinden/ }));
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "api" } });
     fireEvent.change(screen.getByLabelText("Modell"), { target: { value: "test" } });
     fireEvent.change(screen.getByLabelText("API-Schlüssel"), { target: { value: "test" } });
     fireEvent.click(screen.getByRole("button", { name: /Ohne Änderungen/ }));

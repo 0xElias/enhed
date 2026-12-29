@@ -47,6 +47,7 @@ import {
   medium_loeschen,
 } from "../lib/tauri";
 import { useEscapeKey } from "../lib/useEscapeKey";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
 
 const LazyPdfPreview = lazy(() =>
@@ -64,7 +65,7 @@ const KATEGORIE_META: Record<
   MedienKategorie,
   { label: string; gruppe: "grundrisse" | "fotos" | "dokumente" }
 > = {
-  grundriss_inserat: { label: "Grundriss (Inserat)", gruppe: "grundrisse" },
+  grundriss_inserat: { label: "Gezeichneter Grundriss", gruppe: "grundrisse" },
   grundriss_original: {
     label: "Grundriss (Original / Bestand)",
     gruppe: "grundrisse",
@@ -162,7 +163,7 @@ export function MedienAkte({
   const [error, setError] = useState<string | null>(null);
   const [filterTab, setFilterTab] = useState<MedienFilterTab>("alle");
   const [uploadKategorie, setUploadKategorie] = useState<MedienKategorie>(
-    darlehen ? "vertrag" : einheit ? "foto" : "energieausweis",
+    darlehen ? "vertrag" : einheit ? "grundriss_original" : "energieausweis",
   );
   const [dragActive, setDragActive] = useState(false);
 
@@ -175,13 +176,19 @@ export function MedienAkte({
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [optimiererMedium, setOptimiererMedium] = useState<Medium | null>(null);
+  const [gespeichert, setGespeichert] = useState("");
+  useEffect(() => {
+    if (!gespeichert) return;
+    const timer = window.setTimeout(() => setGespeichert(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [gespeichert]);
 
-  // Inline-Bearbeitung & Inline-Löschbestätigung
+  // Bearbeitung und Löschbestätigung
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editTitel, setEditTitel] = useState("");
   const [editKategorie, setEditKategorie] = useState<MedienKategorie>("foto");
   const [editGueltigBis, setEditGueltigBis] = useState("");
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [loeschen, setLoeschen] = useState<Medium | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dialogBusyRef = useRef(false);
@@ -199,6 +206,7 @@ export function MedienAkte({
       !previewLoading &&
       previewMedium === null &&
       optimiererMedium === null &&
+      loeschen === null &&
       !busy,
     onClose,
   );
@@ -272,12 +280,13 @@ export function MedienAkte({
     if (!open) return;
     setFilterTab("alle");
     setUploadKategorie(
-      darlehen ? "vertrag" : einheit ? "foto" : "energieausweis",
+      darlehen ? "vertrag" : einheit ? "grundriss_original" : "energieausweis",
     );
     setEditingId(null);
-    setConfirmDeleteId(null);
+    setLoeschen(null);
     setPreviewMedium(null);
     setOptimiererMedium(null);
+    setGespeichert("");
     void ladeMedien();
   }, [open, einheit, darlehen, ladeMedien]);
 
@@ -349,6 +358,7 @@ export function MedienAkte({
           einheit_id: einheit ? einheit.id : null,
           darlehen_id: darlehen ? darlehen.id : null,
           kategorie: uploadKategorie,
+          fuer_inserat: false,
           original_dateiname: file.name,
           mime_type: file.type || null,
           datei_base64: b64,
@@ -386,6 +396,7 @@ export function MedienAkte({
             einheit_id: einheit ? einheit.id : null,
             darlehen_id: darlehen ? darlehen.id : null,
             kategorie: uploadKategorie,
+            fuer_inserat: false,
             quell_pfad: pfad,
             original_dateiname: origName,
           });
@@ -416,7 +427,7 @@ export function MedienAkte({
         titel: m.titel,
         kategorie: m.kategorie,
         fuer_inserat: !m.fuer_inserat,
-        ist_titelbild: m.ist_titelbild,
+        ist_titelbild: false,
         sortierung: m.sortierung,
         gueltig_bis: m.gueltig_bis,
       });
@@ -508,7 +519,7 @@ export function MedienAkte({
   }
 
   function startEdit(m: Medium) {
-    setConfirmDeleteId(null);
+    setLoeschen(null);
     setEditingId(m.id);
     setEditTitel(m.titel);
     setEditKategorie(m.kategorie);
@@ -528,9 +539,9 @@ export function MedienAkte({
         titel: editTitel.trim(),
         kategorie: editKategorie,
         fuer_inserat:
-          editKategorie === "grundriss_original" ? false : m.fuer_inserat,
+          editKategorie === m.kategorie && m.fuer_inserat,
         ist_titelbild:
-          editKategorie === "grundriss_original" ? false : m.ist_titelbild,
+          editKategorie === m.kategorie && m.ist_titelbild,
         sortierung: m.sortierung,
         gueltig_bis: editGueltigBis.trim() || null,
       });
@@ -559,10 +570,11 @@ export function MedienAkte({
         delete next[id];
         return next;
       });
-      setConfirmDeleteId(null);
+      setLoeschen(null);
       await ladeMedien();
       onChanged?.();
     } catch (err) {
+      setLoeschen(null);
       setError(
         err instanceof Error ? err.message : "Medium konnte nicht gelöscht werden.",
       );
@@ -603,7 +615,8 @@ export function MedienAkte({
         }
       }}
     >
-      <div className="card w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div inert={!!optimiererMedium || !!previewMedium || !!loeschen}
+        className="card w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
         {/* Kopfzeile */}
         <div className="flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4 shrink-0">
           <div className="min-w-0">
@@ -680,7 +693,12 @@ export function MedienAkte({
                 },
               ]}
               value={filterTab}
-              onChange={setFilterTab}
+              onChange={(tab) => {
+                setFilterTab(tab);
+                if (tab === "grundrisse") setUploadKategorie("grundriss_original");
+                if (tab === "fotos") setUploadKategorie("foto");
+                if (tab === "dokumente") setUploadKategorie(darlehen ? "vertrag" : "sonstiges");
+              }}
             />
 
             <div className="flex flex-wrap items-center gap-2">
@@ -690,9 +708,11 @@ export function MedienAkte({
               <select
                 id="medien-upload-kategorie"
                 value={uploadKategorie}
-                onChange={(e) =>
-                  setUploadKategorie(e.target.value as MedienKategorie)
-                }
+                onChange={(e) => {
+                  const kategorie = e.target.value as MedienKategorie;
+                  setUploadKategorie(kategorie);
+                  if (filterTab !== "alle") setFilterTab(KATEGORIE_META[kategorie].gruppe);
+                }}
                 disabled={busy}
                 className="input-field w-auto text-xs py-1.5"
               >
@@ -758,9 +778,11 @@ export function MedienAkte({
                 <strong>{KATEGORIE_META[uploadKategorie].label}</strong>.
               </span>
             </div>
-            {uploadKategorie === "grundriss_original" && (
-              <span className="text-[11px] text-[var(--text-muted)]">
-                Original-Grundrisse bleiben automatisch intern.
+            {!darlehen && (
+              <span className="text-xs text-[var(--text-secondary)]">
+                {uploadKategorie === "grundriss_original"
+                  ? "Originale bleiben intern. Wählen Sie nach dem Hochladen „Grundriss erstellen“."
+                  : "Neue Dateien bleiben intern, bis Sie „Für Inserat“ einschalten."}
               </span>
             )}
           </div>
@@ -782,7 +804,6 @@ export function MedienAkte({
                 const istBild = istBildMime(m.mime_type);
                 const thumbUrl = thumbCache[m.id];
                 const isEditing = editingId === m.id;
-                const isConfirmDelete = confirmDeleteId === m.id;
                 const istOriginalGrundriss =
                   m.kategorie === "grundriss_original";
                 const istGrundriss =
@@ -801,7 +822,7 @@ export function MedienAkte({
                     className="p-4 flex flex-wrap items-start justify-between gap-4 hover:bg-[var(--bg-subtle)]/35 transition-colors"
                   >
                     {/* Links: Thumbnail + Metadaten */}
-                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                    <div className="flex min-w-0 flex-[1_1_21rem] items-start gap-3.5">
                       <button
                         type="button"
                         onClick={() => void openPreview(m)}
@@ -823,15 +844,17 @@ export function MedienAkte({
 
                       <div className="min-w-0 flex-1 space-y-1.5">
                         {isEditing ? (
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="grid min-w-0 grid-cols-1 gap-2">
                             <input
                               type="text"
+                              aria-label="Titel"
                               value={editTitel}
                               onChange={(e) => setEditTitel(e.target.value)}
                               className="input-field text-xs py-1.5"
                               placeholder="Titel"
                             />
                             <select
+                              aria-label="Kategorie"
                               value={editKategorie}
                               onChange={(e) =>
                                 setEditKategorie(
@@ -938,7 +961,7 @@ export function MedienAkte({
                     </div>
 
                     {/* Rechts: Direkt-Aktionen */}
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex max-w-full flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => void openPreview(m)}
@@ -949,16 +972,16 @@ export function MedienAkte({
                         Ansehen
                       </button>
 
-                      {istGrundriss && resolvedObjektId > 0 && (
+                      {!darlehen && istGrundriss && resolvedObjektId > 0 && (
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => setOptimiererMedium(m)}
                           className="btn-ghost text-xs px-2 py-1 text-[var(--accent-text)]"
-                          title="Grundriss per KI als Vektor neu zeichnen"
+                          title="Vorlage prüfen und Grundriss bearbeiten"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
-                          Als Vektor neu zeichnen
+                          {istOriginalGrundriss ? "Grundriss erstellen" : "Grundriss bearbeiten"}
                         </button>
                       )}
 
@@ -972,7 +995,7 @@ export function MedienAkte({
                         />
                       )}
 
-                      {!darlehen && istBild && !istOriginalGrundriss && (
+                      {!darlehen && istBild && !istOriginalGrundriss && m.fuer_inserat && (
                         <button
                           type="button"
                           disabled={busy}
@@ -1028,40 +1051,19 @@ export function MedienAkte({
                         </button>
                       )}
 
-                      {isConfirmDelete ? (
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void executeDelete(m.id)}
-                            className="btn-danger text-xs px-2.5 py-1"
-                          >
-                            Löschen
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="btn-ghost text-xs px-2 py-1"
-                          >
-                            Abbrechen
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => {
-                            setEditingId(null);
-                            setConfirmDeleteId(m.id);
-                          }}
-                          className="btn-destructive-outline text-xs px-2 py-1"
-                          title="Medium löschen"
-                          aria-label="Medium löschen"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingId(null);
+                          setLoeschen(m);
+                        }}
+                        className="btn-destructive-outline text-xs px-2 py-1"
+                        title="Medium löschen"
+                        aria-label="Medium löschen"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
                   </div>
                 );
@@ -1072,9 +1074,10 @@ export function MedienAkte({
 
         {/* Fußzeile */}
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-6 py-3 shrink-0 bg-[var(--bg-subtle)]/40 text-xs text-[var(--text-muted)]">
-          <span>
-            Dateien werden lokal unter <code>medien/</code> gespeichert und im
-            Komplett-Backup (ZIP) sowie bei der Bestandsprüfung berücksichtigt.
+          <span role="status" className="min-w-0 break-words">
+            {gespeichert || (isTauriRuntime()
+              ? "Die Dateien sind im Komplett-Backup (ZIP) enthalten."
+              : "Browser-Demo · Beim Neuladen gehen die Änderungen verloren.")}
           </span>
           <button
             type="button"
@@ -1159,11 +1162,21 @@ export function MedienAkte({
         </div>
       )}
 
+      <ConfirmDialog open={!!loeschen} busy={busy} title="Datei aus der Akte löschen?"
+        message={"„" + loeschen?.titel + "“ wird gelöscht." +
+          (loeschen?.kategorie === "grundriss_inserat" ? " Das betrifft auch den zugehörigen bearbeitbaren Entwurf. Andere Fassungen bleiben erhalten." : "")}
+        onCancel={() => setLoeschen(null)}
+        onConfirm={() => { if (loeschen) void executeDelete(loeschen.id); }} />
       {optimiererMedium !== null && (
         <Suspense fallback={null}>
           <LazyGrundrissOptimiererModal
             open
             medium={optimiererMedium}
+            vorlagen={medien.filter((m) =>
+              m.id === optimiererMedium.id ||
+              (m.einheit_id === optimiererMedium.einheit_id &&
+                m.objekt_id === optimiererMedium.objekt_id &&
+                m.kategorie === "grundriss_original"))}
             objektId={
               optimiererMedium?.objekt_id ??
               objekt?.id ??
@@ -1184,7 +1197,9 @@ export function MedienAkte({
                 : null
             }
             onClose={() => setOptimiererMedium(null)}
-            onSaved={() => {
+            onSaved={(neu) => {
+              setGespeichert("„" + neu.titel + "“ " + (neu.fuer_inserat
+                ? "gespeichert und für das Inserat freigegeben." : "intern in der Akte gespeichert."));
               void ladeMedien();
               onChanged?.();
             }}

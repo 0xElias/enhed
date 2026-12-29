@@ -337,7 +337,7 @@ fn bereite_inserat_export_vor(
             )));
         }
 
-        if !medium.fuer_inserat || medium.kategorie == "grundriss_original" {
+        if !medium.fuer_inserat || matches!(medium.kategorie.as_str(), "grundriss_original" | "vertrag" | "uebergabe") {
             uebersprungene_medien += 1;
             continue;
         }

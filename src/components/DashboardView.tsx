@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { ChevronRight, Mail, QrCode } from "lucide-react";
+import { ErsteSchritte } from "./ErsteSchritte";
 import type {
   AbschlussTab, AppSeite, BelegeImportTab, Buchung, DashboardDaten,
   DashboardNaechsteZinsbindung, MietkontoUebersicht,
@@ -7,7 +8,7 @@ import type {
 import {
   bankumsaetze_mit_vorschlaegen, buchungen_liste, dashboard_daten,
   einheiten_liste, einstellungen_laden, mietkonten_alle_berechnen,
-  objekte_liste,
+  objekte_liste, medien_auflisten,
 } from "../lib/tauri";
 import {
   formatCent, formatDatum, formatDeltaBp, formatProzentBp1, formatWohnflaeche, getHeuteIso,
@@ -28,6 +29,11 @@ const LazyZahlungserinnerungModal = lazy(() =>
 );
 
 interface DashboardViewProps {
+  beispiel?: boolean;
+  onCreateEinheit?: (id: number) => void;
+  onCreateVertrag?: (id: number) => void;
+  onOpenAkte?: (id: number) => void;
+  onBackup?: () => void;
   onNavigate: (seite: AppSeite, tab?: BelegeImportTab) => void;
   onNavigateAbschluss?: (tab: AbschlussTab) => void;
   onOpenObjekt?: (objektId: number) => void;
@@ -40,7 +46,7 @@ interface DashboardViewProps {
 
 async function ladeUebersicht() {
   const heute = getHeuteIso();
-  const [daten, objekte, einheiten, buchungen, umsaetze, einstellungen, konten] =
+  const [daten, objekte, einheiten, buchungen, umsaetze, einstellungen, konten, medien] =
     await Promise.all([
       dashboard_daten(heute),
       objekte_liste(),
@@ -49,6 +55,7 @@ async function ladeUebersicht() {
       bankumsaetze_mit_vorschlaegen(null),
       einstellungen_laden(),
       mietkonten_alle_berechnen(heute),
+      medien_auflisten().catch(() => null),
     ]);
 
   const bank = ermittleBankAktualitaet(umsaetze, buchungen, heute);
@@ -61,7 +68,18 @@ async function ladeUebersicht() {
   const rueckstaende = aktiv.filter((m) => m.aktueller_saldo_cent < 0)
     .sort((a, b) => a.aktueller_saldo_cent - b.aktueller_saldo_cent);
 
+  const mitEinheit = new Set(einheiten.map(e => e.objekt_id));
+  const mitVertrag = new Set(vertraege.map(v => v.einheit_id));
+  const mitPlan = new Set(medien?.filter(m => m.kategorie === "grundriss_original" ||
+    m.kategorie === "grundriss_inserat").map(m => m.einheit_id));
+  const namen = new Map(objekte.map(o => [o.id, o.bezeichnung]));
+  const mietEinheiten = einheiten.filter(e => e.nutzungsart !== "eigengenutzt")
+    .map(e => ({ id: e.id, name: [namen.get(e.objekt_id), e.bezeichnung].join(" · ") }));
   return {
+    anzahlObjekte: objekte.length, anzahlEinheiten: einheiten.length,
+    ohneEinheit: objekte.filter(o => !mitEinheit.has(o.id)),
+    ohneVertrag: mietEinheiten.filter(e => !mitVertrag.has(e.id)),
+    ohnePlan: medien && mietEinheiten.filter(e => !mitPlan.has(e.id)),
     daten, bank, offen, rechnungen, rueckstaende,
     anzahlAktiv: aktiv.length,
     kautionen: konten.filter(m => m.kaution_offen_cent > 0 &&
@@ -375,7 +393,7 @@ function Aufgaben({ liste }: { liste: Aufgabe[] }) {
   return (
     <section className="space-y-3">
       <div className="flex min-h-10 items-center justify-between gap-2">
-        <h2 className="section-heading">Als Nächstes</h2>
+        <h2 className="section-heading">Zahlungen und Fristen</h2>
         <span className="text-sm text-[var(--text-secondary)]">
           {liste.length} {liste.length === 1 ? "Aufgabe" : "Aufgaben"}
         </span>
@@ -407,6 +425,52 @@ function Aufgaben({ liste }: { liste: Aufgabe[] }) {
   );
 }
 
+function Einrichtung({ data, nav }: { data: Uebersicht; nav: DashboardViewProps }) {
+  const [alle, setAlle] = useState(false);
+  const { anzahlObjekte, anzahlEinheiten, ohneEinheit, ohneVertrag, ohnePlan } = data;
+  const schritte = [
+    ...ohneEinheit.map(o => ({ name: o.bezeichnung, text: "Einheit anlegen",
+      klick: () => nav.onCreateEinheit?.(o.id) })),
+    ...ohneVertrag.map(e => ({ name: e.name, text: "Mietvertrag eintragen",
+      klick: () => nav.onCreateVertrag?.(e.id) })),
+  ];
+  return <section className="surface-panel space-y-3 p-5" aria-labelledby="einrichtung">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 id="einrichtung" className="text-lg font-semibold">Was muss ich noch erledigen?</h2>
+      {anzahlObjekte > 0 && <span className="text-sm text-[var(--text-secondary)]">
+        {anzahlObjekte} {anzahlObjekte === 1 ? "Objekt" : "Objekte"} · {anzahlEinheiten} {anzahlEinheiten === 1 ? "Einheit" : "Einheiten"} erfasst
+      </span>}
+    </div>
+    {!anzahlObjekte && <>
+      <p>Beginnen Sie mit einem Haus. Speichern Sie es und kommen Sie über „Übersicht“ hierher zurück. Dann tragen Sie die erste Wohnung ein.</p>
+      <button type="button" className="btn-primary" onClick={nav.onCreateObjekt ?? (() => nav.onNavigate("objekte"))}>Erstes Objekt anlegen</button>
+    </>}
+    {anzahlObjekte > 0 && <>
+      {ohneVertrag.length > 0 && <p className="text-sm">
+        {ohneVertrag.length === 1 ? "Eine Mieteinheit hat" : `${ohneVertrag.length} Mieteinheiten haben`} noch keinen Vertrag. Nur bei Vermietung eintragen. Freie Wohnungen können Sie überspringen.
+      </p>}
+      {!schritte.length && <p>Alle erfassten Häuser haben Einheiten. Für jede erfasste Mieteinheit ist mindestens ein Vertrag hinterlegt.</p>}
+      {(alle ? schritte : schritte.slice(0, 3)).map(({ name, text, klick }, i) => <div key={i} className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
+        <span className="font-medium">{name}</span>
+        <button type="button" className={i ? "btn-secondary" : "btn-primary"} aria-label={text + " · " + name} onClick={klick}>{text}</button>
+      </div>)}
+      {schritte.length > 3 && <button className="btn-secondary" type="button" aria-expanded={alle}
+        onClick={() => setAlle(!alle)}>{alle ? "Weniger anzeigen" : `Alle ${schritte.length} Einträge anzeigen`}</button>}
+      {!ohnePlan ? <p role="status">Die Grundrisse konnten nicht geprüft werden.</p> :
+        ohnePlan.length > 0 && <details>
+          <summary className="cursor-pointer py-2 font-semibold">Grundrisse · {ohnePlan.length} {ohnePlan.length === 1 ? "Mieteinheit" : "Mieteinheiten"} ohne Plan (optional)</summary>
+          {ohnePlan.map(e => <button key={e.id} type="button" className={zeile} onClick={() => nav.onOpenAkte?.(e.id)}>
+            {e.name}<span className="shrink-0 font-semibold text-[var(--accent-text)]">Akte öffnen</span>
+          </button>)}
+        </details>}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
+        <p className="text-sm">Für heute fertig? Sichern Sie Ihre Daten auch an einem zweiten Ort.</p>
+        <button type="button" className="btn-secondary" onClick={nav.onBackup}>Komplett-Backup als ZIP</button>
+      </div>
+    </>}
+  </section>;
+}
+
 function Bestand({ data, aktuell, reload, navigation }: {
   data: Uebersicht;
   aktuell: boolean;
@@ -420,24 +484,7 @@ function Bestand({ data, aktuell, reload, navigation }: {
   const zurBank = () => onNavigate("belege_import", "bankimport");
   const zumKonto = (id: number) => onOpenMietkonto ? onOpenMietkonto(id) : onNavigate("mietkonto");
 
-  if (data.leer) {
-    return (
-      <section className="surface-panel space-y-4 p-6">
-        <h2 className="text-lg font-semibold">Ihr erstes Mietobjekt</h2>
-        <p className="max-w-xl text-sm leading-relaxed">
-          Beginnen Sie mit dem Haus oder der Wohnung. Danach können Sie die Einheiten und die zugehörigen Mietverträge eintragen.
-        </p>
-        <div className="flex flex-wrap gap-3">
-          <button type="button" className="btn-primary" onClick={navigation.onCreateObjekt ?? (() => onNavigate("objekte"))}>
-            Erstes Objekt anlegen
-          </button>
-          <button type="button" className="btn-secondary" onClick={() => onNavigate("belege_import", "belege")}>
-            Zu Belege &amp; Import
-          </button>
-        </div>
-      </section>
-    );
-  }
+  if (data.leer) return null;
 
   const aufgaben: Aufgabe[] = [];
   if (!bank.istAktuell && anzahlAktiv) {
@@ -579,10 +626,13 @@ export function DashboardView(props: DashboardViewProps) {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">Übersicht</h1>
-          <p className="mt-1 text-sm text-[var(--text-secondary)]">Offene Aufgaben und Zahlungen für Ihre Vermietung</p>
+          <p className="mt-1 text-sm text-[var(--text-secondary)]">Offene Aufgaben und Zahlungen{data && ` · Stand ${formatDatum(data.daten.stichtag)}`}</p>
         </div>
-        {data && <span className="text-sm text-[var(--text-secondary)]">Stand {formatDatum(data.daten.stichtag)}</span>}
+        <ErsteSchritte />
       </div>
+      {props.beispiel && <p className="rounded-xl bg-[var(--accent-soft)] p-4 font-medium">
+        Sie üben im Beispielbestand. Für echte Unterlagen wählen Sie oben „In eigenen Bestand wechseln“.
+      </p>}
       {error && (
         <div role="alert" className="surface-panel flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
           <span>{error} {data && "Sie sehen den letzten gespeicherten Stand."}</span>
@@ -590,6 +640,7 @@ export function DashboardView(props: DashboardViewProps) {
         </div>
       )}
       {showInitialLoading && <p role="status">Übersicht wird geladen …</p>}
+      {data && !isLoading && !error && <Einrichtung data={data} nav={props} />}
       {data && <Bestand data={data} aktuell={!isLoading && !error} reload={reload} navigation={props} />}
     </div>
   );

@@ -1,3 +1,4 @@
+import { KiFormular } from "./KiFormular";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
@@ -7,9 +8,7 @@ import {
   History,
   Megaphone,
   Plus,
-  Sparkles,
   Trash2,
-  Upload,
   Wallet,
   X,
 } from "lucide-react";
@@ -35,7 +34,6 @@ import {
   einheit_speichern,
   einheiten_liste,
   einstellungen_laden,
-  ki_vertrag_auslesen,
   mietkondition_loeschen,
   mietkondition_speichern,
   mietkonditionen_nach_vertrag,
@@ -44,11 +42,6 @@ import {
   vertrag_speichern,
   vertraege_liste,
 } from "../lib/tauri";
-import {
-  extractPdfText,
-  fileToBytesAndBase64,
-  renderPdfToPngBase64,
-} from "./PdfPreview";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { InseratModal } from "./InseratModal";
 import { findeNachfolgeVertrag } from "../lib/vertragsStatus";
@@ -180,10 +173,6 @@ export function VertraegeView({
   const [kautionSollText, setKautionSollText] = useState("0,00");
   const [kautionErhaltenText, setKautionErhaltenText] = useState("0,00");
 
-  // KI-Vorausfüllung aus Mietvertrag
-  const [kiLoading, setKiLoading] = useState(false);
-  const [kiHinweis, setKiHinweis] = useState<string | null>(null);
-  const [kiError, setKiError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   // Konditionen-Modal (Anpassungshistorie)
@@ -210,7 +199,6 @@ export function VertraegeView({
     bezugsfreiAb: string | null;
   } | null>(null);
   const cardRefs = useRef<Record<number, HTMLElement | null>>({});
-  const kiAuftrag = useRef(0);
   const [kondAktion, setKondAktion] = useState<{
     titel: string; text: string; bestaetigen: string; ausfuehren: () => void;
   } | null>(null);
@@ -218,8 +206,6 @@ export function VertraegeView({
 
   function closeVertrag() {
     if (saving) return;
-    kiAuftrag.current++;
-    setKiLoading(false);
     setModalOpen(false);
     setError(null);
   }
@@ -275,8 +261,6 @@ export function VertraegeView({
       setStartsaldoText("0,00");
       setKautionSollText("0,00");
       setKautionErhaltenText("0,00");
-      setKiHinweis(null);
-      setKiError(null);
       setModalOpen(true);
     },
     [einheiten, data?.stichtag],
@@ -328,79 +312,7 @@ export function VertraegeView({
     setStartsaldoText(formatCentInput(v.startsaldo_cent));
     setKautionSollText(formatCentInput(v.kaution_soll_cent));
     setKautionErhaltenText(formatCentInput(v.kaution_erhalten_cent));
-    setKiHinweis(null);
-    setKiError(null);
     setModalOpen(true);
-  }
-
-  async function handleKiVertragUpload(file: File) {
-    const auftrag = ++kiAuftrag.current;
-    setKiLoading(true);
-    setKiError(null);
-    setKiHinweis(null);
-    try {
-      const { bytes, base64 } = await fileToBytesAndBase64(file);
-      const isPdf =
-        file.type.includes("pdf") || file.name.toLowerCase().endsWith(".pdf");
-
-      let seitenBilder: string[] | null = null;
-      let pdfText: string | null = null;
-
-      if (isPdf) {
-        try {
-          pdfText = await extractPdfText(bytes, 6);
-        } catch {
-          pdfText = null;
-        }
-        try {
-          seitenBilder = await renderPdfToPngBase64(bytes, 3, 1.4);
-        } catch {
-          seitenBilder = null;
-        }
-      } else {
-        const mime = file.type || "image/jpeg";
-        seitenBilder = [`data:${mime};base64,${base64}`];
-      }
-
-      const vorschlag = await ki_vertrag_auslesen({
-        datei_pfad: null,
-        seiten_bilder_base64: seitenBilder,
-        pdf_text: pdfText,
-      });
-
-      if (auftrag !== kiAuftrag.current) return;
-      if (vorschlag.mietername) setMietername(vorschlag.mietername);
-      if (vorschlag.mitmieter) setMitmieter(vorschlag.mitmieter);
-      if (vorschlag.kontaktdaten) setKontaktdaten(vorschlag.kontaktdaten);
-      if (vorschlag.mieter_iban) setMieterIban(vorschlag.mieter_iban);
-      if (vorschlag.vertragsbeginn) {
-        setVertragsbeginn(vorschlag.vertragsbeginn);
-        if (!editingVertrag) setInitialKondAb(vorschlag.vertragsbeginn);
-      }
-      if (vorschlag.vertragsende) setVertragsende(vorschlag.vertragsende);
-      if (vorschlag.kaltmiete_cent !== null) {
-        setInitialKaltText(formatCentInput(vorschlag.kaltmiete_cent));
-      }
-      if (vorschlag.nk_vorauszahlung_cent !== null) {
-        setInitialNkText(formatCentInput(vorschlag.nk_vorauszahlung_cent));
-      }
-      if (vorschlag.kaution_soll_cent !== null) {
-        setKautionSollText(formatCentInput(vorschlag.kaution_soll_cent));
-      }
-      setKiHinweis(
-        vorschlag.hinweis ??
-          "Mietvertragsdaten per KI vorausgefüllt. Bitte kurz prüfen und bei Bedarf ergänzen.",
-      );
-    } catch (err) {
-      if (auftrag !== kiAuftrag.current) return;
-      setKiError(
-        err instanceof Error
-          ? err.message
-          : "KI-Auslesung fehlgeschlagen. Sie können alle Felder jederzeit manuell ausfüllen.",
-      );
-    } finally {
-      if (auftrag === kiAuftrag.current) setKiLoading(false);
-    }
   }
 
   async function syncEinheitenStatus(affectedEinheitIds: number[]) {
@@ -446,7 +358,7 @@ export function VertraegeView({
 
   async function saveVertrag(e: React.FormEvent) {
     e.preventDefault();
-    if (saving || kiLoading) return;
+    if (saving) return;
     setError(null);
 
     if (!einheitId || !mietername.trim()) return ungueltig(1, "Bitte wählen Sie die Einheit und geben Sie den Mieternamen ein.");
@@ -1186,44 +1098,20 @@ export function VertraegeView({
             </div>
 
             <form onSubmit={(e) => void saveVertrag(e)} className="p-5 space-y-5">
-              {/* Einstiegshilfe Abschnitt 10: Optionaler KI-Upload */}
-              {!editingVertrag && (
-                <div className="rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)] p-3.5 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 text-sm font-medium text-[var(--text-primary)]">
-                      <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
-                      <span>
-                        Optional mit KI aus PDF oder Foto übernehmen
-                      </span>
-                    </div>
-                    <label className="btn-secondary text-xs px-3 py-1.5 cursor-pointer focus-within:ring-2 focus-within:ring-[var(--accent)]">
-                      <Upload className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                      {kiLoading ? "Liest Vertrag aus …" : "Datei wählen & auslesen"}
-                      <input
-                        type="file"
-                        accept=".pdf,image/*"
-                        className="sr-only"
-                        disabled={kiLoading || saving}
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (file) void handleKiVertragUpload(file);
-                          e.target.value = "";
-                        }}
-                      />
-                    </label>
-                  </div>
-                  {kiHinweis && (
-                    <div className="rounded-lg bg-[var(--bg-surface)]/95 border border-[var(--accent)]/30 px-3 py-2 text-xs text-[var(--accent-text)]">
-                      {kiHinweis}
-                    </div>
-                  )}
-                  {kiError && (
-                    <div className="rounded-lg bg-rose-50 border border-rose-200 dark:bg-rose-950/50 dark:border-rose-900/70 px-3 py-2 text-xs text-rose-800 dark:text-rose-200">
-                      {kiError}
-                    </div>
-                  )}
-                </div>
-              )}
+              {!editingVertrag && <KiFormular art="vertrag" uebernehmen={v => {
+                if (v.mietername) setMietername(v.mietername);
+                if (v.mitmieter) setMitmieter(v.mitmieter);
+                if (v.kontaktdaten) setKontaktdaten(v.kontaktdaten);
+                if (v.mieter_iban) setMieterIban(v.mieter_iban);
+                if (v.vertragsbeginn) {
+                  setVertragsbeginn(v.vertragsbeginn);
+                  setInitialKondAb(v.vertragsbeginn);
+                }
+                if (v.vertragsende) setVertragsende(v.vertragsende);
+                if (v.kaltmiete) setInitialKaltText(v.kaltmiete);
+                if (v.nk_vorauszahlung) setInitialNkText(v.nk_vorauszahlung);
+                if (v.kaution_soll) setKautionSollText(v.kaution_soll);
+              }} />}
 
               <div className="flex flex-wrap border-b border-[var(--border-hairline)] text-sm font-medium">
                 {["Einheit & Mieter", "Laufzeit & Miete", "Mietkonto & Kaution"].map((titel, index) => (
@@ -1329,7 +1217,7 @@ export function VertraegeView({
                   </button>
                   <button
                     type="submit"
-                    disabled={saving || kiLoading}
+                    disabled={saving}
                     className="btn-primary"
                   >
                     {step < 3 ? "Weiter" : saving ? "Speichert …" : "Vertrag speichern"}

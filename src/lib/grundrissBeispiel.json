@@ -1,0 +1,48 @@
+{
+  "titel": "OG links · Entwurf",
+  "untertitel": "Altplan 1998 · Balkon und Maße noch prüfen",
+  "stil": "modern",
+  "massstab_bekannt": false,
+  "gesamtflaeche_hundertstel_qm": 6550,
+  "raeume": [
+    { "name": "Wohnen", "kategorie": "wohnen", "polygon_cm": [[0,0],[410,0],[410,460],[0,460]] },
+    { "name": "Küche", "kategorie": "kueche", "polygon_cm": [[410,0],[840,0],[840,260],[410,260]] },
+    { "name": "Flur", "kategorie": "flur", "polygon_cm": [[410,260],[840,260],[840,460],[410,460]] },
+    { "name": "Schlafen", "kategorie": "schlafen", "polygon_cm": [[0,460],[410,460],[410,760],[0,760]] },
+    { "name": "Arbeiten", "kategorie": "sonstiges", "polygon_cm": [[410,460],[680,460],[680,760],[410,760]] },
+    { "name": "Bad", "kategorie": "bad", "polygon_cm": [[680,460],[840,460],[840,760],[680,760]] },
+    { "name": "Balkon", "kategorie": "balkon", "polygon_cm": [[0,760],[320,760],[320,860],[0,860]] }
+  ],
+  "waende": [
+    { "typ":"aussen","x1_cm":0,"y1_cm":0,"x2_cm":840,"y2_cm":0 },
+    { "typ":"aussen","x1_cm":840,"y1_cm":0,"x2_cm":840,"y2_cm":760 },
+    { "typ":"aussen","x1_cm":840,"y1_cm":760,"x2_cm":0,"y2_cm":760 },
+    { "typ":"aussen","x1_cm":0,"y1_cm":760,"x2_cm":0,"y2_cm":0 },
+    { "typ":"innen","x1_cm":410,"y1_cm":0,"x2_cm":410,"y2_cm":760 },
+    { "typ":"innen","x1_cm":0,"y1_cm":460,"x2_cm":840,"y2_cm":460 },
+    { "typ":"innen","x1_cm":410,"y1_cm":260,"x2_cm":840,"y2_cm":260 },
+    { "typ":"innen","x1_cm":680,"y1_cm":460,"x2_cm":680,"y2_cm":760 },
+    { "typ":"bruestung","x1_cm":0,"y1_cm":760,"x2_cm":0,"y2_cm":860 },
+    { "typ":"bruestung","x1_cm":0,"y1_cm":860,"x2_cm":320,"y2_cm":860 },
+    { "typ":"bruestung","x1_cm":320,"y1_cm":860,"x2_cm":320,"y2_cm":760 }
+  ],
+  "oeffnungen": [
+    { "typ":"tuer","x1_cm":410,"y1_cm":340,"x2_cm":410,"y2_cm":430,"anschlag":"rechts","oeffnungsseite":"negativ" },
+    { "typ":"tuer","x1_cm":840,"y1_cm":290,"x2_cm":840,"y2_cm":380,"anschlag":"links","oeffnungsseite":"negativ" },
+    { "typ":"tuer","x1_cm":260,"y1_cm":460,"x2_cm":350,"y2_cm":460,"anschlag":"rechts","oeffnungsseite":"positiv" },
+    { "typ":"tuer","x1_cm":450,"y1_cm":460,"x2_cm":540,"y2_cm":460,"anschlag":"links","oeffnungsseite":"positiv" },
+    { "typ":"tuer","x1_cm":710,"y1_cm":460,"x2_cm":795,"y2_cm":460,"anschlag":"links","oeffnungsseite":"positiv" },
+    { "typ":"durchgang","x1_cm":515,"y1_cm":260,"x2_cm":640,"y2_cm":260 },
+    { "typ":"fenster","x1_cm":136,"y1_cm":0,"x2_cm":315,"y2_cm":0 },
+    { "typ":"fenster","x1_cm":470,"y1_cm":0,"x2_cm":615,"y2_cm":0 },
+    { "typ":"schiebetuer","x1_cm":170,"y1_cm":760,"x2_cm":296,"y2_cm":760 },
+    { "typ":"fenster","x1_cm":478,"y1_cm":760,"x2_cm":600,"y2_cm":760 },
+    { "typ":"fenster","x1_cm":840,"y1_cm":540,"x2_cm":840,"y2_cm":635 }
+  ],
+  "symbole": [
+    { "typ":"dusche","x_cm":745,"y_cm":665,"breite_cm":85,"tiefe_cm":85,"rotation_grad":0 },
+    { "typ":"wc","x_cm":695,"y_cm":685,"breite_cm":40,"tiefe_cm":65,"rotation_grad":180 },
+    { "typ":"herd","x_cm":763,"y_cm":25,"breite_cm":60,"tiefe_cm":60,"rotation_grad":0 },
+    { "typ":"spuele","x_cm":650,"y_cm":20,"breite_cm":85,"tiefe_cm":60,"rotation_grad":0 }
+  ]
+}

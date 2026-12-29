@@ -168,6 +168,17 @@ describe("CommandPalette", () => {
     vi.restoreAllMocks();
   });
 
+  it("versteht ein diktiertes Anliegen und wartet auf die Bestätigung", async () => {
+    const onAction = vi.fn();
+    render(<CommandPalette open onClose={vi.fn()} onAction={onAction} />);
+    const feld = screen.getByRole("combobox");
+    fireEvent.change(feld, { target: { value: "Bitte lege eine Wohnung an." } });
+    await screen.findByText("Einheit anlegen");
+    expect(onAction).not.toHaveBeenCalled();
+    fireEvent.keyDown(feld, { key: "Enter" });
+    expect(onAction).toHaveBeenCalledWith({ kind: "neue_einheit", objektId: 1 });
+  });
+
   it("zeigt beim Öffnen Schnellaktionen und führt Auswahl per Tastatur (ArrowDown + Enter) aus", async () => {
     const onClose = vi.fn();
     const onAction = vi.fn();

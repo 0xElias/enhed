@@ -1,3 +1,6 @@
+import { kiAuftrag } from "./ki";
+import muster from "./grundrissBeispiel.json";
+import musterPng from "./grundrissBeispiel.png?inline";
 import { normalizeBestandScopeKey } from "./bestandScope";
 import { invoke } from "@tauri-apps/api/core";
 import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
@@ -56,6 +59,7 @@ import type {
   Einstellungen,
   FinanzierungenUebersicht,
   GiroCodeErgebnis,
+  GrundrissEntwurfInput,
   GrundrissInseratSpeichernInput,
   GrundrissPlan,
   GrundrissRenderErgebnis,
@@ -149,6 +153,7 @@ function createEmptyStore(): DemoStore {
       datenordner: null,
       bekannte_bestaende: [],
       ki_konfiguration: {
+        anbieter: "aus",
         base_url: "https://api.openai.com/v1",
         modell: "gpt-4o-mini",
       },
@@ -427,7 +432,7 @@ function seedDemoBestand(ordner?: string): void {
         strasse: "Lindenstraße 14",
         plz: "80331",
         ort: "München",
-        notizen: "Dreifamilienhaus — EG eigengenutzt, OG und DG vermietet (Beispielbestand)",
+        notizen: "Dreifamilienhaus — EG eigengenutzt, OG und DG vermietet (Beispielbestand). Übung für die KI-Erfassung der Mietwohnungen in der Lindenstraße 14, 80331 München, Baujahr 1998, Gasheizung. OG links mit 65,50 m², drei Zimmern und Südbalkon. DG rechts mit zwei Zimmern, Fläche im Auszug nicht angegeben.",
         baujahr: 1998,
         heizungsart: "Gas",
         energieausweis_typ: "bedarf",
@@ -2122,6 +2127,20 @@ function seedDemoBestand(ordner?: string): void {
     },
   };
 
+  // Der bearbeitbare Entwurf ist zunächst ausdrücklich nicht für Inserate freigegeben.
+  const original = demoStore.medien.find(m => m.id === 80)!;
+  demoStore.medien.push({
+    ...original, id: 85, titel: muster.titel, kategorie: "grundriss_inserat",
+    sortierung: 3, original_dateiname: "og-links-entwurf.png",
+    groesse_bytes: 46248, sha256: "bd0205925a654efe08a953a0893757d8b4bf32641b6daa808a197dc4c489ffcd",
+    datei_relativ: "medien/lindenstrasse-14/og-links-entwurf.png",
+  });
+  const datei = {
+    medium_id: 85, dateiname: "og-links-entwurf.png", mime_type: "image/png",
+    base64_daten: musterPng.split(",")[1],
+  };
+  demoStore.medienDateien[85] = datei;
+  demoEntwuerfe.set(datei, muster as GrundrissPlan);
   demoBestaende.set(pfadKey, demoStore);
 
   // Das erste Quartal zeigt den Einzug im Februar und die Mieterhöhung im März.
@@ -3043,16 +3062,32 @@ export async function aussteller_gedaechtnis(
 
 // ---- KI-Auslesung ----
 
+export type FormularArt = "objekt" | "einheit" | "darlehen" | "buchung";
+export type Vorschlag = Record<string, string>;
+
+export async function ki_formular(art: FormularArt, input: KiDateiInput): Promise<{ vorschlaege: Vorschlag[]; einheiten: Vorschlag[] }> {
+  if (isTauriRuntime()) return kiAuftrag(art, input);
+  return { vorschlaege: musterFormular(art), einheiten: art === "objekt" ? musterFormular("einheit") : [] };
+}
+
+function musterFormular(art: FormularArt): Vorschlag[] {
+  // Gleiche Beispiele wie im lokalen Musterbestand, einschließlich unvollständiger Angaben.
+  switch (art) {
+    case "objekt": return [{ bezeichnung: "Lindenstraße 14", strasse: "Lindenstraße 14", plz: "80331", ort: "München", baujahr: "1998", heizungsart: "Gas" }];
+    case "einheit": return [
+      { bezeichnung: "OG links", wohnflaeche: "65,50", zimmer: "3", etage: "1. OG", balkon: "Südbalkon" },
+      { bezeichnung: "DG", etage: "Dachgeschoss" },
+    ];
+    case "darlehen": return [{ bezeichnung: "Hauptdarlehen Lindenstraße 14", ursprungssumme: "180000,00", sollzins: "2,50" }];
+    case "buchung": return [{ aussteller: "Handwerksbetrieb Beispiel GmbH", betrag: "189,00", art: "ausgabe", status: "offen" }];
+  }
+}
+
 export async function ki_beleg_auslesen(
   input: KiDateiInput,
 ): Promise<KiBelegVorschlag> {
   if (isTauriRuntime()) {
-    return invoke<KiBelegVorschlag>("ki_beleg_auslesen", { input });
-  }
-  if (!demoStore.hatApiSchluessel) {
-    throw new Error(
-      "Kein KI-API-Schlüssel hinterlegt. Bitte in den Einstellungen speichern oder manuell ausfüllen.",
-    );
+    return kiAuftrag<KiBelegVorschlag>("beleg", input);
   }
   const heute = getHeuteIso();
   return {
@@ -3073,12 +3108,7 @@ export async function ki_vertrag_auslesen(
   input: KiDateiInput,
 ): Promise<KiVertragVorschlag> {
   if (isTauriRuntime()) {
-    return invoke<KiVertragVorschlag>("ki_vertrag_auslesen", { input });
-  }
-  if (!demoStore.hatApiSchluessel) {
-    throw new Error(
-      "Kein KI-API-Schlüssel hinterlegt. Bitte in den Einstellungen speichern oder Felder manuell ausfüllen.",
-    );
+    return kiAuftrag<KiVertragVorschlag>("vertrag", input);
   }
   return {
     mietername: "Max Mustermann",
@@ -4221,9 +4251,7 @@ export async function ki_inseratstext_formulieren(
   faktenText: string,
 ): Promise<string> {
   if (isTauriRuntime()) {
-    return invoke<string>("ki_inseratstext_formulieren", {
-      fakten_text: faktenText,
-    });
+    return kiAuftrag<string>("inserat", faktenText);
   }
   const zeilen = faktenText
     .split(/\r?\n/)
@@ -4285,7 +4313,7 @@ export async function inserat_paket_exportieren(
       !medium ||
       !gehoertZuEinheit ||
       !medium.fuer_inserat ||
-      medium.kategorie === "grundriss_original"
+      ["grundriss_original", "vertrag", "uebergabe"].includes(medium.kategorie)
     ) {
       uebersprungen += 1;
       continue;
@@ -5941,7 +5969,9 @@ export async function anlage_v_koffer_exportieren(
   };
 }
 
-// ---- Grundriss-Baustein-Engine & KI-Bauplan (Workstream 1) ----
+// ---- Grundriss-Entwürfe ----
+// Bindung an die konkrete Mediendatei trennt gleiche IDs in verschiedenen Beständen.
+const demoEntwuerfe = new WeakMap<MediumDateiInhalt, GrundrissPlan>();
 
 function demoXmlEscape(text: string): string {
   return text
@@ -5952,26 +5982,27 @@ function demoXmlEscape(text: string): string {
 }
 
 function demoRenderGrundrissSvg(plan: GrundrissPlan): string {
+  if (!plan.titel?.trim() || !plan.raeume?.length || !Array.isArray(plan.waende)) {
+    throw new Error("Bitte Titel, Räume und Wände prüfen.");
+  }
+  const geprueft = plan.massstab_bekannt === true;
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
 
   for (const r of plan.raeume) {
+    if (!r.name?.trim() || r.polygon_cm?.length < 3) throw new Error("Ein Raum braucht einen Namen und mindestens drei Eckpunkte.");
     for (const [x, y] of r.polygon_cm) {
+      if (![x, y].every(n => Number.isInteger(n) && Math.abs(n) <= 100000)) {
+        throw new Error("Bitte die Koordinaten in ganzen Zentimetern angeben.");
+      }
       if (x < minX) minX = x;
       if (y < minY) minY = y;
       if (x > maxX) maxX = x;
       if (y > maxY) maxY = y;
     }
   }
-  if (!Number.isFinite(minX)) {
-    minX = 0;
-    minY = 0;
-    maxX = 900;
-    maxY = 650;
-  }
-
   const spanX = Math.max(100, maxX - minX);
   const spanY = Math.max(100, maxY - minY);
   const scale = Math.min(980 / spanX, 640 / spanY);
@@ -6005,11 +6036,24 @@ function demoRenderGrundrissSvg(plan: GrundrissPlan): string {
           r.polygon_cm.reduce((a, [, y]) => a + y, 0) / r.polygon_cm.length) *
           scale +
         offY;
-      const flaecheText =
-        r.flaeche_hundertstel_qm != null
-          ? `${(r.flaeche_hundertstel_qm / 100).toFixed(2).replace(".", ",")} m²`
-          : "";
-      return `<polygon points="${pts}" fill="${raumFarben[r.kategorie] ?? "#F3F2EE"}" stroke="#D1CCC0" stroke-width="1"/>
+      const polygon = r.polygon_cm;
+      const doppelteFlaeche = polygon.reduce((summe, [x, y], i) => {
+        const [nx, ny] = polygon[(i + 1) % polygon.length];
+        return summe + x * ny - nx * y;
+      }, 0);
+      const flaeche = r.flaeche_hundertstel_qm ?? Math.round(Math.abs(doppelteFlaeche) / 200);
+      const flaecheText = geprueft ? `${(flaeche / 100).toFixed(2).replace(".", ",")} m²` : "";
+      const farbe = plan.stil === "klassisch" ? "#fff" : raumFarben[r.kategorie] ?? "#F3F2EE";
+      let moebel = "";
+      if (plan.stil === "moebliert" && polygon.length === 4) {
+        const [x, y] = polygon[0];
+        const form = r.kategorie === "wohnen" ? '<rect width="190" height="85" rx="10"/><path d="M16 85V16H174V85M95 16V85"/>'
+          : r.kategorie === "schlafen" ? '<rect width="90" height="200" rx="6"/><path d="M0 54H90M0 68H90"/><rect x="14" y="9" width="62" height="35" rx="7"/>' : "";
+        if (form && polygon[1][0] - x > 300 && polygon[3][1] - y > 260) {
+          moebel = `<g transform="translate(${(x + 18) * scale + offX} ${(y + 18) * scale + offY}) scale(${scale})" stroke="#859486" stroke-width="2" fill="#FCFBF7">${form}</g>`;
+        }
+      }
+      return `<polygon points="${pts}" fill="${farbe}" stroke="#D1CCC0" stroke-width="1"/>${moebel}
 <text x="${cx.toFixed(1)}" y="${cy.toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="600" fill="#1F2421">${demoXmlEscape(r.name)}</text>${
         flaecheText
           ? `<text x="${cx.toFixed(1)}" y="${(cy + 20).toFixed(1)}" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#5C5A52">${flaecheText}</text>`
@@ -6027,15 +6071,23 @@ function demoRenderGrundrissSvg(plan: GrundrissPlan): string {
     })
     .join("\n");
 
+  const oeffnungen = (plan.oeffnungen ?? []).map(o => {
+    const fenster = o.typ.includes("fenster");
+    const linie = `x1="${o.x1_cm * scale + offX}" y1="${o.y1_cm * scale + offY}" x2="${o.x2_cm * scale + offX}" y2="${o.y2_cm * scale + offY}"`;
+    return `<line ${linie} stroke="#fff" stroke-width="9"/><line ${linie} stroke="${fenster ? "#759999" : "#BDB6A3"}" stroke-width="${fenster ? 4 : 1}"/>`;
+  }).join("");
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 900" width="1200" height="900">
 <rect width="1200" height="900" fill="#FFFFFF"/>
 <text x="64" y="54" font-family="sans-serif" font-size="24" font-weight="700" fill="#141413">${demoXmlEscape(plan.titel)}</text>
 ${plan.untertitel ? `<text x="64" y="80" font-family="sans-serif" font-size="14" fill="#5C5A52">${demoXmlEscape(plan.untertitel)}</text>` : ""}
 ${raeumeSvg}
 ${waendeSvg}
-<line x1="64" y1="846" x2="${(64 + 200 * scale).toFixed(1)}" y2="846" stroke="#1F2421" stroke-width="3"/>
+${oeffnungen}
+${plan.stil === "moebliert" ? '<text x="1136" y="54" text-anchor="end" font-family="sans-serif" font-size="16">Möblierungsbeispiel</text>' : ""}
+${geprueft ? `<line x1="64" y1="846" x2="${(64 + 200 * scale).toFixed(1)}" y2="846" stroke="#1F2421" stroke-width="3"/>
 <text x="64" y="866" font-family="sans-serif" font-size="12" fill="#5C5A52">0 — 1 m — 2 m</text>
-<text x="1136" y="866" text-anchor="end" font-family="sans-serif" font-size="12" fill="#8A877D">Schematische Darstellung – Maße und Flächen ca.-Angaben</text>
+<text x="1136" y="866" text-anchor="end" font-family="sans-serif" font-size="12" fill="#8A877D">Schematische Darstellung – Maße und Flächen ca.-Angaben</text>`
+: '<text x="64" y="866" font-family="sans-serif" font-size="14" fill="#5C5A52">Schematische Darstellung · nicht maßstabsgetreu</text>'}
 </svg>`;
 }
 
@@ -6043,9 +6095,7 @@ export async function ki_grundriss_plan_erstellen(
   input: KiGrundrissPlanInput,
 ): Promise<GrundrissRenderErgebnis> {
   if (isTauriRuntime()) {
-    return invoke<GrundrissRenderErgebnis>("ki_grundriss_plan_erstellen", {
-      input,
-    });
+    return kiAuftrag<GrundrissRenderErgebnis>("grundriss", input);
   }
 
   let plan: GrundrissPlan;
@@ -6059,87 +6109,10 @@ export async function ki_grundriss_plan_erstellen(
     }
   } else {
     plan = {
+      ...structuredClone(muster as GrundrissPlan),
       titel: input.einheit_name || "Grundriss",
-      untertitel: input.flaeche_qm_text
-        ? `Wohnfläche ca. ${input.flaeche_qm_text}`
-        : "2-Zimmer-Beispielgrundriss (Demo)",
-      gesamtflaeche_hundertstel_qm: 6450,
-      nordpfeil_grad: 0,
-      raeume: [
-        {
-          name: "Wohnen",
-          kategorie: "wohnen",
-          polygon_cm: [
-            [0, 0],
-            [480, 0],
-            [480, 460],
-            [0, 460],
-          ],
-          flaeche_hundertstel_qm: 2208,
-        },
-        {
-          name: "Küche",
-          kategorie: "kueche",
-          polygon_cm: [
-            [480, 0],
-            [820, 0],
-            [820, 280],
-            [480, 280],
-          ],
-          flaeche_hundertstel_qm: 952,
-        },
-        {
-          name: "Flur",
-          kategorie: "flur",
-          polygon_cm: [
-            [480, 280],
-            [820, 280],
-            [820, 460],
-            [480, 460],
-          ],
-          flaeche_hundertstel_qm: 612,
-        },
-        {
-          name: "Schlafen",
-          kategorie: "schlafen",
-          polygon_cm: [
-            [0, 460],
-            [480, 460],
-            [480, 760],
-            [0, 760],
-          ],
-          flaeche_hundertstel_qm: 1440,
-        },
-        {
-          name: "Bad",
-          kategorie: "bad",
-          polygon_cm: [
-            [480, 460],
-            [820, 460],
-            [820, 760],
-            [480, 760],
-          ],
-          flaeche_hundertstel_qm: 1020,
-        },
-      ],
-      waende: [
-        { x1_cm: 0, y1_cm: 0, x2_cm: 820, y2_cm: 0, typ: "aussen" },
-        { x1_cm: 820, y1_cm: 0, x2_cm: 820, y2_cm: 760, typ: "aussen" },
-        { x1_cm: 820, y1_cm: 760, x2_cm: 0, y2_cm: 760, typ: "aussen" },
-        { x1_cm: 0, y1_cm: 760, x2_cm: 0, y2_cm: 0, typ: "aussen" },
-        { x1_cm: 480, y1_cm: 0, x2_cm: 480, y2_cm: 760, typ: "innen" },
-        { x1_cm: 0, y1_cm: 460, x2_cm: 820, y2_cm: 460, typ: "innen" },
-        { x1_cm: 480, y1_cm: 280, x2_cm: 820, y2_cm: 280, typ: "innen" },
-      ],
-      oeffnungen: [
-        { typ: "tuer", x1_cm: 480, y1_cm: 320, x2_cm: 480, y2_cm: 410, anschlag: "links", oeffnungsseite: "negativ" },
-        { typ: "tuer", x1_cm: 560, y1_cm: 460, x2_cm: 650, y2_cm: 460, anschlag: "rechts", oeffnungsseite: "positiv" },
-        { typ: "fenster", x1_cm: 120, y1_cm: 0, x2_cm: 340, y2_cm: 0 },
-      ],
-      symbole: [
-        { typ: "badewanne", x_cm: 640, y_cm: 480, breite_cm: 170, tiefe_cm: 75, rotation_grad: 0 },
-        { typ: "wc", x_cm: 510, y_cm: 680, breite_cm: 40, tiefe_cm: 60, rotation_grad: 0 },
-      ],
+      untertitel: "Beispielzeichnung · keine echte KI-Analyse",
+      massstab_bekannt: false,
     };
   }
 
@@ -6164,15 +6137,55 @@ export async function grundriss_als_inserat_speichern(
   if (isTauriRuntime()) {
     return invoke<Medium>("grundriss_als_inserat_speichern", { input });
   }
+  return demoGrundrissSpeichern(input, true);
+}
+
+function demoGrundrissSpeichern(input: GrundrissInseratSpeichernInput, freigabe: boolean) {
   return medium_hinzufuegen({
     objekt_id: input.objekt_id,
     einheit_id: input.einheit_id ?? null,
     kategorie: "grundriss_inserat",
     titel: input.titel,
-    fuer_inserat: true,
+    fuer_inserat: freigabe,
     ist_titelbild: false,
     original_dateiname: `${input.titel.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "grundriss"}.png`,
     mime_type: "image/png",
     datei_base64: input.png_base64,
   });
+}
+
+export async function grundriss_entwurf_speichern(input: GrundrissEntwurfInput): Promise<Medium> {
+  if (isTauriRuntime()) return invoke("grundriss_entwurf_speichern", { input });
+  if (!input.titel.trim() || input.titel.trim().length > 120) {
+    throw new Error("Bitte einen Titel mit 1 bis 120 Zeichen angeben.");
+  }
+  const store = demoStore;
+  if (!store.objekte.some(o => o.id === input.objekt_id) ||
+      (input.einheit_id != null && !store.einheiten.some(e => e.id === input.einheit_id && e.objekt_id === input.objekt_id))) {
+    throw new Error("Bitte die zugehörige Wohnung und das Objekt prüfen.");
+  }
+  demoRenderGrundrissSvg(input.plan);
+  const medium = await demoGrundrissSpeichern(input, input.fuer_inserat ?? false);
+  demoEntwuerfe.set(store.medienDateien[medium.id], structuredClone(input.plan));
+  return medium;
+}
+
+export async function grundriss_entwurf_laden(mediumId: number): Promise<GrundrissRenderErgebnis | null> {
+  if (isTauriRuntime()) return invoke("grundriss_entwurf_laden", { medium_id: mediumId });
+  const medium = demoStore.medien.find(m => m.id === mediumId);
+  if (!medium) throw new Error("Diese Datei ist nicht mehr in der Akte.");
+  if (medium.kategorie !== "grundriss_inserat") return null;
+  const plan = demoEntwuerfe.get(demoStore.medienDateien[mediumId]);
+  return plan ? { plan: structuredClone(plan), svg: demoRenderGrundrissSvg(plan) } : null;
+}
+
+export async function grundriss_svg_exportieren(plan: GrundrissPlan): Promise<string | null> {
+  if (isTauriRuntime()) return invoke("grundriss_svg_exportieren", { plan });
+  const blob = new Blob([demoRenderGrundrissSvg(plan)], { type: "image/svg+xml" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = (demoAsciiSlug(plan.titel) || "grundriss") + ".svg";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  return link.download;
 }

@@ -1,43 +1,26 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Loader2, X } from "lucide-react";
+import { useDialogFocus } from "../hooks/useDialogFocus";
+import { formatCentInput, formatWohnflaeche, parseWohnflaecheToHundertstel } from "../lib/format";
+import { kiInfo } from "../lib/ki";
 import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import {
-  ChevronDown,
-  ChevronRight,
-  Loader2,
-  RefreshCw,
-  Save,
-  Sparkles,
-  X,
-} from "lucide-react";
-import type {
-  GrundrissPlan,
-  Medium,
-  MediumDateiInhalt,
-} from "../types/domain";
-import { formatWohnflaeche } from "../lib/format";
-import {
-  grundriss_als_inserat_speichern,
+  grundriss_entwurf_laden,
+  grundriss_entwurf_speichern,
   grundriss_plan_rendern,
+  grundriss_svg_exportieren,
+  isTauriRuntime,
   ki_grundriss_plan_erstellen,
-  medium_datei_lesen,
 } from "../lib/tauri";
 import { useEscapeKey } from "../lib/useEscapeKey";
-import { base64ToUint8Array } from "../lib/binary";
-
-const LazyPdfPreview = lazy(() =>
-  import("./PdfPreview").then((m) => ({ default: m.PdfPreview })),
-);
+import type { GrundrissPlan, GrundrissRenderErgebnis, GrundrissStil, Medium } from "../types/domain";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { fotoFuerKi, GrundrissVorlagen, PlanVorschau, type Seite } from "./GrundrissVorlagen";
+import { SegmentedControl, ToggleSwitch } from "./ui/ActionControls";
 
 export interface GrundrissOptimiererModalProps {
   open: boolean;
   medium: Medium | null;
+  vorlagen?: Medium[];
   objektId: number;
   einheitId?: number | null;
   defaultTitel: string;
@@ -46,650 +29,365 @@ export interface GrundrissOptimiererModalProps {
   onSaved: (neuesMedium: Medium) => void;
 }
 
-function istPdfMedium(mimeType: string, dateiname?: string): boolean {
-  return (
-    mimeType.toLowerCase().includes("pdf") ||
-    (dateiname?.toLowerCase().endsWith(".pdf") ?? false)
-  );
+function bildUrl(svg: string) {
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 }
 
-function istBildMedium(mimeType: string): boolean {
-  return mimeType.toLowerCase().startsWith("image/");
-}
-
-function ensureSvgXmlns(svg: string): string {
-  const trimmed = svg.trim();
-  if (!trimmed) return "";
-  if (/<svg\b[^>]*\bxmlns=/i.test(trimmed)) {
-    return trimmed;
-  }
-  return trimmed.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
-}
-
-function erstelleStandardTitel(defaultTitel: string): string {
-  const basis = defaultTitel.trim();
-  if (!basis) return "Grundriss";
-  if (basis.toLowerCase().includes("grundriss")) {
-    return basis;
-  }
-  return `${basis} – Grundriss`;
-}
-
-async function svgZuPngBase64(svg: string): Promise<string> {
-  const safeSvg = ensureSvgXmlns(svg);
-  if (!safeSvg) {
-    throw new Error("Kein gerenderter Vektor-Grundriss vorhanden.");
-  }
-
-  const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}`;
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () =>
-      reject(new Error("SVG konnte nicht in eine Bilddatei umgewandelt werden."));
-    image.src = svgUrl;
-  });
-
-  const targetWidth = 2000;
-  const targetHeight = 1500;
+async function pngErstellen(svg: string): Promise<string> {
+  const img = new Image();
+  img.src = bildUrl(svg);
+  await img.decode();
   const canvas = document.createElement("canvas");
-  canvas.width = targetWidth;
-  canvas.height = targetHeight;
-
+  canvas.width = 2000;
+  canvas.height = 1500;
   try {
     const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Canvas-Kontext für PNG-Export nicht verfügbar.");
-    }
-
-    ctx.fillStyle = "#FFFFFF";
-    ctx.fillRect(0, 0, targetWidth, targetHeight);
-
-    const iw = img.naturalWidth || 1200;
-    const ih = img.naturalHeight || 900;
-    const scale = Math.min(targetWidth / iw, targetHeight / ih);
-    const dw = iw * scale;
-    const dh = ih * scale;
-    const dx = (targetWidth - dw) / 2;
-    const dy = (targetHeight - dh) / 2;
-
-    ctx.drawImage(img, dx, dy, dw, dh);
-
-    const dataUrl = canvas.toDataURL("image/png");
-    const base64 = dataUrl.split(",")[1] ?? "";
-    if (!base64) {
-      throw new Error("PNG-Export lieferte keine Bilddaten.");
-    }
-    return base64;
+    if (!ctx) throw new Error("Bild konnte nicht erstellt werden.");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const png = canvas.toDataURL("image/png").split(",")[1];
+    if (!png) throw new Error("Das Bild ist leer.");
+    return png;
   } finally {
-    canvas.width = 0;
-    canvas.height = 0;
+    canvas.width = canvas.height = 0;
   }
 }
 
-export function GrundrissOptimiererModal({
-  open,
-  medium,
-  objektId,
-  einheitId = null,
-  defaultTitel,
-  flaecheQmText = null,
-  onClose,
-  onSaved,
-}: GrundrissOptimiererModalProps) {
-  const [sourceLoading, setSourceLoading] = useState(false);
-  const [sourceContent, setSourceContent] = useState<MediumDateiInhalt | null>(
-    null,
+function meldung(err: unknown) {
+  return err instanceof Error ? err.message : typeof err === "string" ? err : "Das hat nicht geklappt. Bitte erneut versuchen.";
+}
+
+function FlaechenPruefung({ plan, flaeche }: { plan: GrundrissPlan; flaeche?: string | null }) {
+  const soll = flaeche ? parseWohnflaecheToHundertstel(flaeche) : null;
+  const gesamt = plan.gesamtflaeche_hundertstel_qm;
+  const summe = plan.raeume.every(r => r.flaeche_hundertstel_qm != null)
+    ? plan.raeume.reduce((n, r) => n + (r.flaeche_hundertstel_qm ?? 0), 0) : null;
+  const abweichung = (soll != null && gesamt != null && soll !== gesamt) ||
+    (summe != null && (gesamt ?? soll) != null && summe !== (gesamt ?? soll));
+  const werte = [
+    flaeche && "Akte " + flaeche,
+    gesamt != null && "Plan " + formatWohnflaeche(gesamt),
+    summe != null && "Räume zusammen " + formatWohnflaeche(summe),
+  ].filter(Boolean);
+  return (
+    <div className="space-y-1 text-sm tabular-nums">
+      {werte.length > 0 && <p>{werte.join(" · ")}</p>}
+      {abweichung && <p className="font-medium text-amber-800 dark:text-amber-300">Die Flächen weichen voneinander ab. Bitte mit den Unterlagen vergleichen.</p>}
+      <p className="text-[var(--text-secondary)]">
+        {plan.massstab_bekannt ? "Maße und Flächen sind Näherungswerte." : "Skizze ohne gesicherten Maßstab."} Prüfen Sie Türen, Fenster und Zimmer vor der Freigabe.
+      </p>
+    </div>
   );
-  const [pdfSeitenBilder, setPdfSeitenBilder] = useState<string[] | null>(null);
+}
 
-  const [generating, setGenerating] = useState(false);
-  const [rendering, setRendering] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+export function GrundrissOptimiererModal(props: GrundrissOptimiererModalProps) {
+  if (!props.open || !props.medium) return null;
+  return <Editor key={props.medium.id} {...props} medium={props.medium} />;
+}
 
-  const [plan, setPlan] = useState<GrundrissPlan | null>(null);
-  const [planJson, setPlanJson] = useState("");
-  const [svg, setSvg] = useState("");
+function Editor({
+  medium, vorlagen = [medium], defaultTitel, flaecheQmText, objektId, einheitId, onSaved, onClose,
+}: GrundrissOptimiererModalProps & { medium: Medium }) {
+  const [auswahl, setAuswahl] = useState<Seite[]>([]);
+  const [ki, setKi] = useState<Awaited<ReturnType<typeof kiInfo>>>();
+  const [plan, setPlan] = useState<GrundrissPlan>();
+  const [vorschau, setVorschau] = useState<GrundrissRenderErgebnis>();
+  const [korrektur, setKorrektur] = useState("");
+  const [fuerInserat, setFuerInserat] = useState(false);
+  const [geaendert, setGeaendert] = useState(false);
+  const [verwerfen, setVerwerfen] = useState(false);
+  const [json, setJson] = useState<string>();
+  const [status, setStatus] = useState("Akte wird geöffnet …");
+  const [fehler, setFehler] = useState("");
+  const [renderFehler, setRenderFehler] = useState("");
+  const [hinweis, setHinweis] = useState("");
+  const [flaechen, setFlaechen] = useState<Record<number, string>>({});
+  const schliessen = useRef<HTMLButtonElement>(null);
+  const inhalt = useRef<HTMLDivElement>(null);
+  const flaechenFehler = Object.values(flaechen).some(wert =>
+    wert.trim() && (!/^\d+(?:[,.]\d{0,2})?$/.test(wert.trim()) || !parseWohnflaecheToHundertstel(wert)));
+  const bereit = !!plan && plan === vorschau?.plan && json === undefined && !flaechenFehler;
+  const busy = !!status;
 
-  const [korrekturHinweis, setKorrekturHinweis] = useState("");
-  const [jsonOpen, setJsonOpen] = useState(false);
-  const [titel, setTitel] = useState("");
+  function beenden() {
+    if (busy) return;
+    if (geaendert || json !== undefined || fuerInserat || korrektur.trim()) setVerwerfen(true);
+    else onClose();
+  }
 
-  const seqRef = useRef(0);
-  const busy = sourceLoading || generating || rendering || saving;
-
-  useEscapeKey(open && !busy, onClose);
-
-  const starteInitialAnalyse = useCallback(
-    async (
-      targetMedium: Medium,
-      seitenBilder: string[] | null,
-      seq: number,
-    ) => {
-      setGenerating(true);
-      setError(null);
-      try {
-        const ergebnis = await ki_grundriss_plan_erstellen({
-          medium_id: targetMedium.id,
-          einheit_name: defaultTitel || targetMedium.titel,
-          flaeche_qm_text: flaecheQmText ?? null,
-          seiten_bilder_base64: seitenBilder,
-        });
-        if (seq !== seqRef.current) return;
-        setPlan(ergebnis.plan);
-        setPlanJson(JSON.stringify(ergebnis.plan, null, 2));
-        setSvg(ergebnis.svg);
-      } catch (err) {
-        if (seq !== seqRef.current) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : "KI-Grundriss-Analyse konnte nicht durchgeführt werden.",
-        );
-      } finally {
-        if (seq === seqRef.current) {
-          setGenerating(false);
-        }
-      }
-    },
-    [defaultTitel, flaecheQmText],
-  );
+  useDialogFocus(true, schliessen);
+  useEscapeKey(true, beenden);
 
   useEffect(() => {
-    if (!open || !medium) {
-      seqRef.current += 1;
-      setSourceLoading(false);
-      setSourceContent(null);
-      setPdfSeitenBilder(null);
-      setGenerating(false);
-      setRendering(false);
-      setSaving(false);
-      setError(null);
-      setPlan(null);
-      setPlanJson("");
-      setSvg("");
-      setKorrekturHinweis("");
-      setJsonOpen(false);
-      return;
-    }
-
-    const seq = ++seqRef.current;
-    setSourceLoading(true);
-    setSourceContent(null);
-    setPdfSeitenBilder(null);
-    setPlan(null);
-    setPlanJson("");
-    setSvg("");
-    setKorrekturHinweis("");
-    setJsonOpen(false);
-    setError(null);
-    setTitel(erstelleStandardTitel(defaultTitel || medium.titel));
-
-    async function ladeUndAnalysiere() {
-      if (!medium) return;
-      try {
-        const inhalt = await medium_datei_lesen(medium.id);
-        if (seq !== seqRef.current) return;
-        setSourceContent(inhalt);
-
-        let seitenBilder: string[] | null = null;
-        if (istPdfMedium(inhalt.mime_type, inhalt.dateiname)) {
-          try {
-            const { renderPdfToPngBase64 } = await import("./PdfPreview");
-            seitenBilder = await renderPdfToPngBase64(
-              base64ToUint8Array(inhalt.base64_daten),
-              2,
-              1.8,
-            );
-          } catch {
-            seitenBilder = null;
-          }
-        }
-        if (seq !== seqRef.current) return;
-        setPdfSeitenBilder(seitenBilder);
-        setSourceLoading(false);
-
-        await starteInitialAnalyse(medium, seitenBilder, seq);
-      } catch (err) {
-        if (seq !== seqRef.current) return;
-        setSourceLoading(false);
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Original-Grundriss konnte nicht geladen werden.",
-        );
+    let aktiv = true;
+    kiInfo().then(info => { if (aktiv) setKi(info); }).catch(() => {
+      if (aktiv) setKi({ anbieter: "aus", bereit: false, name: "KI", hinweis: "Bitte die Verbindung in den Einstellungen prüfen." });
+    });
+    async function oeffnen() {
+      if (medium.kategorie !== "grundriss_inserat") return;
+      const gespeichert = await grundriss_entwurf_laden(medium.id);
+      if (aktiv && gespeichert) {
+        setPlan(gespeichert.plan);
+        setVorschau(gespeichert);
       }
     }
+    oeffnen().catch(err => { if (aktiv) setFehler(meldung(err)); })
+      .finally(() => { if (aktiv) setStatus(""); });
+    return () => { aktiv = false; };
+  }, [medium.id, medium.kategorie]);
 
-    void ladeUndAnalysiere();
-  }, [open, medium, defaultTitel, starteInitialAnalyse]);
+  // Beim Tippen nur lokal neu zeichnen. Veraltete Vorschauen dürfen nie gespeichert werden.
+  useEffect(() => {
+    if (!plan || plan === vorschau?.plan) return;
+    let aktiv = true;
+    const timer = window.setTimeout(() => {
+      grundriss_plan_rendern(plan)
+        .then(svg => { if (aktiv) setVorschau({ plan, svg }); })
+        .catch(err => { if (aktiv) setRenderFehler(meldung(err)); });
+    }, 170);
+    return () => { aktiv = false; window.clearTimeout(timer); };
+  }, [plan, vorschau]);
 
-  const svgDataUrl = useMemo(() => {
-    const safeSvg = ensureSvgXmlns(svg);
-    if (!safeSvg) return null;
-    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}`;
-  }, [svg]);
-
-  if (!open || !medium) return null;
-
-  const isPdf = sourceContent
-    ? istPdfMedium(sourceContent.mime_type, sourceContent.dateiname)
-    : istPdfMedium(medium.mime_type, medium.original_dateiname);
-  const isImage = sourceContent
-    ? istBildMedium(sourceContent.mime_type)
-    : istBildMedium(medium.mime_type);
-
-  async function handleNeuAnalysieren() {
-    if (!medium || busy) return;
-    const seq = ++seqRef.current;
-    await starteInitialAnalyse(medium, pdfSeitenBilder, seq);
+  function bearbeiten(neu: GrundrissPlan) {
+    setFehler("");
+    setRenderFehler("");
+    setHinweis("");
+    setGeaendert(true);
+    setFuerInserat(false);
+    setPlan(neu);
   }
 
-  async function handleAnpassen(e: React.FormEvent) {
-    e.preventDefault();
-    if (!medium || busy || !korrekturHinweis.trim() || !planJson.trim()) return;
-
-    const seq = ++seqRef.current;
-    setGenerating(true);
-    setError(null);
+  async function arbeiten(text: string, aufgabe: () => Promise<void>) {
+    if (busy) return;
+    setStatus(text);
+    setFehler("");
+    setHinweis("");
     try {
-      const ergebnis = await ki_grundriss_plan_erstellen({
-        medium_id: medium.id,
-        einheit_name: defaultTitel || medium.titel,
-        flaeche_qm_text: flaecheQmText ?? null,
-        korrektur_hinweis: korrekturHinweis.trim(),
-        vorheriger_plan_json: planJson,
-        seiten_bilder_base64: pdfSeitenBilder,
-      });
-      if (seq !== seqRef.current) return;
-      setPlan(ergebnis.plan);
-      setPlanJson(JSON.stringify(ergebnis.plan, null, 2));
-      setSvg(ergebnis.svg);
-      setKorrekturHinweis("");
+      await aufgabe();
     } catch (err) {
-      if (seq !== seqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Grundriss konnte nicht angepasst werden.",
-      );
+      setFehler(meldung(err));
     } finally {
-      if (seq === seqRef.current) {
-        setGenerating(false);
-      }
+      setStatus("");
     }
   }
 
-  async function handleJsonNeuRendern() {
-    if (busy || !planJson.trim()) return;
-    let parsed: GrundrissPlan;
-    try {
-      parsed = JSON.parse(planJson) as GrundrissPlan;
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        !Array.isArray(parsed.raeume) ||
-        !Array.isArray(parsed.waende)
-      ) {
-        throw new Error(
-          "Der JSON-Bauplan muss mindestens die Felder „raeume“ und „waende“ enthalten.",
-        );
+  function analysieren() {
+    if (!ki?.bereit || !auswahl.length || (plan && (!bereit || !korrektur.trim()))) return;
+    void arbeiten("Grundriss wird vorbereitet …", async () => {
+      const bilder: string[] = [];
+      let groesse = 0;
+      for (const seite of auswahl) {
+        const bild = await fotoFuerKi(seite.bild);
+        groesse += bild.length;
+        if (groesse > 25 * 1024 * 1024) throw new Error("Bitte weniger Seiten wählen. Die Auswahl ist größer als 25 MB.");
+        bilder.push(bild);
       }
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? `Ungültiger JSON-Bauplan: ${err.message}`
-          : "Ungültiger JSON-Bauplan.",
-      );
-      return;
-    }
-
-    const seq = ++seqRef.current;
-    setRendering(true);
-    setError(null);
-    try {
-      const neuesSvg = await grundriss_plan_rendern(parsed);
-      if (seq !== seqRef.current) return;
-      setPlan(parsed);
-      setSvg(neuesSvg);
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "JSON-Bauplan konnte nicht gerendert werden.",
-      );
-    } finally {
-      if (seq === seqRef.current) {
-        setRendering(false);
-      }
-    }
-  }
-
-  async function handleSpeichern() {
-    if (busy || !svg || !titel.trim()) return;
-    if (objektId <= 0) {
-      setError("Kein gültiges Objekt zum Speichern des Grundrisses zugeordnet.");
-      return;
-    }
-
-    const seq = ++seqRef.current;
-    setSaving(true);
-    setError(null);
-    try {
-      const pngBase64 = await svgZuPngBase64(svg);
-      if (seq !== seqRef.current) return;
-
-      const neuesMedium = await grundriss_als_inserat_speichern({
-        objekt_id: objektId,
-        einheit_id: einheitId ?? null,
-        titel: titel.trim(),
-        png_base64: pngBase64,
+      const { plan: neu } = await ki_grundriss_plan_erstellen({
+        medium_id: auswahl[0].id,
+        einheit_name: defaultTitel || "Wohnung",
+        flaeche_qm_text: flaecheQmText,
+        seiten_bilder_base64: bilder,
+        vorheriger_plan_json: plan ? JSON.stringify(plan) : null,
+        korrektur_hinweis: korrektur.trim() || null,
       });
-      if (seq !== seqRef.current) return;
+      setFlaechen({});
+      bearbeiten({
+        ...neu,
+        titel: plan?.titel ?? neu.titel,
+        stil: plan?.stil ?? "modern",
+        massstab_bekannt: false,
+      });
+      if (inhalt.current) inhalt.current.scrollTop = 0;
+      setKorrektur("");
+    });
+  }
 
-      onSaved(neuesMedium);
+  function jsonUebernehmen() {
+    if (!json) return;
+    void arbeiten("Bauplan wird geprüft …", async () => {
+      const neu = JSON.parse(json) as GrundrissPlan;
+      if (!neu?.titel?.trim() || !Array.isArray(neu.raeume) || !neu.raeume.length || !Array.isArray(neu.waende)) {
+        throw new Error("Bitte einen Bauplan mit Titel, Räumen und Wänden einfügen.");
+      }
+      neu.massstab_bekannt = false;
+      const svg = await grundriss_plan_rendern(neu);
+      setFlaechen({});
+      bearbeiten(neu);
+      setVorschau({ plan: neu, svg });
+      setJson(undefined);
+    });
+  }
+
+  function speichern() {
+    if (!bereit || !vorschau || !objektId) return;
+    void arbeiten("Grundriss wird gespeichert …", async () => {
+      const medium = await grundriss_entwurf_speichern({
+        objekt_id: objektId, einheit_id: einheitId, plan, titel: plan.titel.trim(),
+        png_base64: await pngErstellen(vorschau.svg), fuer_inserat: fuerInserat,
+      });
+      onSaved(medium);
       onClose();
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Vektor-Grundriss konnte nicht gespeichert werden.",
-      );
-    } finally {
-      if (seq === seqRef.current) {
-        setSaving(false);
-      }
-    }
+    });
   }
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="grundriss-optimierer-title"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) {
-          onClose();
-        }
-      }}
-    >
-      <div className="card w-full max-w-[76rem] max-h-[90vh] flex flex-col overflow-hidden">
-        {/* Kopfzeile */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-4 shrink-0">
-          <div className="min-w-0 flex-1">
-            <h2
-              id="grundriss-optimierer-title"
-              className="text-lg font-semibold text-[var(--text-primary)] truncate"
-            >
-              Grundriss als Vektor neu zeichnen
-            </h2>
-            <p className="text-xs text-[var(--text-muted)] mt-0.5 truncate tabular-nums">
-              {medium.titel}
-              {flaecheQmText ? ` · Vorgabe ${flaecheQmText}` : ""}
+    <div role="dialog" aria-modal="true" aria-labelledby="plan-titel"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+      onMouseDown={e => { if (e.target === e.currentTarget) beenden(); }}>
+      <div className="card @container flex max-h-[90vh] w-full max-w-[80rem] flex-col overflow-hidden">
+        <header className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-6 py-4">
+          <div className="min-w-0">
+            <h2 id="plan-titel" className="text-xl font-semibold">Grundriss für die Anzeige</h2>
+            <p className="truncate text-sm text-[var(--text-secondary)]">{defaultTitel} · Das Original bleibt erhalten.</p>
+          </div>
+          <button ref={schliessen} type="button" className="btn-ghost" onClick={beenden}
+            aria-label="Grundriss schließen" aria-disabled={busy}><X className="size-5" /></button>
+        </header>
+        <div ref={inhalt} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <fieldset disabled={busy} className="grid min-w-0 grid-cols-1 gap-6 @min-[46rem]:grid-cols-2">
+            <div className="min-w-0 space-y-4">
+              <GrundrissVorlagen medium={medium} vorlagen={vorlagen} auswahl={auswahl}
+                onChange={neu => { setAuswahl(neu); setFehler(""); }} />
+              <div className="space-y-3 border-t border-[var(--border-hairline)] pt-4">
+                {ki?.bereit && (
+                  <label className="block text-sm font-medium">
+                    {plan ? "Was soll die KI ändern?" : "Hinweis für die KI (optional)"}
+                    <textarea rows={2} className="input-field mt-1 w-full resize-y" value={korrektur}
+                      placeholder="Zum Beispiel „Die Küche liegt links neben dem Bad.“"
+                      onChange={e => setKorrektur(e.target.value)} />
+                  </label>
+                )}
+                <p className="text-sm text-[var(--text-secondary)]">
+                  {!ki ? "KI-Verbindung wird geprüft …" : !ki.bereit ? ki.hinweis :
+                    !isTauriRuntime() ? "Browser-Demo · Sie erhalten einen Beispielplan. Es werden keine Daten gesendet." :
+                    "Für " + ki.name + " wählt Enhed die markierten Seiten, die Bezeichnung, die Wohnfläche und Ihre Hinweise" +
+                      (plan ? " sowie den bisherigen Entwurf aus." : " aus.")}
+                </p>
+                {ki?.bereit && plan && <button type="button" onClick={analysieren}
+                  disabled={!auswahl.length || !bereit || !korrektur.trim()}
+                  className="btn-secondary">Mit KI anpassen
+                </button>}
+                {plan && ki?.bereit && !auswahl.length && <p className="text-xs text-[var(--text-secondary)]">
+                  Für eine KI-Korrektur wählen Sie oben eine Vorlage aus. Namen und Darstellung können Sie hier ohne KI ändern.
+                </p>}
+              </div>
+
+              <details className="text-sm">
+                <summary className="cursor-pointer font-medium text-[var(--text-secondary)]">Erweitert · Bauplan als JSON</summary>
+                <textarea rows={7} aria-label="JSON-Bauplan" spellCheck={false}
+                  className="input-field my-2 w-full resize-y font-mono text-xs"
+                  value={json ?? (plan ? JSON.stringify(plan, null, 2) : "")}
+                  onChange={e => setJson(e.target.value)} />
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="btn-secondary" disabled={!json?.trim()}
+                    onClick={jsonUebernehmen}>Bauplan übernehmen</button>
+                  {json !== undefined && <button type="button" className="btn-ghost"
+                    onClick={() => { setJson(undefined); setFehler(""); }}>Zurücksetzen</button>}
+                </div>
+              </details>
+            </div>
+
+            <section className="min-w-0 space-y-3">
+              <h3 className="section-heading">2 · Entwurf prüfen</h3>
+              {!plan ? (
+                <div className="surface-panel flex min-h-56 flex-col items-center justify-center gap-2 p-6 text-center">
+                  <p className="font-medium">Hier erscheint Ihr Grundriss</p>
+                  <p className="max-w-sm text-sm text-[var(--text-secondary)]">
+                    {ki && !ki.bereit
+                      ? "Sie können einen vorhandenen Bauplan unter „Erweitert“ einfügen oder zuerst in den Einstellungen eine KI verbinden."
+                      : "Wählen Sie eine oder mehrere Vorlagen aus. Vergleichen Sie den Entwurf anschließend mit dem Original."}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <fieldset className="min-w-0 space-y-3" disabled={json !== undefined}>
+                    <SegmentedControl<GrundrissStil> ariaLabel="Darstellung" value={plan.stil ?? "modern"}
+                      options={[{ value: "klassisch", label: "Klassisch" }, { value: "modern", label: "Modern" }, { value: "moebliert", label: "Möbliert" }]}
+                      onChange={stil => bearbeiten({ ...plan, stil })} />
+                    {vorschau && <PlanVorschau bild={bildUrl(vorschau.svg)} titel="Entwurf" />}
+                    {plan.stil === "moebliert" && <p className="text-sm">Die Möbel zeigen ein Einrichtungsbeispiel.</p>}
+                    <FlaechenPruefung plan={plan} flaeche={flaecheQmText} />
+                    <label className="block text-sm font-medium">Titel
+                      <input className="input-field mt-1 w-full" value={plan.titel} maxLength={120}
+                        onChange={e => bearbeiten({ ...plan, titel: e.target.value })} />
+                    </label>
+                    <details>
+                      <summary className="cursor-pointer text-sm font-medium text-[var(--accent-text)]">
+                        Räume und Beschriftung ändern
+                      </summary>
+                      <label className="mt-3 block text-sm">Untertitel
+                        <input className="input-field mt-1 w-full" value={plan.untertitel ?? ""}
+                          onChange={e => bearbeiten({ ...plan, untertitel: e.target.value || null })} />
+                      </label>
+                      <p className="mt-3 text-xs text-[var(--text-secondary)]">
+                        Geben Sie nur bekannte Raumflächen ein. Für ungeprüfte Skizzen werden die Angaben im Bild ausgeblendet.
+                      </p>
+                      {plan.raeume.map((raum, i) => <div key={i} className="mt-3 flex items-center gap-2 text-sm">
+                        <label htmlFor={"plan-raum-" + i} className="w-16 shrink-0">Raum {i + 1}</label>
+                        <input id={"plan-raum-" + i} className="input-field min-w-0 flex-1" value={raum.name}
+                          onChange={e => bearbeiten({ ...plan, raeume: plan.raeume.map((r, n) =>
+                            i === n ? { ...r, name: e.target.value } : r) })} />
+                        <input aria-label={"Fläche Raum " + (i + 1)} inputMode="decimal" placeholder="–"
+                          className="input-field max-w-24 text-right tabular-nums"
+                          value={flaechen[i] ?? (raum.flaeche_hundertstel_qm == null ? "" : formatCentInput(raum.flaeche_hundertstel_qm))}
+                          onChange={e => {
+                            const wert = e.target.value;
+                            setFlaechen({ ...flaechen, [i]: wert });
+                            bearbeiten({ ...plan, massstab_bekannt: false, raeume: plan.raeume.map((r, n) =>
+                              i === n ? { ...r, flaeche_hundertstel_qm: parseWohnflaecheToHundertstel(wert) } : r) });
+                          }} />
+                        <span>m²</span>
+                      </div>)}
+                    </details>
+                    <ToggleSwitch label="Maßstab und Flächen geprüft" checked={!!plan.massstab_bekannt}
+                      onChange={wert => bearbeiten({ ...plan, massstab_bekannt: wert })}
+                      description="Nur nach Abgleich mit den Originalmaßen einschalten." />
+                  </fieldset>
+                  <div className="border-t border-[var(--border-hairline)] pt-3">
+                    <ToggleSwitch label="Für Inserat freigeben" checked={fuerInserat} disabled={!bereit}
+                      onChange={setFuerInserat} description="Ohne Freigabe bleibt die neue Fassung in der Akte." />
+                  </div>
+                </>
+              )}
+            </section>
+          </fieldset>
+        </div>
+
+        <footer className="space-y-2 border-t border-[var(--border-hairline)] px-6 py-3">
+          {(fehler || renderFehler || flaechenFehler) && <p role="alert" className="max-h-20 overflow-y-auto break-words text-sm text-rose-700 dark:text-rose-300">
+            {fehler || renderFehler || "Bitte die Raumfläche als positive Zahl eingeben, etwa 12,50. Unbekannte Flächen leer lassen."}
+          </p>}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <p role="status" className="mr-auto flex items-center gap-2 text-sm text-[var(--text-secondary)]">
+              {busy && <Loader2 className="size-4 animate-spin" />}
+              {status || hinweis || (json !== undefined ? "JSON übernehmen oder zurücksetzen." :
+                plan ? "Beim Speichern entsteht eine neue Fassung." : auswahl.length
+                  ? "Die Auswahl bleibt bis zum Start lokal." : "Bitte zuerst die passende Vorlage auswählen.")}
             </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy || !sourceContent}
-              onClick={() => void handleNeuAnalysieren()}
-              className="btn-secondary text-xs py-1.5 px-3"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`}
-              />
-              Neu analysieren
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onClose}
-              className="rounded-lg p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]"
-              aria-label="Schließen"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </div>
-        </div>
-
-        {/* Inhalt */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
-          {error && (
-            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
-              {error}
-            </div>
-          )}
-
-          {/* Side-by-Side Vergleich */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Links: Original-Grundriss */}
-            <div className="min-w-0 flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                  Original-Grundriss
-                </span>
-                <span className="font-mono text-[11px] text-[var(--text-muted)] truncate max-w-[18rem]">
-                  {medium.original_dateiname}
-                </span>
-              </div>
-
-              {!sourceLoading && sourceContent && isPdf ? (
-                <Suspense fallback={null}>
-                  <LazyPdfPreview
-                    base64Daten={sourceContent.base64_daten}
-                    mimeType={sourceContent.mime_type}
-                    dateiname={sourceContent.dateiname}
-                    className="h-[26rem] w-full"
-                  />
-                </Suspense>
-              ) : (
-                <div className="surface-panel h-[26rem] w-full overflow-hidden flex items-center justify-center bg-[var(--bg-subtle)]/40">
-                  {sourceLoading ? (
-                    <div className="flex items-center gap-2 text-sm text-[var(--text-muted)]">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Original-Grundriss wird geladen …
-                    </div>
-                  ) : sourceContent && isImage ? (
-                    <img
-                      src={`data:${sourceContent.mime_type};base64,${sourceContent.base64_daten}`}
-                      alt={medium.titel}
-                      className="h-full w-full object-contain p-2"
-                    />
-                  ) : (
-                    <span className="text-sm text-[var(--text-muted)] px-4 text-center">
-                      Keine visuelle Vorschau verfügbar.
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Rechts: Gerenderter Vektor-Grundriss */}
-            <div className="min-w-0 flex flex-col gap-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-                  Vektor-Grundriss (Inserat-Vorschau)
-                </span>
-                {plan && (
-                  <span className="text-xs text-[var(--text-muted)] tabular-nums">
-                    {plan.raeume.length}{" "}
-                    {plan.raeume.length === 1 ? "Raum" : "Räume"}
-                    {plan.gesamtflaeche_hundertstel_qm != null
-                      ? ` · ${formatWohnflaeche(plan.gesamtflaeche_hundertstel_qm)}`
-                      : ""}
-                  </span>
-                )}
-              </div>
-
-              <div className="surface-panel h-[26rem] w-full overflow-hidden flex items-center justify-center bg-[var(--bg-subtle)]/40 relative">
-                {generating || rendering ? (
-                  <div className="flex flex-col items-center gap-2 text-sm text-[var(--text-secondary)] px-4 text-center">
-                    <Loader2 className="h-5 w-5 animate-spin text-[var(--accent-text)]" />
-                    <span>
-                      {generating
-                        ? "KI analysiert Grundriss und erstellt Bauplan …"
-                        : "Vektor-Grundriss wird neu gerendert …"}
-                    </span>
-                  </div>
-                ) : svgDataUrl ? (
-                  <img
-                    src={svgDataUrl}
-                    alt={titel || "Gerenderter Vektor-Grundriss"}
-                    className="h-full w-full object-contain bg-white"
-                  />
-                ) : (
-                  <div className="flex flex-col items-center gap-3 px-4 text-center">
-                    <span className="text-sm text-[var(--text-muted)]">
-                      Noch kein Vektor-Grundriss erzeugt.
-                    </span>
-                    <button
-                      type="button"
-                      disabled={busy || !sourceContent}
-                      onClick={() => void handleNeuAnalysieren()}
-                      className="btn-secondary text-xs py-1.5 px-3"
-                    >
-                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                      KI-Bauplan erstellen
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Korrektur-Eingabe */}
-          <form
-            onSubmit={(e) => void handleAnpassen(e)}
-            className="border-t border-[var(--border-hairline)] pt-4 space-y-2"
-          >
-            <label
-              htmlFor="grundriss-korrektur-input"
-              className="block text-xs font-medium text-[var(--text-secondary)]"
-            >
-              Korrekturhinweis für die KI
-            </label>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <input
-                id="grundriss-korrektur-input"
-                type="text"
-                value={korrekturHinweis}
-                onChange={(e) => setKorrekturHinweis(e.target.value)}
-                disabled={busy || !planJson.trim()}
-                placeholder="z. B. Bad-Tür nach innen, Küche 9,8 m²"
-                className="input-field flex-1 min-w-[14rem]"
-              />
-              <button
-                type="submit"
-                disabled={busy || !korrekturHinweis.trim() || !planJson.trim()}
-                className="btn-secondary shrink-0"
-              >
-                <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
-                Anpassen
+            <button type="button" className="btn-ghost" disabled={busy} onClick={beenden}>Schließen</button>
+            {!plan && ki?.bereit && <button type="button" className="btn-primary"
+              onClick={analysieren} disabled={busy || !auswahl.length || json !== undefined}>
+              Grundriss erstellen
+              {auswahl.length > 0 && <span className="tabular-nums"> ({auswahl.length})</span>}
+              <ArrowRight className="size-4" />
+            </button>}
+            {plan && <>
+              <button type="button" className="btn-secondary" disabled={!bereit || busy}
+                onClick={() => void arbeiten("Export …", async () => {
+                  if (await grundriss_svg_exportieren(plan)) setHinweis("SVG-Datei exportiert.");
+                })}>SVG exportieren</button>
+              <button type="button" className="btn-primary" onClick={speichern} disabled={busy || !bereit}>
+                {fuerInserat ? "Für Inserat speichern" : "In Akte speichern"}
               </button>
-            </div>
-          </form>
-
-          {/* Aufklappbarer JSON-Editor */}
-          <div className="border-t border-[var(--border-hairline)] pt-3 space-y-3">
-            <button
-              type="button"
-              onClick={() => setJsonOpen((prev) => !prev)}
-              className="btn-ghost -ml-2 text-xs font-medium text-[var(--text-secondary)]"
-              aria-expanded={jsonOpen}
-            >
-              {jsonOpen ? (
-                <ChevronDown className="h-4 w-4" />
-              ) : (
-                <ChevronRight className="h-4 w-4" />
-              )}
-              JSON-Bauplan bearbeiten
-            </button>
-
-            {jsonOpen && (
-              <div className="space-y-2.5">
-                <textarea
-                  value={planJson}
-                  onChange={(e) => setPlanJson(e.target.value)}
-                  disabled={busy}
-                  rows={10}
-                  spellCheck={false}
-                  aria-label="JSON-Bauplan"
-                  className="input-field font-mono text-xs min-h-[12rem] resize-y"
-                  placeholder="{ ... }"
-                />
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-[var(--text-muted)]">
-                    Koordinaten in Zentimetern, Flächen in Hundertstel-m² (z. B.
-                    980 = 9,80 m²).
-                  </span>
-                  <button
-                    type="button"
-                    disabled={busy || !planJson.trim()}
-                    onClick={() => void handleJsonNeuRendern()}
-                    className="btn-secondary text-xs py-1.5 px-3"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${rendering ? "animate-spin" : ""}`}
-                    />
-                    Neu rendern
-                  </button>
-                </div>
-              </div>
-            )}
+            </>}
           </div>
-        </div>
-
-        {/* Fußzeile: Titel & Speichern */}
-        <div className="border-t border-[var(--border-hairline)] px-6 py-4 shrink-0 bg-[var(--bg-subtle)]/40 flex flex-wrap items-end justify-between gap-4">
-          <div className="min-w-[14rem] flex-1 max-w-[32rem]">
-            <label
-              htmlFor="grundriss-inserat-titel"
-              className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
-            >
-              Titel für das Inserat-Medium
-            </label>
-            <input
-              id="grundriss-inserat-titel"
-              type="text"
-              value={titel}
-              onChange={(e) => setTitel(e.target.value)}
-              disabled={busy}
-              placeholder="z. B. EG links – Grundriss"
-              className="input-field"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={onClose}
-              className="btn-secondary"
-            >
-              Abbrechen
-            </button>
-            <button
-              type="button"
-              disabled={busy || !svgDataUrl || !titel.trim()}
-              onClick={() => void handleSpeichern()}
-              className="btn-primary"
-            >
-              {saving ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Save className="h-4 w-4" />
-              )}
-              Für Inserat speichern
-            </button>
-          </div>
-        </div>
+        </footer>
       </div>
+      <ConfirmDialog open={verwerfen} title="Entwurf verwerfen?"
+        message="Änderungen an diesem Grundriss sind noch nicht in der Akte gespeichert."
+        confirmLabel="Verwerfen" cancelLabel="Weiter bearbeiten"
+        onCancel={() => setVerwerfen(false)} onConfirm={onClose} />
     </div>
   );
 }

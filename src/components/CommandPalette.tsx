@@ -32,6 +32,7 @@ export type CommandPaletteAction =
   | { kind: "bank_csv_import" }
   | { kind: "neuer_vertrag" }
   | { kind: "neues_objekt" }
+  | { kind: "neue_einheit"; objektId: number }
   | { kind: "stapel_ablesung" }
   | { kind: "steuer_anlage_v" }
   | { kind: "nk_abrechnung" }
@@ -145,7 +146,7 @@ const SCHNELLAKTIONEN: ReadonlyArray<{
     id: "act-neues-objekt",
     titel: "Neues Objekt",
     untertitel: "Haus oder Eigentumswohnung im Bestand anlegen",
-    keywords: "objekt haus wohnung immobilie einheit neu anlegen",
+    keywords: "objekt haus immobilie neu anlegen",
     action: { kind: "neues_objekt" },
   },
   {
@@ -289,6 +290,12 @@ export function CommandPalette({
         obj.heizungsart,
         obj.notizen,
       ]);
+      items.push({
+        id: `wohnung-${obj.id}`, kategorie: "aktionen",
+        titel: "Einheit anlegen", untertitel: obj.bezeichnung,
+        ...buildSearchFields(["neue wohnung einheit anlegen", obj.bezeichnung, adresse]),
+        action: { kind: "neue_einheit", objektId: obj.id },
+      });
       items.push({
         id: `obj-${obj.id}`,
         kategorie: "objekte",
@@ -536,14 +543,16 @@ export function CommandPalette({
   }, [snapshot]);
 
   const groupedResults = useMemo(() => {
-    const trimmed = normalisieren(query.trim());
+    const trimmed = normalisieren(query.trim()).replace(/[.!?]+$/, "")
+      .replace(/^(bitte )?(offne|zeige|erstelle|lege|erfasse|suche) (mir )?(ein |eine |einen |den |die |das )?/, "")
+      .replace(/ (an|bitte)$/, "").replace(/^neu[e]?[sr]? /, "neu ");
     const tokens = trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
     const compactQuery = trimmed.replace(/[\s.\-/]+/g, "");
 
     const matched: PaletteItem[] = [];
     if (tokens.length === 0) {
       for (const item of allItems) {
-        if (item.kategorie === "aktionen") {
+        if (item.kategorie === "aktionen" && item.action.kind !== "neue_einheit") {
           matched.push(item);
         }
       }
@@ -561,6 +570,8 @@ export function CommandPalette({
         const compactMatch =
           compactQuery.length >= 3 &&
           item.compactSearchText.includes(compactQuery);
+        if (item.action.kind === "neue_einheit" && !/wohnung|einheit/.test(trimmed)) continue;
+        if (item.action.kind === "neues_objekt" && /\bwohnung\b/.test(trimmed) && snapshot?.objekte.length) continue;
         if (!tokenMatch && !compactMatch) continue;
 
         const titleLower = normalisieren(item.titel);
@@ -602,7 +613,7 @@ export function CommandPalette({
 
     const flatItems = groups.flatMap((g) => g.items);
     return { groups, flatItems };
-  }, [allItems, query]);
+  }, [allItems, query, snapshot]);
 
   const { groups, flatItems } = groupedResults;
   const safeActiveIndex =
@@ -709,6 +720,9 @@ export function CommandPalette({
           )}
         </div>
 
+        <p className="px-4 py-2 text-sm text-[var(--text-secondary)]">
+          Diktieren mit Windows-Taste + H (Microsoft online), z. B. „Neues Objekt“ oder „Einheit anlegen“. Treffer mit Enter bestätigen.
+        </p>
         {(error || snapshot?.fehlt.length) ? (
           <div role="alert" className="flex items-center justify-between gap-2 px-4 py-2 text-sm text-amber-800 dark:text-amber-200">
             <span>{error || "Suche unvollständig. Nicht geladen wurden " + snapshot?.fehlt.join(", ") + "."}</span>

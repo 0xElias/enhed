@@ -3,6 +3,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 import { VertraegeView } from "./VertraegeView";
 
 const api = vi.hoisted(() => ({
+  isTauriRuntime: () => false,
   vertrag_speichern: vi.fn(),
   mietkondition_loeschen: vi.fn(),
   mietkondition_speichern: vi.fn(),

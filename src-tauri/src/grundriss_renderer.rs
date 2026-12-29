@@ -1,8 +1,16 @@
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use tauri_plugin_dialog::DialogExt;
 
+use crate::beleg_archiv::normalisiere_ascii_slug;
+use crate::db::AppState;
 use crate::error::{AppError, AppResult};
+use crate::medien::{aufloesen_sicherer_medien_pfad, entwurfsdateien, medium_lesen, medium_mit_entwurf_db};
+use crate::models::{Medium, MediumHinzufuegenInput};
 
 // ============================================================================
 // Konstanten für erlaubte Baustein-Kategorien und -Typen
@@ -43,6 +51,15 @@ pub const ERLAUBTE_SYMBOL_TYPEN: &[&str] = &[
     "heizkoerper",
 ];
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GrundrissStil {
+    Klassisch,
+    #[default]
+    Modern,
+    Moebliert,
+}
+
 pub const MIN_KOORDINATE_CM: i32 = -100_000;
 pub const MAX_KOORDINATE_CM: i32 = 100_000;
 pub const MAX_SYMBOL_MASS_CM: i32 = 100_000;
@@ -53,6 +70,10 @@ pub const MAX_SYMBOL_MASS_CM: i32 = 100_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrundrissPlan {
+    #[serde(default)]
+    pub stil: GrundrissStil,
+    #[serde(default)]
+    pub massstab_bekannt: bool,
     pub titel: String,
     #[serde(default)]
     pub untertitel: Option<String>,
@@ -195,6 +216,11 @@ fn pruefe_koordinate_cm(wert: i32, kontext: &str) -> AppResult<()> {
 
 /// Validiert alle Pflichtfelder, Typ-Enums, Polygon-Punktzahlen, Koordinatengrenzen und Rotationen.
 pub fn validiere_grundriss_plan(plan: &GrundrissPlan) -> AppResult<()> {
+    if plan.raeume.len() > 200 || plan.waende.len() > 2_000 || plan.oeffnungen.len() > 1_000
+        || plan.symbole.len() > 1_000 || plan.raeume.iter().any(|r| r.polygon_cm.len() > 500)
+    {
+        return Err(AppError::Validierung("Dieser Grundriss enthält zu viele Bausteine.".into()));
+    }
     if plan.titel.trim().is_empty() {
         return Err(AppError::Validierung(
             "Der Grundriss-Titel darf nicht leer sein.".into(),
@@ -971,6 +997,86 @@ fn rendere_symbol_svg(out: &mut String, s: &Symbol, proj: &Projektion) {
 // Haupt-SVG-Renderer
 // ============================================================================
 
+/// Nur freie Ecken rechteckiger Räume verwenden. Ohne Platz bleibt der Raum leer.
+fn moebel_beispiel(svg: &mut String, raum: &Raum, plan: &GrundrissPlan, proj: &Projektion) {
+    let (b, t, form) = match raum.kategorie.as_str() {
+        "wohnen" => (
+            190,
+            85,
+            r#"<rect width="190" height="85" rx="10"/><path d="M16 85V16H174V85M95 16V85"/>"#,
+        ),
+        "schlafen" => (
+            90,
+            200,
+            r#"<rect width="90" height="200" rx="6"/><path d="M0 54H90M0 68H90"/><rect x="14" y="9" width="62" height="35" rx="7"/>"#,
+        ),
+        _ => return,
+    };
+    let p = &raum.polygon_cm;
+    if p.len() != 4
+        || p.iter().any(|&(x, y)| {
+            x.unsigned_abs() > MAX_KOORDINATE_CM as u32
+                || y.unsigned_abs() > MAX_KOORDINATE_CM as u32
+        })
+    {
+        return;
+    }
+    let (mut l, mut r, mut o, mut u) = (p[0].0, p[0].0, p[0].1, p[0].1);
+    for &(x, y) in p {
+        l = l.min(x);
+        r = r.max(x);
+        o = o.min(y);
+        u = u.max(y);
+    }
+    if ![(l, o), (r, o), (r, u), (l, u)]
+        .iter()
+        .all(|pt| p.contains(pt))
+        || r - l < b + 40
+        || u - o < t + 40
+    {
+        return;
+    }
+    let (lx, ly) = raum.label_pos_cm.unwrap_or(((r + l) / 2, (u + o) / 2));
+    for (x, y) in [
+        (l + 18, o + 18),
+        (r - b - 18, o + 18),
+        (l + 18, u - t - 18),
+        (r - b - 18, u - t - 18),
+    ] {
+        let nah = |x1: i32, y1: i32, x2: i32, y2: i32, abstand: i32| {
+            x1.min(x2) < x + b + abstand
+                && x1.max(x2) > x - abstand
+                && y1.min(y2) < y + t + abstand
+                && y1.max(y2) > y - abstand
+        };
+        if nah(lx.saturating_sub(55), ly, lx.saturating_add(55), ly, 33)
+            || plan
+                .oeffnungen
+                .iter()
+                .any(|a| a.typ != "fenster" && nah(a.x1_cm, a.y1_cm, a.x2_cm, a.y2_cm, 70))
+            || plan.symbole.iter().any(|s| {
+                nah(
+                    s.x_cm,
+                    s.y_cm,
+                    s.x_cm.saturating_add(s.breite_cm),
+                    s.y_cm.saturating_add(s.tiefe_cm),
+                    12,
+                )
+            })
+        {
+            continue;
+        }
+        let _ = writeln!(
+            svg,
+            r##"<g transform="translate({:.1} {:.1}) scale({:.4})" stroke="#859486" stroke-width="2" fill="#FCFBF7">{form}</g>"##,
+            proj.px(x.into()),
+            proj.py(y.into()),
+            proj.scale
+        );
+        break;
+    }
+}
+
 /// Rendert einen validierten `GrundrissPlan` deterministisch als sauberes SVG (`viewBox="0 0 1200 900"`).
 pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
     let (min_x, min_y, max_x, max_y) = berechne_bounding_box(plan);
@@ -1024,7 +1130,10 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
             unterzeile_teile.push(t.to_string());
         }
     }
-    if let Some(gesamt) = plan.gesamtflaeche_hundertstel_qm {
+    if plan.stil == GrundrissStil::Moebliert {
+        unterzeile_teile.push("Möblierungsbeispiel".to_string());
+    }
+    if let Some(gesamt) = plan.gesamtflaeche_hundertstel_qm.filter(|_| plan.massstab_bekannt) {
         unterzeile_teile.push(format!("Gesamtfläche ca. {}", format_flaeche_deutsch(gesamt)));
     }
     if !unterzeile_teile.is_empty() {
@@ -1066,8 +1175,11 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
             svg,
             "<polygon points=\"{}\" fill=\"{}\" stroke=\"#D5D0C5\" stroke-width=\"1\"/>",
             punkte,
-            raum_fuellung(&raum.kategorie)
+            if plan.stil == GrundrissStil::Klassisch { "#FFFFFF" } else { raum_fuellung(&raum.kategorie) }
         );
+        if plan.stil == GrundrissStil::Moebliert {
+            moebel_beispiel(&mut svg, raum, plan, &proj);
+        }
     }
 
     // 2. Symbole (unterhalb der Wände, oberhalb der Raumflächen)
@@ -1123,10 +1235,6 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
         let lx = proj.px(lx_cm);
         let ly = proj.py(ly_cm);
 
-        let flaeche = raum
-            .flaeche_hundertstel_qm
-            .unwrap_or_else(|| berechne_polygon_flaeche_hundertstel_qm(&raum.polygon_cm));
-
         let _ = writeln!(
             svg,
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"15\" font-weight=\"600\" fill=\"#1F2421\">{}</text>",
@@ -1135,6 +1243,11 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
             font_sans,
             escape_xml(raum.name.trim())
         );
+        if !plan.massstab_bekannt {
+            continue;
+        }
+        let flaeche = raum.flaeche_hundertstel_qm
+            .unwrap_or_else(|| berechne_polygon_flaeche_hundertstel_qm(&raum.polygon_cm));
         let _ = writeln!(
             svg,
             "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"{}\" font-size=\"12.5\" fill=\"#5C5A52\">{}</text>",
@@ -1146,6 +1259,13 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
     }
 
     // 6. Fußzeile: Exakter Maßstabsbalken (0 — 1 m — 2 m) & Hinweis
+    if !plan.massstab_bekannt {
+        let _ = writeln!(svg,
+            "<text x=\"64\" y=\"868\" font-family=\"{}\" font-size=\"14\" fill=\"#5C5A52\">Schematische Darstellung · nicht maßstabsgetreu</text>\n</svg>",
+            font_sans
+        );
+        return svg;
+    }
     let ein_meter_px = 100.0 * scale;
     let zwei_meter_px = 200.0 * scale;
     let bar_x = 64.0;
@@ -1191,6 +1311,137 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
     svg
 }
 
+/// Das PNG bleibt kompatibel mit der Akte und dem Inserats-Export.
+/// JSON ist die bearbeitbare Quelle. SVG wird ausschließlich lokal erzeugt.
+#[derive(Deserialize)]
+pub struct GrundrissEntwurfInput {
+    pub objekt_id: i64,
+    pub einheit_id: Option<i64>,
+    pub titel: String,
+    pub png_base64: String,
+    pub plan: GrundrissPlan,
+    #[serde(default)]
+    pub fuer_inserat: bool,
+}
+
+const MAX_PLAN_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn entwurf_speichern_db(
+    conn: &mut Connection,
+    ordner: &Path,
+    input: GrundrissEntwurfInput,
+) -> AppResult<Medium> {
+    validiere_grundriss_plan(&input.plan)?;
+    let titel = input.titel.trim();
+    if titel.is_empty() || titel.chars().count() > 120 {
+        return Err(AppError::Validierung(
+            "Bitte einen Titel mit 1 bis 120 Zeichen angeben.".into(),
+        ));
+    }
+    let json = serde_json::to_vec(&input.plan)?;
+    if json.len() > MAX_PLAN_BYTES {
+        return Err(AppError::Validierung(
+            "Der Bauplan überschreitet 2 MB.".into(),
+        ));
+    }
+    let svg = rendere_grundriss_svg(&input.plan);
+    let medium = MediumHinzufuegenInput {
+        objekt_id: Some(input.objekt_id),
+        einheit_id: input.einheit_id,
+        vertrag_id: None,
+        darlehen_id: None,
+        kategorie: "grundriss_inserat".into(),
+        titel: Some(titel.into()),
+        fuer_inserat: Some(input.fuer_inserat),
+        ist_titelbild: Some(false),
+        gueltig_bis: None,
+        quell_pfad: None,
+        datei_base64: Some(input.png_base64),
+        original_dateiname: format!("{}.png", normalisiere_ascii_slug(titel)),
+        mime_type: Some("image/png".into()),
+    };
+    medium_mit_entwurf_db(conn, ordner, &medium, Some((&json, &svg)))
+}
+
+pub(crate) fn entwurf_laden_db(
+    conn: &Connection,
+    ordner: &Path,
+    medium_id: i64,
+) -> AppResult<Option<GrundrissRenderErgebnis>> {
+    let medium = medium_lesen(conn, medium_id)?;
+    if medium.mime_type != "image/png" || medium.kategorie != "grundriss_inserat" {
+        return Ok(None);
+    }
+    let png = aufloesen_sicherer_medien_pfad(ordner, &medium.datei_relativ)?;
+    let [datei, vektor] = entwurfsdateien(&png);
+    if !datei.try_exists()? {
+        if vektor.try_exists()? {
+            return Err(AppError::NichtGefunden(
+                "Die zugehörige Bauplan-Datei fehlt. Bitte die Sicherung prüfen.".into(),
+            ));
+        }
+        return Ok(None); // bestehende reine Bilddateien
+    }
+    let meta = fs::symlink_metadata(&datei)?;
+    if !meta.is_file()
+        || meta.len() > MAX_PLAN_BYTES as u64
+        || !datei.canonicalize()?.starts_with(ordner.canonicalize()?)
+    {
+        return Err(AppError::Validierung(
+            "Keine gültige lokale Bauplan-Datei.".into(),
+        ));
+    }
+    let plan: GrundrissPlan = serde_json::from_slice(&fs::read(datei)?)?;
+    validiere_grundriss_plan(&plan)?;
+    let svg = rendere_grundriss_svg(&plan);
+    Ok(Some(GrundrissRenderErgebnis { plan, svg }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn grundriss_entwurf_speichern(
+    state: tauri::State<'_, AppState>,
+    input: GrundrissEntwurfInput,
+) -> AppResult<Medium> {
+    let ordner = state.datenordner()?;
+    state.with_conn_mut(|conn| entwurf_speichern_db(conn, &ordner, input))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn grundriss_entwurf_laden(
+    state: tauri::State<'_, AppState>,
+    medium_id: i64,
+) -> AppResult<Option<GrundrissRenderErgebnis>> {
+    let ordner = state.datenordner()?;
+    state.with_conn(|conn| entwurf_laden_db(conn, &ordner, medium_id))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn grundriss_svg_exportieren(
+    app: tauri::AppHandle,
+    plan: GrundrissPlan,
+) -> AppResult<Option<String>> {
+    validiere_grundriss_plan(&plan)?;
+    let name = format!("{}.svg", normalisiere_ascii_slug(&plan.titel));
+    let Some(ziel) = app
+        .dialog()
+        .file()
+        .set_file_name(name)
+        .add_filter("SVG-Vektorgrafik", &["svg"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let pfad = ziel
+        .as_path()
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        })
+        .ok_or_else(|| AppError::Validierung("Bitte als lokale .svg-Datei speichern.".into()))?;
+    fs::write(pfad, rendere_grundriss_svg(&plan))?;
+    Ok(Some(pfad.to_string_lossy().into_owned()))
+}
+
 // ============================================================================
 // Unit-Tests
 // ============================================================================
@@ -1199,8 +1450,29 @@ pub fn rendere_grundriss_svg(plan: &GrundrissPlan) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stilsichere_vorschau_und_masstabswarnung() {
+        let mut plan: GrundrissPlan =
+            serde_json::from_str(include_str!("../../src/lib/grundrissBeispiel.json")).unwrap();
+        validiere_grundriss_plan(&plan).unwrap();
+        let svg = rendere_grundriss_svg(&plan);
+        assert!(svg.contains("nicht maßstabsgetreu"));
+        assert!(!svg.contains("m²"));
+        assert!(!svg.contains("0 — 1 m"));
+        plan.stil = GrundrissStil::Klassisch;
+        let klassisch = rendere_grundriss_svg(&plan);
+        assert_ne!(svg, klassisch);
+        assert!(!klassisch.contains("url(#balkon-schraffur)"));
+        plan.stil = GrundrissStil::Moebliert;
+        let moebliert = rendere_grundriss_svg(&plan);
+        assert!(moebliert.contains("Möblierungsbeispiel"));
+        assert!(moebliert.contains("M16 85V16H174V85"));
+    }
+
     fn beispiel_plan() -> GrundrissPlan {
         GrundrissPlan {
+            stil: GrundrissStil::Modern,
+            massstab_bekannt: true,
             titel: "Wohnung EG links".into(),
             untertitel: Some("2 Zimmer · Balkon".into()),
             gesamtflaeche_hundertstel_qm: Some(6232),
@@ -1423,6 +1695,8 @@ mod tests {
 
         // Direkter Aufruf von rendere_grundriss_svg mit i32::MIN / i32::MAX darf niemals paniken!
         let extrem = GrundrissPlan {
+            stil: GrundrissStil::Modern,
+            massstab_bekannt: true,
             titel: "Extremtest".into(),
             untertitel: None,
             gesamtflaeche_hundertstel_qm: None,

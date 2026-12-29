@@ -32,16 +32,32 @@ pub fn validiere_instandhaltung_satz(satz_cent_pro_qm: i64) -> AppResult<i64> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum KiAnbieter {
+    Aus, Codex, Agy, Claude, Manuell, Api,
+}
+
+impl Default for KiAnbieter {
+    fn default() -> Self { Self::Aus }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KiKonfiguration {
+    #[serde(default)]
+    pub anbieter: KiAnbieter,
     pub base_url: String,
     pub modell: String,
+    #[serde(default)]
+    pub abo_modelle: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for KiKonfiguration {
     fn default() -> Self {
         Self {
+            anbieter: KiAnbieter::Aus,
             base_url: "https://api.openai.com/v1".to_string(),
             modell: "gpt-4o-mini".to_string(),
+            abo_modelle: Default::default(),
         }
     }
 }

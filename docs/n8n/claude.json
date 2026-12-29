@@ -1,0 +1,48 @@
+{
+  "name": "Enhed · Claude Code einrichten",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Manuell starten",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Programm installieren und Konto anmelden",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "parameters": {
+        "executeOnce": true,
+        "command": "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { throw 'Bitte n8n in der eigenen Windows-Sitzung ausführen.' }; function Find-EnhedCli { $arch=if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {'aarch64'} else {'x86_64'}; $paths=@( (Get-AppxPackage -Name Claude | Where-Object PackageFamilyName -eq 'Claude_pzs8sxrjxfjjc' | ForEach-Object {Join-Path $_.InstallLocation 'app\\resources\\claude.exe'}); (Join-Path $HOME '.local\\bin\\claude.exe'); foreach ($root in @((Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet'),(Join-Path $env:ProgramFiles 'WinGet'))) { $dir=Join-Path $root 'Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe'; (Join-Path $root 'Links\\claude.exe'); (Join-Path $dir 'bin\\claude.exe'); (Join-Path $dir 'claude.exe');  }; (Get-Command claude.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object Source) ); $paths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) -and !(Test-Path -LiteralPath (Join-Path (Split-Path $_) 'chrome_elf.dll')) } | Select-Object -First 1 }; $exe=Find-EnhedCli; if (!$exe) { if (Get-Command claude.cmd -CommandType Application -ErrorAction SilentlyContinue) { throw 'Ein npm-Starter ist vorhanden. Bitte die Verbindung direkt in Enhed prüfen.' }; $winget=Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\winget.exe'; & $winget list --source winget --id Anthropic.ClaudeCode --exact --disable-interactivity | Out-Null; if ($LASTEXITCODE -eq 0) { throw 'Paket bereits installiert. Bitte den Programmstart in Enhed prüfen.' }; if ($LASTEXITCODE -ne 0x8A150014) { throw 'Windows konnte die Installation nicht prüfen.' }; & $winget install --source winget --id Anthropic.ClaudeCode --exact --silent --disable-interactivity --no-upgrade; $exe=Find-EnhedCli }; if (!$exe) { throw 'Startprogramm nicht gefunden. Bitte die Installation in Enhed prüfen.' }; $ErrorActionPreference='Continue'; $info=& $exe auth status --json 2>$null; $ok=$LASTEXITCODE -eq 0 -and ($info | ConvertFrom-Json).loggedIn -and ($info | ConvertFrom-Json).authMethod -eq 'claude.ai'; $code=$LASTEXITCODE; $ErrorActionPreference='Stop'; if ($ok) { Write-Output 'Konto bereits verbunden.'; exit 0 }; if ($code -notin 0,1) { throw 'Anmeldung konnte nicht geprüft werden.' }; $prozess=Start-Process -FilePath $exe -ArgumentList 'auth login' -WindowStyle Normal -WorkingDirectory $env:TEMP -PassThru -Wait; if ($prozess.ExitCode -ne 0) { throw 'Anmeldung abgebrochen.' }; Write-Output 'Bitte in Enhed den Kontostatus prüfen.'\""
+      },
+      "position": [
+        320,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Manuell starten": {
+      "main": [
+        [
+          {
+            "node": "Programm installieren und Konto anmelden",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  }
+}

@@ -1,3 +1,4 @@
+import { KiFormular } from "./KiFormular";
 import {
   useCallback,
   useEffect,
@@ -1125,6 +1126,18 @@ export function BuchungenView({
             </div>
 
             <form onSubmit={(e) => void saveBuchung(e)} className="p-5 space-y-4">
+              <KiFormular art="buchung" uebernehmen={v => {
+                if (v.aussteller) setFormAussteller(v.aussteller);
+                if (v.verwendungszweck) setFormZweck(v.verwendungszweck);
+                if (v.beschreibung) setFormBeschreibung(v.beschreibung);
+                if (v.zahlungsdatum) setFormZahlungsdatum(v.zahlungsdatum);
+                if (v.betrag) setFormBetragText(v.betrag);
+                if (v.leistung_von) setFormLeistungVon(v.leistung_von);
+                if (v.leistung_bis) setFormLeistungBis(v.leistung_bis);
+                if (v.art === "ausgabe" || v.art === "gutschrift" || v.art === "miete_ist") setFormArt(v.art);
+                if (v.status === "bezahlt" && v.zahlungsdatum) setFormStatus("bezahlt");
+                else if (v.status === "offen" || !editingBuchung) setFormStatus("offen");
+              }} />
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label htmlFor="BuchungenView-formArt" className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">

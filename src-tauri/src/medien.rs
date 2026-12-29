@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
@@ -294,6 +295,20 @@ pub fn medium_hinzufuegen_db(
     datenordner: &Path,
     input: &MediumHinzufuegenInput,
 ) -> AppResult<Medium> {
+    medium_mit_entwurf_db(conn, datenordner, input, None)
+}
+
+// Eindeutige Begleitdateien im Medienordner werden vom Bestands-Backup mitgesichert.
+pub(crate) fn entwurfsdateien(png: &Path) -> [PathBuf; 2] {
+    [png.with_extension("png.enhed.json"), png.with_extension("png.enhed.svg")]
+}
+
+pub(crate) fn medium_mit_entwurf_db(
+    conn: &mut Connection,
+    datenordner: &Path,
+    input: &MediumHinzufuegenInput,
+    entwurf: Option<(&[u8], &str)>,
+) -> AppResult<Medium> {
     let kategorie = input.kategorie.trim();
     if !ist_gueltige_kategorie(kategorie) {
         return Err(AppError::Validierung(format!(
@@ -488,7 +503,9 @@ pub fn medium_hinzufuegen_db(
     let mut dateiname = format!("{}.{}", basis_name, ext);
     let mut ziel_pfad = ordner_voll.join(&dateiname);
     let mut zaehler = 2u32;
-    while ziel_pfad.exists() {
+    while ziel_pfad.try_exists()?
+        || (ext == "png" && entwurfsdateien(&ziel_pfad).iter().any(|p| p.exists()))
+    {
         dateiname = format!("{}_{}.{}", basis_name, zaehler, ext);
         ziel_pfad = ordner_voll.join(&dateiname);
         zaehler += 1;
@@ -498,11 +515,21 @@ pub fn medium_hinzufuegen_db(
     let sha256 = sha256_bytes(&daten);
     let groesse_bytes = daten.len() as i64;
 
-    // Medien-Dateien sind bewusst NICHT schreibgeschützt (ersetzbar & löschbar)
-    fs::write(&ziel_pfad, &daten)?;
-
+    let mut angelegt = Vec::new();
     let db_res: AppResult<Medium> = (|| {
         let tx = conn.transaction()?;
+        let mut schreiben = |pfad: PathBuf, inhalt: &[u8]| -> AppResult<()> {
+            let mut datei = fs::OpenOptions::new().write(true).create_new(true).open(&pfad)?;
+            angelegt.push(pfad);
+            datei.write_all(inhalt)?;
+            Ok(())
+        };
+        schreiben(ziel_pfad.clone(), &daten)?;
+        if let Some((json, svg)) = entwurf {
+            let [plan, vektor] = entwurfsdateien(&ziel_pfad);
+            schreiben(plan, json)?;
+            schreiben(vektor, svg.as_bytes())?;
+        }
 
         if ist_titelbild {
             titelbild_im_scope_zuruecksetzen(
@@ -561,7 +588,9 @@ pub fn medium_hinzufuegen_db(
     })();
 
     if let Err(e) = db_res {
-        let _ = fs::remove_file(&ziel_pfad);
+        for datei in angelegt {
+            let _ = fs::remove_file(datei);
+        }
         return Err(e);
     }
     db_res
@@ -643,6 +672,14 @@ pub fn medium_loeschen_db(conn: &Connection, datenordner: &Path, id: i64) -> App
     conn.execute("DELETE FROM medien WHERE id = ?1", params![id])?;
     if voll_pfad.is_file() {
         fs::remove_file(&voll_pfad)?;
+    }
+    if medium.mime_type == "image/png" &&
+        voll_pfad.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("grundriss_inserat_")) {
+        for datei in entwurfsdateien(&voll_pfad) {
+            if datei.is_file() {
+                fs::remove_file(datei)?;
+            }
+        }
     }
     Ok(())
 }

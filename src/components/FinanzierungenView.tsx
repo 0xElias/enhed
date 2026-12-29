@@ -1,3 +1,4 @@
+import { KiFormular } from "./KiFormular";
 import { useFocusTarget } from "../hooks/useFocusTarget";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1197,6 +1198,18 @@ export function FinanzierungenView({ focusDarlehenId, onHandled }: {
               onSubmit={(e) => void saveDarlehen(e)}
               className="flex-1 overflow-y-auto p-6 space-y-4"
             >
+              <KiFormular art="darlehen" uebernehmen={v => {
+                if (v.bezeichnung) setFormBezeichnung(v.bezeichnung);
+                if (v.bank) setFormBank(v.bank);
+                if (v.nummer) setFormNummer(v.nummer);
+                if (v.ursprungssumme) setFormUrsprungText(v.ursprungssumme);
+                if (v.sollzins) setFormZinsText(v.sollzins);
+                if (v.rate) setFormRateText(v.rate);
+                if (v.restschuld) setFormRestschuldText(v.restschuld);
+                if (v.stichtag) setFormStichtag(v.stichtag);
+                if (v.zinsbindung_ende) setFormZinsbindungEnde(v.zinsbindung_ende);
+                if (v.verwendungszweck) setFormVerwendungszweck(v.verwendungszweck);
+              }} />
               {modalError && (
                 <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
                   {modalError}

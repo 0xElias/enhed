@@ -11,6 +11,8 @@ pub mod finanzierungen;
 pub mod girocode;
 pub mod grundriss_renderer;
 pub mod ki_client;
+mod ki_setup;
+mod ki_auftrag;
 pub mod kostenarten;
 pub mod medien;
 pub mod mietkonto;
@@ -88,6 +90,7 @@ pub fn run() {
 
     builder
         .manage(app_state)
+        .manage(ki_auftrag::Austausch::default())
         .invoke_handler(tauri::generate_handler![
             commands_core::einstellungen_laden,
             commands_core::einstellungen_speichern,
@@ -145,10 +148,13 @@ pub fn run() {
             csv_import::bankumsatz_als_buchung_zuordnen,
             csv_import::bankumsatz_ignorieren,
             csv_import::bankumsatz_status_zuruecksetzen,
-            ki_client::ki_beleg_auslesen,
-            ki_client::ki_vertrag_auslesen,
-            ki_client::ki_inseratstext_formulieren,
-            ki_client::ki_grundriss_plan_erstellen,
+            ki_setup::ki_status,
+            ki_setup::ki_einrichten,
+            ki_client::ki_start,
+            ki_auftrag::ki_uebergabe,
+            grundriss_renderer::grundriss_entwurf_speichern,
+            grundriss_renderer::grundriss_entwurf_laden,
+            grundriss_renderer::grundriss_svg_exportieren,
             ki_client::grundriss_plan_rendern,
             ki_client::grundriss_als_inserat_speichern,
             vermarktung::inserat_paket_exportieren,

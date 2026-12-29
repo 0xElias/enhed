@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::{Datelike, Local};
@@ -331,19 +331,25 @@ fn verzeichnis_in_zip_packen(
     praefix: &str,
     options: SimpleFileOptions,
 ) -> AppResult<usize> {
-    if !aktuell.is_dir() {
+    if !aktuell.try_exists()? {
         return Ok(0);
     }
     let mut anzahl = 0usize;
     let mut eintraege: Vec<PathBuf> = fs::read_dir(aktuell)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .collect();
+        .map(|e| e.map(|x| x.path()))
+        .collect::<Result<_, _>>()?;
     eintraege.sort();
 
     for pfad in eintraege {
-        if pfad.is_dir() {
+        let typ = fs::symlink_metadata(&pfad)?.file_type();
+        if typ.is_symlink() {
+            return Err(AppError::Validierung(
+                "Verknüpfungen im Archivordner können nicht gesichert werden.".into(),
+            ));
+        }
+        if typ.is_dir() {
             anzahl += verzeichnis_in_zip_packen(zip, basis, &pfad, praefix, options)?;
-        } else if pfad.is_file() {
+        } else if typ.is_file() {
             let rel = pfad
                 .strip_prefix(basis)
                 .map_err(|_| AppError::Intern("Relativer Pfad im Belegarchiv ungültig.".into()))?;
@@ -359,9 +365,7 @@ fn verzeichnis_in_zip_packen(
             zip.start_file(&zip_name, options)
                 .map_err(|e| AppError::Intern(format!("ZIP-Eintrag fehlgeschlagen: {}", e)))?;
             let mut f = fs::File::open(&pfad)?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
-            zip.write_all(&buf)?;
+            std::io::copy(&mut f, zip)?;
             anzahl += 1;
         }
     }
@@ -373,27 +377,36 @@ pub fn bestand_zip_exportieren_intern(
     datenordner: &Path,
     ziel_pfad: &Path,
 ) -> AppResult<ZipExportErgebnis> {
-    if let Some(parent) = ziel_pfad.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    if !ziel_pfad
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err(AppError::Validierung(
+            "Bitte eine Datei mit der Endung .zip wählen.".into(),
+        ));
+    }
+    let zielordner = ziel_pfad
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(zielordner)?;
+    let zielordner = zielordner.canonicalize()?;
+    for name in ["belege", "medien"] {
+        let quelle = datenordner.join(name);
+        if quelle.try_exists()? && zielordner.starts_with(quelle.canonicalize()?) {
+            return Err(AppError::Validierung(
+                "Bitte die Sicherung außerhalb der Beleg- und Medienordner speichern.".into(),
+            ));
         }
     }
-
-    let snapshot_pfad = std::env::temp_dir().join(format!(
-        "enhed-zip-snapshot-{}-{}.sqlite",
-        std::process::id(),
-        Local::now().timestamp_millis()
-    ));
-    if snapshot_pfad.exists() {
-        let _ = fs::remove_file(&snapshot_pfad);
-    }
-
+    let temp = tempfile::tempdir()?;
+    let snapshot_pfad = temp.path().join("snapshot.sqlite");
     let snapshot_str = snapshot_pfad
         .to_str()
         .ok_or_else(|| AppError::Intern("Ungültiger UTF-8-Pfad für Snapshot".into()))?;
     conn.execute("VACUUM INTO ?1", params![snapshot_str])?;
 
-    let snapshot_check: AppResult<()> = (|| {
+    {
         let check_conn = Connection::open_with_flags(
             &snapshot_pfad,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -406,56 +419,49 @@ pub fn bestand_zip_exportieren_intern(
                 res
             )));
         }
-        Ok(())
-    })();
-    if let Err(e) = snapshot_check {
-        let _ = fs::remove_file(&snapshot_pfad);
-        return Err(e);
     }
 
-    let write_res: AppResult<ZipExportErgebnis> = (|| {
-        let zip_file = fs::File::create(ziel_pfad)?;
-        let mut zip = ZipWriter::new(zip_file);
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Erst das vollständige Archiv ersetzt eine frühere Sicherung.
+    let archiv = tempfile::NamedTempFile::new_in(zielordner)?;
+    let zip_file = archiv.reopen()?;
+    let mut zip = ZipWriter::new(zip_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-        // 1. Konsistenter SQLite-Snapshot
-        zip.start_file("datenbank.sqlite", options)
+    // 1. Konsistenter SQLite-Snapshot
+    zip.start_file("datenbank.sqlite", options)
+        .map_err(|e| AppError::Intern(format!("ZIP-Schreibfehler: {}", e)))?;
+    std::io::copy(&mut fs::File::open(&snapshot_pfad)?, &mut zip)?;
+
+    // 2. Hinweisdatei falls vorhanden
+    let hinweis_pfad = datenordner.join("NICHT_MANUELL_AENDERN.txt");
+    if hinweis_pfad.try_exists()? {
+        zip.start_file("NICHT_MANUELL_AENDERN.txt", options)
             .map_err(|e| AppError::Intern(format!("ZIP-Schreibfehler: {}", e)))?;
-        let db_bytes = fs::read(&snapshot_pfad)?;
-        zip.write_all(&db_bytes)?;
+        let hinweis_bytes = fs::read(&hinweis_pfad)?;
+        zip.write_all(&hinweis_bytes)?;
+    }
 
-        // 2. Hinweisdatei falls vorhanden
-        let hinweis_pfad = datenordner.join("NICHT_MANUELL_AENDERN.txt");
-        if hinweis_pfad.is_file() {
-            zip.start_file("NICHT_MANUELL_AENDERN.txt", options)
-                .map_err(|e| AppError::Intern(format!("ZIP-Schreibfehler: {}", e)))?;
-            let hinweis_bytes = fs::read(&hinweis_pfad)?;
-            zip.write_all(&hinweis_bytes)?;
-        }
+    // 3. Rekursiv alle Belege unter belege/ und Medien unter medien/
+    let belege_dir = datenordner.join("belege");
+    let anzahl_belege =
+        verzeichnis_in_zip_packen(&mut zip, &belege_dir, &belege_dir, "belege", options)?;
 
-        // 3. Rekursiv alle Belege unter belege/ und Medien unter medien/
-        let belege_dir = datenordner.join("belege");
-        let anzahl_belege =
-            verzeichnis_in_zip_packen(&mut zip, &belege_dir, &belege_dir, "belege", options)?;
+    let medien_dir = datenordner.join("medien");
+    let anzahl_medien =
+        verzeichnis_in_zip_packen(&mut zip, &medien_dir, &medien_dir, "medien", options)?;
 
-        let medien_dir = datenordner.join("medien");
-        let anzahl_medien =
-            verzeichnis_in_zip_packen(&mut zip, &medien_dir, &medien_dir, "medien", options)?;
+    zip.finish()
+        .map_err(|e| AppError::Intern(format!("ZIP-Abschluss fehlgeschlagen: {}", e)))?
+        .sync_all()?;
+    let groesse_bytes = archiv.as_file().metadata()?.len();
+    archiv.persist(ziel_pfad).map_err(|e| e.error)?;
 
-        zip.finish()
-            .map_err(|e| AppError::Intern(format!("ZIP-Abschluss fehlgeschlagen: {}", e)))?;
-        let groesse_bytes = fs::metadata(ziel_pfad)?.len();
-
-        Ok(ZipExportErgebnis {
-            dateipfad: ziel_pfad.to_string_lossy().to_string(),
-            groesse_bytes,
-            anzahl_belege,
-            anzahl_medien,
-        })
-    })();
-
-    let _ = fs::remove_file(&snapshot_pfad);
-    write_res
+    Ok(ZipExportErgebnis {
+        dateipfad: ziel_pfad.to_string_lossy().to_string(),
+        groesse_bytes,
+        anzahl_belege,
+        anzahl_medien,
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1647,6 +1653,23 @@ mod tests {
         assert_eq!(mieten[0].kaltmiete_cent, 82000);
         assert_eq!(mieten[0].nk_vorauszahlung_cent, 9500);
         assert_eq!(mieten[0].gueltig_ab, "2022-10-01");
+    }
+
+    #[test]
+    fn zip_fehler_erhaelt_vorherige_sicherung() {
+        let dir = tempdir().unwrap();
+        let basis = dir.path();
+        let conn = Connection::open_in_memory().unwrap();
+        let zip = basis.join("backup.zip");
+        fs::write(&zip, b"vorher").unwrap();
+        // Fehler erst nach dem Schreiben des SQLite-Snapshots auslösen.
+        fs::write(basis.join("medien"), b"kein Ordner").unwrap();
+        assert!(bestand_zip_exportieren_intern(&conn, basis, &zip).is_err());
+        assert_eq!(fs::read(&zip).unwrap(), b"vorher");
+        fs::remove_file(basis.join("medien")).unwrap();
+        assert!(bestand_zip_exportieren_intern(&conn, basis, &basis.join("medien/test.zip")).is_err());
+        bestand_zip_exportieren_intern(&conn, basis, &zip).unwrap();
+        ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
     }
 
     #[test]

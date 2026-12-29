@@ -1,3 +1,7 @@
+import { SegmentedControl } from "./ui/ActionControls";
+import { namen } from "../lib/ki";
+import { formatCentInput, parseEuroToCent } from "../lib/format";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -282,7 +286,12 @@ export function InseratModal({
     bezugsfreiAb,
   );
   const [inseratstext, setInseratstext] = useState("");
-  const [hatApiSchluessel, setHatApiSchluessel] = useState(false);
+  const [kiName, setKiName] = useState("");
+  const [vorschau, setVorschau] = useState(false);
+  const [ersatz, setErsatz] = useState<(() => void) | null>(null);
+  const [preisFehler, setPreisFehler] = useState("");
+  const [vorher, setVorher] = useState("");
+  const scroll = useRef<HTMLDivElement>(null);
   const [absender, setAbsender] = useState<VermieterAbsender>(() =>
     loadVermieterAbsender(),
   );
@@ -358,7 +367,8 @@ export function InseratModal({
 
       setResolvedKondition(effektiveKondition);
       setResolvedBezugsfrei(effektivesBezugsdatum);
-      setHatApiSchluessel(einst.hat_api_schluessel);
+      const anbieter = einst.ki_konfiguration.anbieter ?? "aus";
+      setKiName(anbieter === "aus" ? "" : namen[anbieter]);
       if (einst.vermieter_absender) {
         setAbsender(einst.vermieter_absender);
       }
@@ -372,14 +382,17 @@ export function InseratModal({
         if (
           gehoertZuScope &&
           m.fuer_inserat === true &&
-          m.kategorie !== "grundriss_original"
+          !["grundriss_original", "vertrag", "uebergabe"].includes(m.kategorie)
         ) {
           byId.set(m.id, m);
         }
       }
       const sortiert = sortiereInseratMedien(Array.from(byId.values()));
       setMedien(sortiert);
-      setSelectedIds(sortiert.map((m) => m.id));
+      // PDF-Anhänge und weitere Pläne müssen bewusst ausgewählt werden.
+      const neuester = sortiert.filter(m => m.kategorie === "grundriss_inserat" && istBildMime(m.mime_type))
+        .sort((a,b) => b.id - a.id)[0];
+      setSelectedIds(sortiert.filter(m => (m.kategorie === "foto" && istBildMime(m.mime_type)) || m === neuester).map(m => m.id));
       setInseratstext(
         buildInseratFaktenText({
           objekt,
@@ -425,7 +438,10 @@ export function InseratModal({
   }, [open, objekt, einheit, kondition, bezugsfreiAb, heuteIso]);
 
   useEffect(() => {
+    setVorschau(false);
+    setVorher("");
     void ladeInseratDaten();
+    return () => { loadSeqRef.current++; };
   }, [ladeInseratDaten]);
 
   const gegPruefung = useMemo(
@@ -452,15 +468,38 @@ export function InseratModal({
     );
   }
 
-  function resetFaktenText() {
-    setInseratstext(
-      buildInseratFaktenText({
-        objekt,
-        einheit,
-        kondition: resolvedKondition,
-        bezugsfreiAb: resolvedBezugsfrei,
-      }),
-    );
+  function fakten(k = resolvedKondition, datum = resolvedBezugsfrei) {
+    return buildInseratFaktenText({ objekt, einheit, kondition: k, bezugsfreiAb: datum });
+  }
+
+  function ersetzen(aktion: () => void) {
+    if (inseratstext.trim() && inseratstext !== fakten()) setErsatz(() => aktion);
+    else aktion();
+  }
+
+  function angebot(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const form = new FormData(e.currentTarget);
+    const kalt = String(form.get("kalt")).trim();
+    const nk = String(form.get("nk")).trim();
+    const k = parseEuroToCent(kalt), n = parseEuroToCent(nk);
+    const datum = String(form.get("frei")) || null;
+    if ((kalt || nk) && (k === null || k < 0 || n === null || n < 0)) {
+      setPreisFehler("Bitte beide Beträge ab 0,00 € eintragen oder beide Felder leeren.");
+      return;
+    }
+    setPreisFehler("");
+    const neu = kalt && k !== null && n !== null ? {
+      id: 0, vertrag_id: 0, gueltig_ab: heuteIso, kaltmiete_cent: k, nk_vorauszahlung_cent: n,
+    } : null;
+    const details = e.currentTarget.closest("details");
+    ersetzen(() => {
+      setResolvedKondition(neu);
+      setResolvedBezugsfrei(datum);
+      setVorher("");
+      setInseratstext(fakten(neu, datum));
+      if (details) details.open = false;
+    });
   }
 
   async function handleKiFormulieren() {
@@ -477,6 +516,7 @@ export function InseratModal({
           bezugsfreiAb: resolvedBezugsfrei,
         });
       const text = await ki_inseratstext_formulieren(fakten);
+      setVorher(inseratstext);
       setInseratstext(text);
     } catch (err) {
       setError(
@@ -536,15 +576,10 @@ export function InseratModal({
   const titelBild = ausgewaehlteBilder[0] ?? null;
   const weitereBilder = titelBild ? ausgewaehlteBilder.slice(1) : [];
 
-  const exposePortal =
-    typeof document !== "undefined"
-      ? createPortal(
-          <div
-            id="expose-print-root"
-            className="hidden print:block bg-white text-[#141413] text-sm leading-relaxed"
-          >
+  const expose = (
+          <div className="bg-white text-[#141413] text-sm leading-relaxed break-words">
             {/* Exposé-Kopf */}
-            <header className="border-b border-[#D1CCC0] pb-4 mb-5 flex items-start justify-between gap-6">
+            <header className="border-b border-[#D1CCC0] pb-4 mb-5 flex flex-wrap items-start justify-between gap-6">
               <div>
                 <div className="text-[11px] font-semibold uppercase tracking-widest text-[#1A4D2E]">
                   Wohnungs-Exposé
@@ -574,7 +609,7 @@ export function InseratModal({
                 <img
                   src={thumbCache[titelBild.id]}
                   alt={titelBild.titel}
-                  className="w-full max-h-[82mm] object-cover"
+                  className="w-full max-h-[82mm] object-contain"
                 />
               </div>
             )}
@@ -729,7 +764,7 @@ export function InseratModal({
                       <img
                         src={thumbCache[m.id]}
                         alt={m.titel}
-                        className="w-full h-44 object-cover"
+                        className="w-full h-44 object-contain"
                       />
                       <figcaption className="px-2.5 py-1.5 text-[11px] text-[#5C5A52]">
                         {m.titel}
@@ -749,10 +784,8 @@ export function InseratModal({
               </span>
               {absenderKontakt && <span>{absenderKontakt}</span>}
             </footer>
-          </div>,
-          document.body,
-        )
-      : null;
+          </div>
+  );
 
   return (
     <>
@@ -794,7 +827,16 @@ export function InseratModal({
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-6 pt-3">
+            <SegmentedControl ariaLabel="Anzeige bearbeiten oder prüfen" options={[
+              { value: "eingabe", label: "Anzeige vorbereiten" }, { value: "vorschau", label: "Exposé ansehen" }
+            ]} value={vorschau ? "vorschau" : "eingabe"} onChange={wert => {
+              setVorschau(wert === "vorschau");
+              if (scroll.current) scroll.current.scrollTop = 0;
+            }} />
+            {!loading && <span className="text-sm tabular-nums">{ausgewaehlteMedien.length} Dateien ausgewählt</span>}
+          </div>
+          <div ref={scroll} className="flex-1 overflow-y-auto p-6 space-y-5">
             {error && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
                 {error}
@@ -805,7 +847,7 @@ export function InseratModal({
               <div className="rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-3 text-xs text-[var(--text-primary)] space-y-1">
                 <div className="flex items-center gap-2 font-semibold text-[var(--accent-text)]">
                   <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>Inserat-Paket erfolgreich exportiert</span>
+                  <span>{istDemoModus ? "Browser-Demo · Export simuliert, keine Dateien erstellt" : "Inserat-Paket erfolgreich exportiert"}</span>
                 </div>
                 <div className="font-mono break-all text-[var(--text-secondary)]">
                   Ordner: {exportErgebnis.export_ordner}
@@ -816,7 +858,7 @@ export function InseratModal({
                     ? "Medium"
                     : "Medien"}{" "}
                   und <span className="font-mono">inseratstext.txt</span>{" "}
-                  gespeichert
+                  {istDemoModus ? "vorgesehen" : "gespeichert"}
                   {exportErgebnis.uebersprungene_medien > 0
                     ? ` (${exportErgebnis.uebersprungene_medien} interne/ungültige Dateien übersprungen)`
                     : ""}
@@ -825,6 +867,10 @@ export function InseratModal({
               </div>
             )}
 
+            {vorschau && !loading ? <>
+              <p className="text-sm">Druckvorschau · Zusätzliche PDF-Dateien liegen nur im Inserat-Paket.</p>
+              <div className="rounded-lg bg-white p-5">{expose}</div>
+            </> : <>
             {/* GEG-Check (§ 87 GEG) */}
             {gegPruefung.istVollstaendig ? (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
@@ -882,6 +928,38 @@ export function InseratModal({
               </div>
             ) : (
               <>
+                <section className="space-y-2 text-sm">
+                  <h4 className="section-heading">Vor dem Veröffentlichen prüfen</h4>
+                  <p className="text-[var(--text-secondary)]">Miete und Einzug können aus einem früheren Vertrag stammen. Änderungen hier gelten nur für diese Anzeige.</p>
+                  <details className="surface-panel p-3">
+                    <summary className="cursor-pointer font-semibold tabular-nums">
+                      {resolvedKondition ? formatCent(resolvedKondition.kaltmiete_cent + resolvedKondition.nk_vorauszahlung_cent) + " warm" : "Miete ergänzen"}
+                      {" · "}{resolvedBezugsfrei ? "Frei ab " + formatDatum(resolvedBezugsfrei) : "Einzug ergänzen"} · Bearbeiten
+                    </summary>
+                    <form className="mt-3 space-y-3" onSubmit={angebot}>
+                      <div className="grid gap-3 sm:grid-cols-3">
+                        <label>Kaltmiete (€)<input name="kalt" inputMode="decimal" className="input-field mt-1" defaultValue={resolvedKondition ? formatCentInput(resolvedKondition.kaltmiete_cent) : ""} /></label>
+                        <label>Nebenkosten (€)<input name="nk" inputMode="decimal" className="input-field mt-1" defaultValue={resolvedKondition ? formatCentInput(resolvedKondition.nk_vorauszahlung_cent) : ""} /></label>
+                        <label>Frei ab<input name="frei" type="date" className="input-field mt-1" defaultValue={resolvedBezugsfrei ?? ""} /></label>
+                      </div>
+                      {preisFehler && <p role="alert" className="text-rose-700 dark:text-rose-300">{preisFehler}</p>}
+                      <button disabled={kiBusy || exportBusy} className="btn-secondary">In den Anzeigentext übernehmen</button>
+                    </form>
+                  </details>
+                  <ul className="flex flex-wrap gap-x-5 gap-y-2 text-[var(--text-secondary)]" aria-label="Prüfliste">
+                    {(["foto","grundriss_inserat"] as const).map(k => {
+                      const anzahl = ausgewaehlteBilder.filter(m => m.kategorie === k).length;
+                      return <li className="flex items-center gap-1" key={k}>
+                        {anzahl > 0 && <Check className="size-4 text-[var(--accent-text)]" />}
+                        {anzahl || "Keine Auswahl"} · {k === "foto" ? "Fotos" : "Grundrisse"}
+                      </li>;
+                    })}
+                  </ul>
+                  {ausgewaehlteMedien.some(m => !istBildMime(m.mime_type)) &&
+                    <p className="text-amber-800 dark:text-amber-300">PDF-Anhänge werden vollständig kopiert. Bitte persönliche Angaben vor dem Teilen prüfen.</p>}
+                  {ausgewaehlteMedien.some(m => istBildMime(m.mime_type) && !thumbCache[m.id]) &&
+                    <p role="alert">Ein Bild konnte nicht geladen werden und fehlt im Exposé.</p>}
+                </section>
                 {/* Medienauswahl */}
                 <section className="space-y-2.5">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -984,14 +1062,16 @@ export function InseratModal({
                       />
                       <button
                         type="button"
-                        onClick={resetFaktenText}
+                        onClick={() => ersetzen(() => { setVorher(""); setInseratstext(fakten()); })}
                         disabled={kiBusy}
                         className="btn-ghost text-xs px-2.5 py-1"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                         Fakten neu laden
                       </button>
-                      {(hatApiSchluessel || istDemoModus) && (
+                      {vorher && <button className="btn-secondary" type="button" onClick={() => { setInseratstext(vorher); setVorher(""); }}>KI-Text zurücknehmen</button>}
+                      {!kiName && !istDemoModus && <span className="text-xs">Optional unter Einstellungen → KI verbinden</span>}
+                      {(kiName || istDemoModus) && (
                         <button
                           type="button"
                           onClick={() => void handleKiFormulieren()}
@@ -1001,22 +1081,23 @@ export function InseratModal({
                           <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                           {kiBusy
                             ? "Formuliert Text …"
-                            : "Mit KI ausformulieren"}
+                            : istDemoModus ? "KI-Text ausprobieren" : "Mit " + kiName + " formulieren"}
                         </button>
                       )}
                     </div>
                   </div>
-                  <textarea
+                  <textarea disabled={kiBusy || exportBusy}
                     id="inserat-text-area"
                     rows={10}
                     value={inseratstext}
-                    onChange={(e) => setInseratstext(e.target.value)}
+                    onChange={(e) => { setVorher(""); setInseratstext(e.target.value); }}
                     className="input-field font-sans leading-relaxed"
                     placeholder="Sachliche Eckdaten oder ausformulierter Inseratstext …"
                   />
                 </section>
               </>
             )}
+            </>}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-6 py-3.5 shrink-0">
@@ -1033,7 +1114,7 @@ export function InseratModal({
               <button
                 type="button"
                 onClick={handlePrintExpose}
-                disabled={loading || kiBusy || exportBusy}
+                disabled={loading || kiBusy || exportBusy || !inseratstext.trim()}
                 className="btn-secondary"
               >
                 <Printer className="h-4 w-4" />
@@ -1042,7 +1123,7 @@ export function InseratModal({
               <button
                 type="button"
                 onClick={() => void handleExportPaket()}
-                disabled={loading || kiBusy || exportBusy}
+                disabled={loading || kiBusy || exportBusy || !inseratstext.trim()}
                 className="btn-primary"
               >
                 <FolderDown className="h-4 w-4" />
@@ -1053,7 +1134,11 @@ export function InseratModal({
         </div>
       </div>
 
-      {exposePortal}
+      {createPortal(<div id="expose-print-root" className="hidden print:block">{expose}</div>, document.body)}
+      <ConfirmDialog open={!!ersatz} title="Anzeigentext ersetzen?"
+        message="Der Text wird aus den Eckdaten neu erstellt. Eigene Textänderungen gehen dabei verloren."
+        confirmLabel="Text ersetzen" destructive={false} onCancel={() => setErsatz(null)}
+        onConfirm={() => { ersatz?.(); setErsatz(null); }} />
     </>
   );
 }

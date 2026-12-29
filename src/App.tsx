@@ -85,8 +85,10 @@ function preloadAllLazyViews() {
   }
 }
 
-type Ziel = CommandPaletteAction | { kind: "bestand_waehlen" } | { kind: "vertrag_fuer_einheit"; einheitId: number };
+type Ziel = CommandPaletteAction | { kind: "bestand_waehlen" | "zip_sichern" }
+  | { kind: "akte" | "vertrag_fuer_einheit"; einheitId: number };
 const zielSeite = {
+  neue_einheit: "objekte", akte: "objekte", zip_sichern: "einstellungen",
   neue_buchung: "buchungen", open_buchung: "buchungen",
   beleg_erfassen: "belege_import", bank_csv_import: "belege_import", open_beleg: "belege_import",
   neuer_vertrag: "vertraege", vertrag_fuer_einheit: "vertraege", open_vertrag: "vertraege",
@@ -609,6 +611,11 @@ export function App() {
           <Suspense fallback={null}>
             {aktiveSeite === "dashboard" && (
               <DashboardView
+                beispiel={istBeispielBestandPfad(status.datenordner, einstellungen.bekannte_bestaende)}
+                onCreateEinheit={objektId => handleCommandAction({ kind: "neue_einheit", objektId })}
+                onCreateVertrag={einheitId => handleCommandAction({ kind: "vertrag_fuer_einheit", einheitId })}
+                onOpenAkte={einheitId => handleCommandAction({ kind: "akte", einheitId })}
+                onBackup={() => handleCommandAction({ kind: "zip_sichern" })}
                 onNavigate={navigate}
                 onNavigateAbschluss={(tab) => {
                   setAbschlussTab(tab);
@@ -624,6 +631,8 @@ export function App() {
             )}
             {aktiveSeite === "objekte" && (
               <LazyObjekteView
+                neueEinheit={ziel?.kind === "neue_einheit" ? ziel.objektId : undefined}
+                akte={ziel?.kind === "akte" ? ziel.einheitId : undefined}
                 fokus={ziel?.kind === "open_objekt" ? "objekt-" + ziel.objektId :
                   ziel?.kind === "open_einheit" ? "einheit-" + ziel.einheitId : null}
                 neuesObjekt={ziel?.kind === "neues_objekt"}
@@ -687,7 +696,7 @@ export function App() {
             {aktiveSeite === "einstellungen" && (
               <LazySettingsView
                 status={status}
-                auftrag={ziel?.kind === "datenbank_sichern" || ziel?.kind === "bestand_waehlen" ? ziel.kind : undefined}
+                auftrag={ziel?.kind === "datenbank_sichern" || ziel?.kind === "bestand_waehlen" || ziel?.kind === "zip_sichern" ? ziel.kind : undefined}
                 onHandled={erledigt}
                 onStatusUnknown={setLadefehler}
                 onStatusChanged={async (neu) => {

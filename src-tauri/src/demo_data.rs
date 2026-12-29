@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 use crate::medien::medium_hinzufuegen_db;
+use crate::grundriss_renderer::{entwurf_speichern_db, GrundrissEntwurfInput};
 use crate::mietkonto::{anteilig_cent, tage_im_monat};
 use crate::models::MediumHinzufuegenInput;
 
@@ -896,6 +897,28 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
         )?;
     }
 
+    // Auch frühe Demo-Bestände mit dem bekannten Musterplan dürfen die neue Ansicht ausprobieren.
+    let beispiel_ohne_entwurf: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM medien WHERE objekt_id=?1 AND einheit_id IS ?2
+          AND kategorie='grundriss_original' AND original_dateiname='grundriss_lindenstrasse_og.png')
+          AND NOT EXISTS(SELECT 1 FROM medien WHERE objekt_id=?1 AND einheit_id IS ?2
+          AND kategorie='grundriss_inserat')",
+        params![linden_id, linden_og], |r| r.get(0),
+    )?;
+    if beispiel_ohne_entwurf {
+        // Bearbeitbare, noch nicht zur Veröffentlichung freigegebene Skizze.
+        entwurf_speichern_db(conn, datenordner, GrundrissEntwurfInput {
+            objekt_id: linden_id,
+            einheit_id: linden_og,
+            titel: "OG links · Entwurf".into(),
+            png_base64: base64::engine::general_purpose::STANDARD.encode(
+                include_bytes!("../../src/lib/grundrissBeispiel.png")
+            ),
+            plan: serde_json::from_str(include_str!("../../src/lib/grundrissBeispiel.json"))?,
+            fuer_inserat: false,
+        })?;
+    }
+
     Ok(())
 }
 
@@ -934,7 +957,7 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
                 "Lindenstraße 14",
                 "80331",
                 "München",
-                "Dreifamilienhaus — EG eigengenutzt, OG und DG vermietet (Beispielbestand)",
+                "Dreifamilienhaus — EG eigengenutzt, OG und DG vermietet (Beispielbestand). Übung für die KI-Erfassung der Mietwohnungen in der Lindenstraße 14, 80331 München, Baujahr 1998, Gasheizung. OG links mit 65,50 m², drei Zimmern und Südbalkon. DG rechts mit zwei Zimmern, Fläche im Auszug nicht angegeben.",
                 format!("{:04}-05-31", jahr + 4),
             ],
         )?;
@@ -1969,6 +1992,49 @@ mod tests {
     }
 
     #[test]
+    fn grundriss_entwurf_bleibt_intern_und_im_zip_bearbeitbar() {
+        use crate::grundriss_renderer::entwurf_laden_db;
+        use crate::medien::{entwurfsdateien, medium_lesen, medium_loeschen_db};
+        let dir = tempdir().unwrap();
+        let ordner = dir.path();
+        let (mut conn, _) = datenbank_oeffnen_und_migrieren(ordner).unwrap();
+        beispielbestand_laden(&mut conn, ordner).unwrap();
+        let id = |kategorie: &str| conn.query_row(
+            "SELECT id FROM medien WHERE kategorie = ?", [kategorie], |r| r.get::<_, i64>(0),
+        ).unwrap();
+        let original = id("grundriss_original");
+        let entwurf = id("grundriss_inserat");
+        let medium = medium_lesen(&conn, entwurf).unwrap();
+        assert!(!medium.fuer_inserat);
+        assert_eq!(medium.einheit_id, medium_lesen(&conn, original).unwrap().einheit_id);
+        assert_eq!(entwurf_laden_db(&conn, ordner, original).unwrap(), None);
+        let vorschau = entwurf_laden_db(&conn, ordner, entwurf).unwrap().unwrap();
+        let png = ordner.join(&medium.datei_relativ);
+        let [plan, svg] = entwurfsdateien(&png);
+        assert_eq!(std::fs::read_to_string(&svg).unwrap(), vorschau.svg);
+        assert!(!vorschau.plan.massstab_bekannt);
+        let zip_pfad = ordner.join("backup.zip");
+        crate::commands_core::bestand_zip_exportieren_intern(&conn, ordner, &zip_pfad).unwrap();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(zip_pfad).unwrap()).unwrap();
+        for suffix in ["", ".enhed.json", ".enhed.svg"] {
+            assert!(zip.by_name(&format!("{}{suffix}", medium.datei_relativ)).unwrap().size() > 0);
+        }
+        let ziel = tempdir().unwrap();
+        zip.extract(ziel.path()).unwrap();
+        let (kopie, _) = datenbank_oeffnen_und_migrieren(ziel.path()).unwrap();
+        let pruefung = crate::commands_core::bestand_pruefen_intern(&kopie, ziel.path()).unwrap();
+        assert!(pruefung.alles_ok);
+        assert_eq!(entwurf_laden_db(&kopie, ziel.path(), entwurf).unwrap(), Some(vorschau));
+        assert_eq!(std::fs::read(ziel.path().join(&medium.datei_relativ)).unwrap(), std::fs::read(&png).unwrap());
+
+        std::fs::write(&plan, b"{}").unwrap();
+        assert!(entwurf_laden_db(&conn, ordner, entwurf).is_err());
+        medium_loeschen_db(&conn, ordner, entwurf).unwrap();
+        assert!(!png.exists() && !plan.exists() && !svg.exists());
+        assert!(ordner.join(medium_lesen(&conn, original).unwrap().datei_relativ).is_file());
+    }
+
+    #[test]
     fn beispielbestand_laedt_vollstaendig_und_blockiert_doppelt() {
         let dir = tempdir().unwrap();
         let (mut conn, _) = datenbank_oeffnen_und_migrieren(dir.path()).unwrap();
@@ -2021,13 +2087,13 @@ mod tests {
         assert_eq!(darl, 4);
         assert!(zaehl >= 8);
         assert_eq!(nk, 2);
-        assert_eq!(med, 2);
+        assert_eq!(med, 3);
 
         // Integritätsprüfung inkl. Medien-SHA-256 muss zu 100 % grün sein
         let pruefung = bestand_pruefen_intern(&conn, dir.path()).unwrap();
         assert!(pruefung.alles_ok);
-        assert_eq!(pruefung.medien_gesamt, 2);
-        assert_eq!(pruefung.medien_ok, 2);
+        assert_eq!(pruefung.medien_gesamt, 3);
+        assert_eq!(pruefung.medien_ok, 3);
 
         // Finanzierungs- und Dashboard-Auswertung inkl. auslaufender Zinsbindung <= 12 Monate
         let heute = Local::now().date_naive();
@@ -2142,8 +2208,8 @@ mod tests {
             .with_conn(|conn| {
                 let pruefung = bestand_pruefen_intern(conn, &beispiel_dir)?;
                 assert!(pruefung.alles_ok);
-                assert_eq!(pruefung.medien_gesamt, 2);
-                assert_eq!(pruefung.medien_ok, 2);
+                assert_eq!(pruefung.medien_gesamt, 3);
+                assert_eq!(pruefung.medien_ok, 3);
 
                 let av = anlage_v_berechnen_db(conn, jahr, None)?;
                 assert!(av
@@ -2170,7 +2236,7 @@ mod tests {
         assert_eq!(darl_1, 4);
         assert!(zaehl_1 >= 4);
         assert_eq!(nk_1, 2);
-        assert_eq!(med_1, 2);
+        assert_eq!(med_1, 3);
         assert_eq!(vj_1, 5); // 1x Versicherung + 4x Grundsteuer im Vorjahr
 
         // Zweites Öffnen muss vollständig idempotent bleiben

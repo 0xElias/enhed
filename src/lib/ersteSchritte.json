@@ -1,0 +1,82 @@
+[
+  [
+    0,
+    "Eigene Daten oder Beispiel?",
+    "Für Ihre echten Unterlagen wählen Sie „Mit eigenem Bestand starten“. Haben Sie schon einen eigenen Bestand geöffnet, gehen Sie direkt zur Übersicht."
+  ],
+  [
+    11.0,
+    "Im richtigen Bestand arbeiten",
+    "Steht oben „Beispielbestand“? Dann wechseln Sie zuerst in den eigenen Bestand. So bleiben Ihre Daten und die Beispiele getrennt."
+  ],
+  [
+    21.7,
+    "Das Startdatum wählen",
+    "Beim Einrichten wählen Sie, ab wann Sie die Mieten erfassen möchten. Die künstliche Intelligenz können Sie überspringen. Klicken Sie auf „Enhed starten“."
+  ],
+  [
+    33.5,
+    "Zuerst das Haus",
+    "Auf der Übersicht finden Sie Ihre nächsten Schritte. Wählen Sie „Erstes Objekt anlegen“. Ein Objekt ist zum Beispiel ein Haus mit mehreren Wohnungen."
+  ],
+  [
+    44.9,
+    "Das Haus speichern",
+    "Geben Sie dem Haus einen Namen, zum Beispiel die Straße mit Hausnummer. Füllen Sie die Felder mit Stern aus. Dann klicken Sie auf „Speichern“."
+  ],
+  [
+    56.2,
+    "Die erste Wohnung",
+    "Gehen Sie links zurück zur Übersicht. Klicken Sie beim Haus auf „Einheit anlegen“. Mit Einheit ist hier die einzelne Wohnung gemeint."
+  ],
+  [
+    66.8,
+    "Die Wohnung speichern",
+    "Tragen Sie die Lage und die Wohnfläche ein. Bei einer Mietwohnung wählen Sie „Mieteinheit“. Speichern Sie. Bis der Vertrag eingetragen ist, kann dort Leerstand stehen."
+  ],
+  [
+    80.4,
+    "Den Mietvertrag eintragen",
+    "Zurück auf der Übersicht wählen Sie bei einer vermieteten Wohnung „Mietvertrag eintragen“. Ist die Wohnung tatsächlich frei, überspringen Sie diesen Schritt."
+  ],
+  [
+    91.5,
+    "Papier, Datei oder Diktat",
+    "Sie können alles von Hand eingeben. Mit einem verbundenen KI Zugang wählen Sie eine Datei aus oder diktieren in das Textfeld. Klicken Sie auf „Vorschlag erstellen“. Prüfen Sie vor dem Senden, welche Daten Sie weitergeben."
+  ],
+  [
+    108.4,
+    "Den Vertrag prüfen",
+    "Übernehmen Sie den Vorschlag ins Formular. Vergleichen Sie Namen, Daten und Beträge mit dem Original. Gehen Sie mit „Weiter“ durch die Schritte. Zum Schluss wählen Sie „Vertrag speichern“."
+  ],
+  [
+    123.0,
+    "Den Grundriss ablegen",
+    "Grundrisse sind freiwillig. Öffnen Sie in der Übersicht die Liste der Grundrisse. Wählen Sie bei der passenden Wohnung „Akte öffnen“. Fügen Sie dort den alten Plan als Grundriss hinzu."
+  ],
+  [
+    136.9,
+    "Eine Rechnung einlesen",
+    "Für Rechnungen gehen Sie links zu „Belege und Import“. Wählen Sie unter „Belege“ die Datei aus. Prüfen Sie die Angaben und die Zuordnung, bevor Sie speichern."
+  ],
+  [
+    149.3,
+    "Zum Schluss sichern",
+    "Wenn Sie für heute fertig sind, wählen Sie in der Übersicht „Komplett-Backup als ZIP“. Speichern Sie die Sicherung an einem zweiten Ort, zum Beispiel auf einem eigenen USB-Stick."
+  ],
+  [
+    162.3,
+    "In Ruhe weitermachen",
+    "Für die nächste Wohnung im selben Haus wählen Sie unter „Objekte und Einheiten“, „Verwalten“, beim Haus „Plus Einheit“. Sie können jederzeit zur Übersicht zurückkehren und hier weiterlernen."
+  ],
+  [
+    176.2,
+    "Ein Haus mit Wohnungen erfassen",
+    "Auch beim Haus können Sie eine Unterlage mit mehreren Wohnungen auswählen. Übernehmen Sie das Haus mit den erkannten Einheiten. Prüfen und speichern Sie jede Wohnung einzeln. Fehlende Angaben ergänzen Sie selbst."
+  ],
+  [
+    192.4,
+    "Mit der Stimme arbeiten",
+    "Klicken Sie in ein Textfeld und drücken Sie die Windows-Taste und H. Microsoft erkennt Ihre Sprache online. In der Suche können Sie zum Beispiel „Einheit anlegen“ sagen. Prüfen Sie das Haus und bestätigen Sie mit Enter."
+  ]
+]

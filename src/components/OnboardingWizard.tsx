@@ -1,3 +1,5 @@
+import { KiAuswahl, konfiguration } from "./KiAuswahl";
+import { ErsteSchritte } from "./ErsteSchritte";
 import { useRef, useState } from "react";
 import { ArrowRight, FolderOpen } from "lucide-react";
 import type { DatenordnerStatus, Einstellungen } from "../types/domain";
@@ -83,15 +85,17 @@ export function OnboardingWizard({
       const { status, einstellungen } = start;
       const form = new FormData(event.currentTarget);
       const feld = (name: string) => String(form.get(name) ?? "").trim();
-      if (mitKi && feld("schluessel")) await ki_api_schluessel_speichern(feld("schluessel"));
+      const ki_konfiguration = mitKi ? konfiguration(form, einstellungen) : einstellungen.ki_konfiguration;
       const gespeichert = await einstellungen_speichern({
         ...einstellungen,
         datenordner: status.datenordner,
         stichtag_standard: stichtag,
-        ki_konfiguration: mitKi
-          ? { base_url: feld("endpunkt"), modell: feld("modell") }
-          : einstellungen.ki_konfiguration,
+        ki_konfiguration,
       });
+      if (mitKi && ki_konfiguration.anbieter === "api" && feld("schluessel")) {
+        await ki_api_schluessel_speichern(feld("schluessel"));
+        gespeichert.hat_api_schluessel = true;
+      }
       onComplete(status, gespeichert);
     } catch (err) {
       setFehler(err instanceof Error ? err.message : "Die Einstellungen konnten nicht gespeichert werden.");
@@ -119,6 +123,7 @@ export function OnboardingWizard({
           </div>
         </div>
 
+        <div className="mt-4"><ErsteSchritte /></div>
         {fehler && (
           <div role="alert" className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
             {fehler}
@@ -213,28 +218,10 @@ export function OnboardingWizard({
             <div className="space-y-3 border-y border-[var(--border-hairline)] py-4 text-sm">
               <button type="button" className="font-semibold text-[var(--accent-text)] hover:underline"
                 aria-expanded={mitKi} onClick={() => setMitKi(!mitKi)}>
-                {mitKi ? "Ohne Änderungen an der KI fortfahren" : "Belege mit KI auslesen (optional)"}
+                {mitKi ? "Ohne Änderungen an der KI fortfahren" : "KI verbinden (optional)"}
               </button>
               {mitKi ? (
-                <>
-                  <p>{isTauriRuntime()
-                    ? "Beim Auslesen sendet Enhed das Dokument an den eingestellten Anbieter. Den Schlüssel speichert Enhed im Windows-Schlüsselbund."
-                    : "Die Browser-Demo simuliert das Auslesen. Bitte keinen echten Schlüssel eingeben."}</p>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label>API-Endpunkt (OpenAI-kompatibel)
-                      <input className="input-field" type="url" required name="endpunkt"
-                        defaultValue={start.einstellungen.ki_konfiguration.base_url || "https://api.openai.com/v1"} />
-                    </label>
-                    <label>Modell
-                      <input className="input-field" required name="modell"
-                        defaultValue={start.einstellungen.ki_konfiguration.modell || "gpt-4o-mini"} />
-                    </label>
-                  </div>
-                  <label className="block">API-Schlüssel
-                    <input className="input-field" type="password" autoComplete="off" name="schluessel"
-                      placeholder={start.einstellungen.hat_api_schluessel ? "Bereits gespeichert" : "Optional"} />
-                  </label>
-                </>
+                <KiAuswahl einstellungen={start.einstellungen} />
               ) : <p className="text-[var(--text-secondary)]">Sie können Belege von Hand erfassen und die KI später in den Einstellungen einrichten.</p>}
             </div>
             <p className="text-xs text-[var(--text-secondary)]">

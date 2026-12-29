@@ -1,3 +1,5 @@
+import type { Vorschlag } from "../lib/tauri";
+import { KiFormular } from "./KiFormular";
 import { useFocusTarget } from "../hooks/useFocusTarget";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -68,6 +70,8 @@ import { ListCardHeader } from "./ui/ListCardHeader";
 export interface ObjekteViewProps {
   fokus?: string | null;
   neuesObjekt?: boolean;
+  neueEinheit?: number;
+  akte?: number;
   onHandled?: () => void;
   onOpenVertrag?: (vertragId: number) => void;
   onCreateVertragForEinheit?: (einheitId: number) => void;
@@ -757,12 +761,13 @@ function BelegungsZeitstrahl({
 }
 
 export function ObjekteView({
-  fokus = null, neuesObjekt, onHandled,
+  fokus = null, neuesObjekt, neueEinheit, akte, onHandled,
   onOpenVertrag,
   onCreateVertragForEinheit,
 }: ObjekteViewProps = {}) {
   const [activeTab, setActiveTab] = useState<ObjekteTab>("belegung");
   const [objekte, setObjekte] = useState<Objekt[]>([]);
+  const [gespeichert, setGespeichert] = useState("");
   const [einheiten, setEinheiten] = useState<Einheit[]>([]);
   const [vertraege, setVertraege] = useState<Vertrag[]>([]);
   const [konditionenByVertrag, setKonditionenByVertrag] = useState<
@@ -813,6 +818,8 @@ export function ObjekteView({
   const [objEnergieGueltigBis, setObjEnergieGueltigBis] = useState("");
 
   // Einheit-Formular Modal
+  const [zumHaus, setZumHaus] = useState<Vorschlag[]>([]);
+  const [weitere, setWeitere] = useState<Vorschlag[]>([]);
   const [einheitModalOpen, setEinheitModalOpen] = useState(false);
   const [editingEinheit, setEditingEinheit] = useState<Einheit | null>(null);
   const [einhObjektId, setEinhObjektId] = useState<number>(0);
@@ -915,6 +922,16 @@ export function ObjekteView({
     }
   }, [fokus, neuesObjekt, onHandled]);
   useFocusTarget(hasLoaded ? fokus : null, onHandled);
+  useEffect(() => {
+    if (!hasLoaded || (neueEinheit == null && akte == null)) return;
+    setActiveTab("verwalten");
+    const einheit = einheiten.find(e => e.id === akte);
+    const objekt = objekte.find(o => o.id === (neueEinheit ?? einheit?.objekt_id));
+    if (objekt && neueEinheit != null) openNewEinheit(objekt.id);
+    else if (objekt && einheit) setAkteTarget({ objekt, einheit });
+    else setError("Der Eintrag ist nicht mehr vorhanden. Bitte öffnen Sie die Übersicht erneut.");
+    onHandled?.();
+  }, [hasLoaded, neueEinheit, akte, objekte, einheiten, onHandled]);
 
   function handlePresetChange(nextPreset: ZeitstrahlPreset) {
     setPreset(nextPreset);
@@ -933,6 +950,9 @@ export function ObjekteView({
   }
 
   function openNewObjekt() {
+    setZumHaus([]);
+    setError(null);
+    setGespeichert("");
     setEditingObjekt(null);
     setObjForm({
       bezeichnung: "",
@@ -950,6 +970,9 @@ export function ObjekteView({
   }
 
   function openEditObjekt(obj: Objekt) {
+    setZumHaus([]);
+    setError(null);
+    setGespeichert("");
     setEditingObjekt(obj);
     setObjForm({
       bezeichnung: obj.bezeichnung,
@@ -998,7 +1021,7 @@ export function ObjekteView({
 
     setSavingObjekt(true);
     try {
-      await objekt_speichern(editingObjekt?.id ?? null, {
+      const haus = await objekt_speichern(editingObjekt?.id ?? null, {
         ...objForm,
         bezeichnung: objForm.bezeichnung.trim(),
         strasse: objForm.strasse.trim(),
@@ -1012,6 +1035,12 @@ export function ObjekteView({
         energie_gueltig_bis: objEnergieGueltigBis.trim() || null,
       });
       setObjektModalOpen(false);
+      setGespeichert(objForm.bezeichnung.trim());
+      if (!editingObjekt && zumHaus.length) {
+        openNewEinheit(haus.id);
+        einheitAusfuellen(zumHaus[0], zumHaus.slice(1));
+        setZumHaus([]);
+      }
       await loadAll();
     } catch (err) {
       setError(
@@ -1028,7 +1057,22 @@ export function ObjekteView({
     setPendingDelete({ kind: "objekt", objekt: obj });
   }
 
+  function einheitAusfuellen(v: Vorschlag, rest: Vorschlag[]) {
+    setWeitere(rest);
+    if (v.bezeichnung) setEinhBezeichnung(v.bezeichnung);
+    if (v.wohnflaeche) setEinhFlaecheText(v.wohnflaeche);
+    if (v.zimmer) setEinhZimmerText(v.zimmer);
+    if (v.etage) setEinhEtage(v.etage);
+    if (v.balkon) setEinhBalkon(v.balkon);
+    if (v.stellplatz) setEinhStellplatz(v.stellplatz);
+    if (v.ausstattung) setEinhAusstattung(v.ausstattung);
+    if (v.nutzung && (!editingEinheit || !einheitModalOpen)) setEinhNutzung(v.nutzung === "eigengenutzt" ? "eigengenutzt" : "leerstand");
+  }
+
   function openNewEinheit(objektId: number) {
+    setWeitere([]);
+    setError(null);
+    setGespeichert("");
     setEditingEinheit(null);
     setEinhObjektId(objektId);
     setEinhBezeichnung("");
@@ -1043,6 +1087,9 @@ export function ObjekteView({
   }
 
   function openEditEinheit(einheit: Einheit) {
+    setWeitere([]);
+    setError(null);
+    setGespeichert("");
     setEditingEinheit(einheit);
     setEinhObjektId(einheit.objekt_id);
     setEinhBezeichnung(einheit.bezeichnung);
@@ -1102,7 +1149,11 @@ export function ObjekteView({
     setSavingEinheit(true);
     try {
       await einheit_speichern(editingEinheit?.id ?? null, input);
-      setEinheitModalOpen(false);
+      setGespeichert(input.bezeichnung);
+      if (weitere.length) {
+        openNewEinheit(einhObjektId);
+        einheitAusfuellen(weitere[0], weitere.slice(1));
+      } else setEinheitModalOpen(false);
       await loadAll();
     } catch (err) {
       setError(
@@ -1218,8 +1269,8 @@ export function ObjekteView({
             Objekte &amp; Einheiten
           </h1>
           <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Belegungsübersicht nach Mietverträgen sowie Verwaltung von Objekten,
-            Einheiten und Personenzahlen.
+            {gespeichert ? <span role="status">„{gespeichert}“ gespeichert. Unter „Übersicht“ sehen Sie die nächsten Schritte.</span>
+              : "Hier verwalten Sie Häuser und Wohnungen und sehen, welche Einheiten vermietet sind."}
           </p>
         </div>
         {hasLoaded && activeTab === "verwalten" && objekte.length > 0 && (
@@ -1328,7 +1379,7 @@ export function ObjekteView({
         </div>
       )}
 
-      {error && (
+      {error && !objektModalOpen && !einheitModalOpen && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/70 dark:bg-rose-950/50 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
           {error}
         </div>
@@ -1814,6 +1865,18 @@ export function ObjekteView({
               onSubmit={(e) => void saveObjekt(e)}
               className="p-5 space-y-4 overflow-y-auto"
             >
+              <KiFormular art="objekt" serie={!editingObjekt} uebernehmen={(v, einheiten) => {
+                setZumHaus(einheiten);
+                setObjForm(f => ({ ...f, bezeichnung: v.bezeichnung ?? f.bezeichnung,
+                  strasse: v.strasse ?? f.strasse, plz: v.plz ?? f.plz, ort: v.ort ?? f.ort,
+                  notizen: v.notizen ?? f.notizen }));
+                if (v.baujahr) setObjBaujahrText(v.baujahr);
+                if (v.heizungsart) setObjHeizungsart(v.heizungsart);
+                const typ = v.energieausweis_typ;
+                if (typ === "bedarf" || typ === "verbrauch" || typ === "befreit") setObjEnergieTyp(typ);
+                if (v.energiekennwert) setObjEnergieKennwertText(v.energiekennwert);
+                if (v.gueltig_bis) setObjEnergieGueltigBis(v.gueltig_bis);
+              }} />
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Bezeichnung *
@@ -1965,6 +2028,7 @@ export function ObjekteView({
                   placeholder="Hinweise zum Gebäude …"
                 />
               </div>
+              {error && <p role="alert" className="text-sm font-semibold text-rose-700 dark:text-rose-300">{error}</p>}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -1979,7 +2043,7 @@ export function ObjekteView({
                   disabled={savingObjekt}
                   className="btn-primary"
                 >
-                  {savingObjekt ? "Speichert …" : "Speichern"}
+                  {savingObjekt ? "Speichert …" : zumHaus.length ? "Haus speichern und weiter" : "Speichern"}
                 </button>
               </div>
             </form>
@@ -2020,9 +2084,18 @@ export function ObjekteView({
               </button>
             </div>
             <form
+              key={weitere.length}
               onSubmit={(e) => void saveEinheit(e)}
               className="p-5 space-y-4 overflow-y-auto"
             >
+              <p className="text-sm font-semibold">Haus · {objekte.find(o => o.id === einhObjektId)?.bezeichnung}</p>
+              {weitere.length > 0 ? <div className="space-y-2 text-sm">
+                <p>Nach dieser Einheit folgen noch {weitere.length}. Bitte die Zuordnung zum Haus prüfen.</p>
+                <button type="button" className="btn-secondary" disabled={savingEinheit} onClick={() => {
+                  openNewEinheit(einhObjektId);
+                  einheitAusfuellen(weitere[0], weitere.slice(1));
+                }}>Diese Einheit überspringen</button>
+              </div> : <KiFormular art="einheit" serie={!editingEinheit} uebernehmen={einheitAusfuellen} />}
               <div>
                 <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                   Bezeichnung *
@@ -2150,6 +2223,7 @@ export function ObjekteView({
                 </div>
               </div>
 
+              {error && <p role="alert" className="text-sm font-semibold text-rose-700 dark:text-rose-300">{error}</p>}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -2157,14 +2231,14 @@ export function ObjekteView({
                   onClick={() => setEinheitModalOpen(false)}
                   className="btn-secondary"
                 >
-                  Abbrechen
+                  {weitere.length ? "Verbleibende Vorschläge verwerfen" : "Abbrechen"}
                 </button>
                 <button
                   type="submit"
                   disabled={savingEinheit}
                   className="btn-primary"
                 >
-                  {savingEinheit ? "Speichert …" : "Speichern"}
+                  {savingEinheit ? "Speichert …" : weitere.length ? "Speichern und weiter" : "Speichern"}
                 </button>
               </div>
             </form>

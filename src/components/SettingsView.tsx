@@ -1,3 +1,4 @@
+import { KiAuswahl, konfiguration } from "./KiAuswahl";
 import { useEffect, useRef, useState } from "react";
 import {
   Archive,
@@ -9,7 +10,6 @@ import {
   FileText,
   FolderOpen,
   Info,
-  KeyRound,
   Landmark,
   Plus,
   RefreshCw,
@@ -88,7 +88,7 @@ import { ActionDropdown, SegmentedControl, ToggleSwitch } from "./ui/ActionContr
 import { useAsyncState } from "../hooks/useAsyncState";
 
 interface SettingsViewProps {
-  auftrag?: "datenbank_sichern" | "bestand_waehlen";
+  auftrag?: "datenbank_sichern" | "bestand_waehlen" | "zip_sichern";
   onHandled?: () => void;
   status: DatenordnerStatus;
   onStatusChanged: (newStatus: DatenordnerStatus) => Promise<void>;
@@ -110,7 +110,7 @@ const KATEGORIEN: Array<{
 }> = [
   { id: "allgemein", label: "Allgemein", icon: SlidersHorizontal },
   { id: "vermieter", label: "Vermieter & Bank", icon: UserCheck },
-  { id: "ki", label: "KI & Belege", icon: Sparkles },
+  { id: "ki", label: "KI verbinden", icon: Sparkles },
   { id: "csv", label: "Bank-Importprofile", icon: Landmark },
   { id: "datensicherung", label: "Konto & Datensicherung", icon: Building2 },
   { id: "updates", label: "Updates & Info", icon: Info },
@@ -162,7 +162,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
   >(() => loadAllProfilScopes());
   const [ordnerInput, setOrdnerInput] = useState("");
   const [ruecklageSatzInput, setRuecklageSatzInput] = useState("10,00");
-  const [apiSchluesselInput, setApiSchluesselInput] = useState("");
+
   const [speichert, setSpeichert] = useState(false);
   const [sicherungErgebnis, setSicherungErgebnis] =
     useState<SicherungErgebnis | null>(null);
@@ -207,6 +207,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
     setAktiveKategorie("datensicherung");
     onHandled?.();
     if (auftrag === "datenbank_sichern") void handleSicherung();
+    else if (auftrag === "zip_sichern") void handleZipBackupExport();
     else requestAnimationFrame(() => document.getElementById("bestand-auswahl")?.focus());
   }, [auftrag, hasLoaded, speichert, onHandled]);
 
@@ -381,48 +382,30 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
     }
   }
 
-  async function handleEinstellungenSpeichern(e: React.FormEvent) {
+  async function handleEinstellungenSpeichern(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!einstellungen) return;
+    if (!einstellungen || speichert) return;
+    const formular = e.currentTarget;
+    const form = new FormData(formular);
     setSpeichert(true);
     setSectionError(null);
     try {
-      const saved = await einstellungen_speichern(einstellungen);
+      const ki_konfiguration = konfiguration(form, einstellungen);
+      const key = String(form.get("schluessel") ?? "").trim();
+      const saved = await einstellungen_speichern({
+        ...einstellungen, ki_konfiguration, stichtag_standard: String(form.get("stichtag")),
+      });
+      if (key && ki_konfiguration.anbieter === "api") {
+        await ki_api_schluessel_speichern(key);
+        saved.hat_api_schluessel = true;
+        const feld = formular.elements.namedItem("schluessel");
+        if (feld instanceof HTMLInputElement) feld.value = "";
+      }
       setEinstellungen(saved);
-      markSaved("ki", "Konfiguration gespeichert");
+      markSaved("ki", "Auswahl gespeichert");
     } catch (err) {
-      setSectionError({
-        section: "ki",
-        text:
-          err instanceof Error
-            ? err.message
-            : "Speichern der Einstellungen fehlgeschlagen.",
-      });
-    } finally {
-      setSpeichert(false);
-    }
-  }
-
-  async function handleKeySpeichern() {
-    if (!apiSchluesselInput.trim()) return;
-    setSpeichert(true);
-    setSectionError(null);
-    try {
-      await ki_api_schluessel_speichern(apiSchluesselInput.trim());
-      setApiSchluesselInput("");
-      await laden();
-      markSaved("ki_key", "Im Schlüsselbund gesichert");
-    } catch (err) {
-      setSectionError({
-        section: "ki",
-        text:
-          err instanceof Error
-            ? err.message
-            : "API-Schlüssel konnte nicht im Schlüsselbund gespeichert werden.",
-      });
-    } finally {
-      setSpeichert(false);
-    }
+      setSectionError({ section: "ki", text: err instanceof Error ? err.message : String(err) });
+    } finally { setSpeichert(false); }
   }
 
   async function handleKeyLoeschen() {
@@ -1070,168 +1053,25 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
           )}
 
           {aktiveKategorie === "ki" && (
-            <form
-              onSubmit={handleEinstellungenSpeichern}
-              className="space-y-6"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem]">
-                <div>
-                  <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                    KI &amp; Belege
-                  </h2>
-                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    OpenAI-kompatibler Endpunkt für optionale Beleg- und
-                    Mietvertrags-Vorausfüllung.
-                  </p>
-                </div>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                    einstellungen.hat_api_schluessel
-                      ? "border-[var(--border-hairline)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                      : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {einstellungen.hat_api_schluessel
-                    ? "Schlüssel im Schlüsselbund"
-                    : "Kein API-Schlüssel"}
-                </span>
-              </div>
-
-              <div className="grid gap-4 @min-[28rem]:grid-cols-2">
-                <div className="@min-[28rem]:col-span-2">
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                    API-Endpunkt (Base URL)
-                  </label>
-                  <input
-                    type="url"
-                    value={einstellungen.ki_konfiguration.base_url}
-                    onChange={(e) =>
-                      setEinstellungen({
-                        ...einstellungen,
-                        ki_konfiguration: {
-                          ...einstellungen.ki_konfiguration,
-                          base_url: e.target.value,
-                        },
-                      })
-                    }
-                    className="input-field"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                    Modell
-                  </label>
-                  <input
-                    type="text"
-                    value={einstellungen.ki_konfiguration.modell}
-                    onChange={(e) =>
-                      setEinstellungen({
-                        ...einstellungen,
-                        ki_konfiguration: {
-                          ...einstellungen.ki_konfiguration,
-                          modell: e.target.value,
-                        },
-                      })
-                    }
-                    className="input-field"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                    Standard-Stichtag
-                  </label>
-                  <input
-                    type="date"
-                    value={einstellungen.stichtag_standard}
-                    onChange={(e) =>
-                      setEinstellungen({
-                        ...einstellungen,
-                        stichtag_standard: e.target.value,
-                      })
-                    }
-                    className="input-field tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={speichert}
-                  className={`btn-secondary transition-colors ${
-                    savedBadge.ki
-                      ? "border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                      : ""
-                  }`}
-                >
-                  {savedBadge.ki ? (
-                    <>
-                      <Check className="h-4 w-4 animate-save-pop" />
-                      <span>{savedBadge.ki}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Save className="h-4 w-4" />
-                      <span>Konfiguration speichern</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {sectionError?.section === "ki" && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
-                  {sectionError.text}
-                </div>
-              )}
-
-              <div className="border-t border-[var(--border-hairline)] pt-5 space-y-2.5">
-                <label className="block text-sm font-medium text-[var(--text-primary)]">
-                  API-Schlüssel im Windows-Schlüsselbund hinterlegen / ersetzen
-                </label>
-                <p className="text-xs text-[var(--text-secondary)]">
-                  Wird niemals im Klartext angezeigt und nie in JSON oder SQLite
-                  abgelegt.
+            <form onSubmit={handleEinstellungenSpeichern} className="space-y-5">
+              <div className="border-b border-[var(--border-hairline)] pb-3">
+                <h2 className="text-lg font-semibold">KI verbinden</h2>
+                <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                  Für Grundrisse, Anzeigen, Belege und Mietverträge. Sie geben jede Übermittlung einzeln frei.
                 </p>
-                <div className="flex flex-col gap-2 @min-[32rem]:flex-row">
-                  <input
-                    type="password"
-                    value={apiSchluesselInput}
-                    onChange={(e) => setApiSchluesselInput(e.target.value)}
-                    placeholder="Neuen API-Schlüssel eingeben…"
-                    className="input-field"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleKeySpeichern}
-                    disabled={speichert || !apiSchluesselInput.trim()}
-                    className="btn-primary shrink-0 text-xs"
-                  >
-                    {savedBadge.ki_key ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 animate-save-pop" />
-                        <span>{savedBadge.ki_key}</span>
-                      </>
-                    ) : (
-                      <>
-                        <KeyRound className="h-3.5 w-3.5" />
-                        <span>Im Schlüsselbund speichern</span>
-                      </>
-                    )}
-                  </button>
-                  {einstellungen.hat_api_schluessel && (
-                    <button
-                      type="button"
-                      onClick={() => setPendingDelete({ kind: "api-key" })}
-                      disabled={speichert}
-                      className="btn-destructive-outline shrink-0 text-xs"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Entfernen
-                    </button>
-                  )}
-                </div>
               </div>
+              <fieldset disabled={speichert} className="min-w-0 space-y-5">
+                <KiAuswahl einstellungen={einstellungen} entfernen={() => setPendingDelete({ kind: "api-key" })} />
+                <div className="flex flex-wrap items-center gap-3">
+                  <button type="submit" className="btn-primary">Auswahl speichern</button>
+                  <span role="status" className="text-sm text-[var(--accent-text)]">{savedBadge.ki || savedBadge.ki_key}</span>
+                </div>
+                {sectionError?.section === "ki" && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">{sectionError.text}</p>}
+                <label className="block border-t border-[var(--border-hairline)] pt-4 text-sm">
+                  Standard-Stichtag für neue Mietkonten
+                  <input type="date" name="stichtag" required className="input-field mt-1 block max-w-56" defaultValue={einstellungen.stichtag_standard} />
+                </label>
+              </fieldset>
             </form>
           )}
 

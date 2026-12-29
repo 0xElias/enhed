@@ -326,7 +326,11 @@ export interface GiroCodeErgebnis {
   verwendungszweck: string;
 }
 
+export type KiAnbieter = "aus" | "codex" | "agy" | "claude" | "manuell" | "api";
+
 export interface KiKonfiguration {
+  abo_modelle?: Partial<Record<KiAnbieter, string>>;
+  anbieter?: KiAnbieter;
   base_url: string;
   modell: string;
 }
@@ -1190,7 +1194,11 @@ export interface GrundrissSymbol {
   rotation_grad: 0 | 90 | 180 | 270;
 }
 
+export type GrundrissStil = "klassisch" | "modern" | "moebliert";
+
 export interface GrundrissPlan {
+  stil?: GrundrissStil;
+  massstab_bekannt?: boolean;
   titel: string;
   untertitel?: string | null;
   gesamtflaeche_hundertstel_qm?: number | null;
@@ -1220,4 +1228,9 @@ export interface GrundrissInseratSpeichernInput {
   einheit_id?: number | null;
   titel: string;
   png_base64: string;
+}
+
+export interface GrundrissEntwurfInput extends GrundrissInseratSpeichernInput {
+  plan: GrundrissPlan;
+  fuer_inserat?: boolean;
 }
