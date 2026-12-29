@@ -873,7 +873,7 @@ export function BelegSplitPruefung({
                         <option value="ausgabe">Ausgabe</option>
                         <option value="gutschrift">Gutschrift</option>
                         <option value="nk_abrechnung_vorjahr">
-                          NK-Abrechnung Vorjahr
+                          Nebenkostenabrechnung Vorjahr
                         </option>
                       </select>
                     </div>

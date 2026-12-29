@@ -571,7 +571,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 min-h-[2.25rem]">
           <h2 className="section-heading">
-            1. Bank-CSV einlesen
+            1. Kontoauszug einlesen
           </h2>
 
           {einstellungen && einstellungen.csv_profile.length > 0 && (
@@ -686,7 +686,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                 <div className="text-sm font-medium text-[var(--text-primary)]">
                   {csvDateiName
                     ? `Gewählte Datei: ${csvDateiName}`
-                    : "Bank-CSV-Datei wählen (UTF-8 oder Windows-1252)"}
+                    : "Kontoauszug als CSV-Datei wählen"}
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
                   {vorschau ? "Prüfen Sie Datum und Betrag in der Vorschau, bevor Sie importieren." : "Zuerst sehen Sie eine Vorschau. Erst beim Import werden Umsätze gespeichert."}
@@ -1236,7 +1236,7 @@ export function BankImportView({ embedded = false }: BankImportViewProps = {}) {
                             <option value="miete_ist">Miete Ist</option>
                             <option value="kaution">Kaution</option>
                             <option value="nk_abrechnung_vorjahr">
-                              NK-Abrechnung Vorjahr
+                              Nebenkostenabrechnung Vorjahr
                             </option>
                             <option value="ausgabe">Ausgabe</option>
                             <option value="gutschrift">Gutschrift</option>

@@ -130,7 +130,7 @@ const SCHNELLAKTIONEN: ReadonlyArray<{
   },
   {
     id: "act-bank-csv",
-    titel: "Bank-CSV importieren",
+    titel: "Kontoauszug einlesen (CSV)",
     untertitel: "Kontoauszug einlesen und Mieten/Rechnungen abgleichen",
     keywords: "bank csv kontoauszug import abgleich umsaetze",
     action: { kind: "bank_csv_import" },
@@ -138,7 +138,7 @@ const SCHNELLAKTIONEN: ReadonlyArray<{
   {
     id: "act-neuer-vertrag",
     titel: "Neuer Mietvertrag",
-    untertitel: "Mietverhältnis, Stichtag und Kaution anlegen",
+    untertitel: "Mietbeginn, Miete und Kaution eintragen",
     keywords: "vertrag mietvertrag mieter neu anlegen",
     action: { kind: "neuer_vertrag" },
   },
@@ -165,7 +165,7 @@ const SCHNELLAKTIONEN: ReadonlyArray<{
   },
   {
     id: "act-nk-abrechnung",
-    titel: "NK-Abrechnung",
+    titel: "Nebenkostenabrechnung",
     untertitel: "Betriebskostenabrechnung (BetrKV) berechnen & drucken",
     keywords: "nk nebenkosten betriebskosten abrechnung betrkv umlage",
     action: { kind: "nk_abrechnung" },

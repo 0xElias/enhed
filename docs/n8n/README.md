@@ -1,6 +1,6 @@
 # KI-Zugang auf dem eigenen Windows-PC einrichten
 
-Für den normalen Einstieg genügt Enhed. In den Einstellungen unter **KI verbinden** wählen Sie einen Anbieter. Enhed kann das benötigte Programm über den Windows-Paketmanager installieren und den Anmeldedialog öffnen. Die persönliche Anmeldung und gegebenenfalls die Windows-Bestätigung bleiben bei Ihnen.
+Für den normalen Einstieg genügt Enhed. In den Einstellungen unter **KI einrichten** wählen Sie einen Anbieter. Enhed kann das benötigte Programm über den Windows-Paketmanager installieren und den Anmeldedialog öffnen. Die persönliche Anmeldung und gegebenenfalls die Windows-Bestätigung bleiben bei Ihnen.
 
 ## Optional mit n8n vorbereiten
 

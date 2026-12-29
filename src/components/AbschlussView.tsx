@@ -12,8 +12,8 @@ interface AbschlussViewProps extends ZaehlerViewProps {
 
 const TABS: { id: AbschlussTab; label: string }[] = [
   { id: "steuer", label: "Steuer (Anlage V)" },
-  { id: "nk", label: "NK-Abrechnung" },
-  { id: "zaehler", label: "Zähler" },
+  { id: "nk", label: "Nebenkostenabrechnung" },
+  { id: "zaehler", label: "Zählerstände" },
 ];
 
 export function AbschlussView({
@@ -31,8 +31,7 @@ export function AbschlussView({
             Abschluss &amp; Steuer
           </h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">
-            Steuerliche Jahresauswertung (Anlage V), Betriebskostenabrechnung
-            (BetrKV) und Zählerstände.
+            Bereiten Sie die Anlage V vor, rechnen Sie Nebenkosten ab oder erfassen Sie Zählerstände.
           </p>
         </div>
 

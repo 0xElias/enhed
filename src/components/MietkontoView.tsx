@@ -222,7 +222,7 @@ export function MietkontoView({
   const warnung = bankFehler
     ? "Der Stand der Bankdaten konnte nicht geprüft werden."
     : bankStatus?.hinweis ?? (bankStatus?.offeneEingaengeCount
-      ? `Noch nicht zugeordnete Zahlungseingänge im Bankimport: ${bankStatus.offeneEingaengeCount}.`
+      ? `Nicht zugeordnete Eingänge im Kontoauszug: ${bankStatus.offeneEingaengeCount}.`
       : null);
 
   return (
@@ -438,11 +438,11 @@ export function MietkontoView({
               {warnung && (
                 <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-2.5 text-sm text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/45 dark:text-amber-200">
                   <span className="flex-1 min-w-[min(100%,14rem)]">
-                    {warnung} Prüfen Sie vor einer Erinnerung die Zahlungseingänge.
+                    {warnung} Prüfen Sie diese vor der Zahlungserinnerung.
                   </span>
                   {onNavigateBankImport && (
                     <button type="button" onClick={onNavigateBankImport} className="btn-secondary text-xs">
-                      Zum Bankimport
+                      Zum Kontoauszug
                     </button>
                   )}
                 </div>
@@ -646,7 +646,7 @@ export function MietkontoView({
                               <div className="font-medium text-[var(--text-primary)] truncate">
                                 {b.beschreibung ??
                                   b.verwendungszweck ??
-                                  "NK-Abrechnung Vorjahr"}
+                                  "Nebenkostenabrechnung Vorjahr"}
                               </div>
                               <div className="text-xs text-[var(--text-secondary)]">
                                 {b.zahlungsdatum

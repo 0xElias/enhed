@@ -1349,7 +1349,7 @@ export function NkAbrechnungView() {
 
       <ConfirmDialog
         open={abschliessenConfirmOpen}
-        title="NK-Abrechnung abschließen & ins Mietkonto übernehmen"
+        title="Nebenkostenabrechnung abschließen und ins Mietkonto übernehmen"
         message={
           ergebnis
             ? `Für „${ergebnis.objekt_bezeichnung}“ (${formatDatum(ergebnis.zeitraum_von)} – ${formatDatum(ergebnis.zeitraum_bis)}) werden für alle Mieter mit Saldo ≠ 0,00 € offene Vorjahres-Abrechnungsbuchungen im Mietkonto erzeugt oder aktualisiert. Fortfahren?`

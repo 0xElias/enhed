@@ -2536,7 +2536,7 @@ export async function dialog_datei_speichern(
 ): Promise<string | null> {
   if (isTauriRuntime()) {
     const selected = await dialogSave({
-      title: "Komplett-Backup als ZIP speichern",
+      title: "Vollständige Sicherung (ZIP) speichern",
       defaultPath: standardDateiname,
       filters: [{ name: "ZIP-Archiv", extensions: ["zip"] }],
     });

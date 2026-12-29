@@ -42,6 +42,13 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Enhed ${{ github.ref_name }}"
-          releaseBody: "Enhed Windows-Installer (`.exe`) und automatisches Update-Paket. Hinweis: Falls Windows SmartScreen beim ersten Start warnt, auf „Weitere Informationen“ → „Trotzdem ausführen“ klicken."
+          releaseBody: |
+            **Installation unter Windows 10 und 11 (64 Bit)**
+
+            Laden Sie unter „Assets“ die Datei mit der Endung `_x64-setup.exe` herunter. Die Dateien `.sig` und `latest.json` verwendet Enhed für automatische Updates.
+
+            **Wenn Sie Enhed bereits nutzen**, erstellen Sie vor dem Update eine vollständige ZIP-Sicherung. Öffnen Sie anschließend in Enhed „Einstellungen → Updates & Info“.
+
+            [Was ist neu?](https://github.com/0xElias/enhed/blob/${{ github.ref_name }}/CHANGELOG.md) · [Erste Schritte](https://github.com/0xElias/enhed/blob/${{ github.ref_name }}/README.md)
           releaseDraft: false
           prerelease: false

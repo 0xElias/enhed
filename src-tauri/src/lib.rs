@@ -62,7 +62,7 @@ pub fn run() {
 
     if let Some(ref pfad) = einstellungen.datenordner {
         if !pfad.trim().is_empty() {
-            if let Err(err) = app_state.oeffne_datenordner(&PathBuf::from(pfad)) {
+            if let Err(err) = app_state.oeffne_bestehenden_datenordner(&PathBuf::from(pfad)) {
                 if !matches!(err, AppError::DbZuNeu { .. }) {
                     error_log::log_fehler("start::oeffne_datenordner", &err.to_string());
                 }

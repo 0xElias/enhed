@@ -45,6 +45,7 @@ it("trennt den Beispielabsender von echten Einstellungen und älteren Cache-Eint
   const vorname = await screen.findByLabelText<HTMLInputElement>("Vorname");
   expect(vorname.value).toBe("");
   fireEvent.change(vorname, { target: { value: "Test" } });
+  expect(screen.getByRole("status").textContent).toBe("Noch nicht gespeichert");
   fireEvent.click(screen.getByText("Im Beispiel speichern"));
   await screen.findByText("Im Beispiel gespeichert");
   expect((await api.einstellungen_laden()).vermieter_absender).toEqual(privat);

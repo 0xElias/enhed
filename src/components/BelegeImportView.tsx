@@ -11,7 +11,7 @@ interface BelegeImportViewProps {
 
 const TABS: { id: BelegeImportTab; label: string }[] = [
   { id: "belege", label: "Belege" },
-  { id: "bankimport", label: "Bank-CSV" },
+  { id: "bankimport", label: "Kontoauszug (CSV)" },
 ];
 
 export function BelegeImportView({

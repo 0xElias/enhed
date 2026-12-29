@@ -62,10 +62,9 @@ import { type FontSizeMode, useFontSize } from "../lib/fontSize";
 import {
   type EmailClientModus,
   type VermieterAbsender,
-  getAbsenderVollerName,
-  hasAbsenderDetails,
   loadEmailClientModus,
   loadVermieterAbsender,
+  migrateAbsender,
   saveEmailClientModus,
   saveVermieterAbsender,
   syncAbsenderFromEinstellungen,
@@ -111,9 +110,9 @@ const KATEGORIEN: Array<{
 }> = [
   { id: "allgemein", label: "Allgemein", icon: SlidersHorizontal },
   { id: "vermieter", label: "Vermieter & Bank", icon: UserCheck },
-  { id: "ki", label: "KI verbinden", icon: Sparkles },
+  { id: "ki", label: "KI einrichten", icon: Sparkles },
   { id: "csv", label: "Bank-Importprofile", icon: Landmark },
-  { id: "datensicherung", label: "Konto & Datensicherung", icon: Building2 },
+  { id: "datensicherung", label: "Daten & Sicherung", icon: Building2 },
   { id: "updates", label: "Updates & Info", icon: Info },
 ];
 
@@ -144,6 +143,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
   const [emailClient, setEmailClient] = useState<EmailClientModus>(() =>
     loadEmailClientModus(),
   );
+  const [absenderGeaendert, setAbsenderGeaendert] = useState(false);
   const [absender, setAbsender] = useState<VermieterAbsender>(() =>
     loadVermieterAbsender(),
   );
@@ -262,9 +262,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
   }
 
   async function handleOrdnerDialog() {
-    const pfad = await dialog_ordner_waehlen();
-    if (pfad) {
-      setOrdnerInput(pfad);
+    try {
+      const pfad = await dialog_ordner_waehlen();
+      if (pfad) setOrdnerInput(pfad);
+    } catch {
+      setSectionError({ section: "datenordner", text: "Die Ordnerauswahl konnte nicht geöffnet werden. Geben Sie den Pfad direkt ein." });
     }
   }
 
@@ -279,7 +281,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
       }
       await onStatusChanged(neu);
     } catch (err) {
-      const text = err instanceof Error ? err.message : "Der Bestand konnte nicht geöffnet werden.";
+      const text = err instanceof Error ? err.message : typeof err === "string" ? err : "Der Datenordner konnte nicht geöffnet werden.";
       // Das Anlegen kann bereits den aktiven Ordner wechseln, bevor die Beispieldaten geladen sind.
       const aktuell = await datenordner_status().catch(() => null);
       if (!aktuell?.verbunden || aktuell.datenordner !== status.datenordner) {
@@ -300,10 +302,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
     const bekannte = einstellungen?.bekannte_bestaende ?? [];
     const beispiel = bekannte.find(b => istBeispielBestandPfad(b.pfad, bekannte));
     if (beispiel) return handleBestandWechseln(beispiel.pfad);
-    void bestandOeffnen(async () => {
-      const leer = await bestand_neu_anlegen("Beispielbestand");
-      return beispielbestand_laden(leer.datenordner);
-    });
+    void bestandOeffnen(() => beispielbestand_laden(null));
   }
 
   function handleNeuerBestandErstellen(e: React.FormEvent) {
@@ -343,14 +342,14 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
       if (!ziel) return;
       const res = await bestand_zip_exportieren(ziel);
       setZipErgebnis(res);
-      markSaved("datenordner", isTauriRuntime() ? "Komplett-Backup gespeichert" : "Backup simuliert");
+      markSaved("datenordner", isTauriRuntime() ? "Sicherung gespeichert" : "Sicherung simuliert");
     } catch (err) {
       setSectionError({
         section: "datenordner",
         text:
           err instanceof Error
             ? err.message
-            : "Komplett-Backup (ZIP) fehlgeschlagen.",
+            : "Vollständige Sicherung (ZIP) fehlgeschlagen.",
       });
     } finally {
       setSpeichert(false);
@@ -458,13 +457,14 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
 
   async function handleAbsenderSpeichern(e: React.FormEvent) {
     e.preventDefault();
-    if (!einstellungen) return;
+    if (!einstellungen || speichert) return;
     setSpeichert(true);
     setSectionError(null);
     try {
-      const clean = saveVermieterAbsender(absender);
+      const clean = migrateAbsender(absender);
       if (istAktiverBestandBeispiel()) {
-        setAbsender(clean);
+        setAbsender(saveVermieterAbsender(clean));
+        setAbsenderGeaendert(false);
         markSaved("absender", "Im Beispiel gespeichert");
         return;
       }
@@ -472,8 +472,9 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
         ...einstellungen,
         vermieter_absender: clean,
       });
-      setAbsender(clean);
+      setAbsender(saveVermieterAbsender(clean));
       setEinstellungen(saved);
+      setAbsenderGeaendert(false);
       markSaved("absender", "Gespeichert");
     } catch (err) {
       setSectionError({
@@ -825,6 +826,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
 
           {aktiveKategorie === "vermieter" && (
             <form
+              onChange={() => setAbsenderGeaendert(true)}
               onSubmit={(e) => void handleAbsenderSpeichern(e)}
               className="space-y-6"
             >
@@ -839,26 +841,9 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                       : "Diese Angaben erscheinen in Zahlungserinnerungen, E-Mail-Entwürfen und Briefen."}
                   </p>
                 </div>
-                {hasAbsenderDetails(absender) && (
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
-                      savedBadge.absender
-                        ? "border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                        : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    <CheckCircle2
-                      className={`h-3.5 w-3.5 text-[var(--accent-text)] ${
-                        savedBadge.absender ? "animate-save-pop" : ""
-                      }`}
-                    />
-                    <span>
-                      {savedBadge.absender
-                        ? "Gespeichert"
-                        : `Hinterlegt · ${getAbsenderVollerName(absender) || absender.iban}`}
-                    </span>
-                  </span>
-                )}
+                <span role="status" className="text-sm font-medium text-[var(--accent-text)]">
+                  {absenderGeaendert ? "Noch nicht gespeichert" : savedBadge.absender}
+                </span>
               </div>
 
               <div className="space-y-5">
@@ -1052,17 +1037,8 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                   disabled={speichert}
                   className="btn-primary"
                 >
-                  {savedBadge.absender ? (
-                    <>
-                      <Check className="h-4 w-4 animate-save-pop" />
-                      <span>{savedBadge.absender}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Save className="h-4 w-4" />
-                      <span>{istAktiverBestandBeispiel() ? "Im Beispiel speichern" : "Absenderdaten speichern"}</span>
-                    </>
-                  )}
+                  <Save className="h-4 w-4" />
+                  <span>{speichert ? "Speichert …" : istAktiverBestandBeispiel() ? "Im Beispiel speichern" : "Absenderdaten speichern"}</span>
                 </button>
               </div>
             </form>
@@ -1071,7 +1047,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
           {aktiveKategorie === "ki" && (
             <form onSubmit={handleEinstellungenSpeichern} className="space-y-5">
               <div className="border-b border-[var(--border-hairline)] pb-3">
-                <h2 className="text-lg font-semibold">KI verbinden</h2>
+                <h2 className="text-lg font-semibold">KI einrichten</h2>
                 <p className="mt-1 text-sm text-[var(--text-secondary)]">
                   Für Grundrisse, Anzeigen, Belege und Mietverträge. Sie geben jede Übermittlung einzeln frei.
                 </p>
@@ -1106,7 +1082,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
               {einstellungen.csv_profile.length === 0 ? (
                 <p className="text-sm text-[var(--text-secondary)]">
                   Noch keine CSV-Profile gespeichert. Sie können beim ersten
-                  Bankimport unter „Belege &amp; Import“ ein Profil anlegen.
+                  Einlesen unter „Belege &amp; Import → Kontoauszug (CSV)“ ein Profil anlegen.
                 </p>
               ) : (
                 <div className="divide-y divide-[var(--border-hairline)]">
@@ -1170,11 +1146,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-3 min-h-[3.75rem]">
                 <div>
                   <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                    Konto &amp; Datensicherung
+                    Daten &amp; Sicherung
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
                     Bestände verwalten, Beispielbestand ansehen und geprüfte
-                    Backups erstellen.
+                    Sicherungen erstellen.
                   </p>
                 </div>
 
@@ -1191,7 +1167,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                     {status.schreibgeschuetzt
                       ? "Schreibgeschützt"
                       : status.verbunden
-                        ? `Verbunden · Schema v${status.schema_version}`
+                        ? "Datenordner geöffnet"
                         : "Getrennt"}
                   </span>
                   {savedBadge.datenordner && (
@@ -1239,10 +1215,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                     className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-4 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-end"
                   >
                     <div className="flex-1">
-                      <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      <label htmlFor="bestand-name" className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
                         Name des neuen Bestands
                       </label>
                       <input
+                        id="bestand-name"
                         type="text"
                         value={neuerBestandName}
                         onChange={(e) => setNeuerBestandName(e.target.value)}
@@ -1286,9 +1263,9 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                             key={profil.pfad}
                             className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
                           >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="font-medium text-[var(--text-primary)]">
+                            <div className="min-w-0 flex-[1_1_16rem]">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="break-all font-medium text-[var(--text-primary)]">
                                   {profil.name}
                                 </span>
                                 {istAktiv && (
@@ -1297,7 +1274,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                                   </span>
                                 )}
                               </div>
-                              <div className="truncate font-mono text-xs text-[var(--text-muted)]">
+                              <div className="mt-1 break-all font-mono text-xs text-[var(--text-secondary)]">
                                 {profil.pfad}
                               </div>
                             </div>
@@ -1323,10 +1300,10 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
               <div className="border-t border-[var(--border-hairline)] pt-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                 <div>
                   <div className="text-sm font-medium text-[var(--text-primary)]">
-                    Backup &amp; Integritätsprüfung
+                    Daten sichern und prüfen
                   </div>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Für einen Umzug auf einen anderen Computer wählen Sie das komplette ZIP-Archiv. Es enthält auch Belege und Fotos.
+                    Die vollständige Sicherung enthält auch Belege und Fotos. Zum Wiederherstellen entpacken Sie die ZIP-Datei in einen neuen, leeren Ordner. Öffnen Sie unten den Ordner mit „datenbank.sqlite“ und wählen Sie danach „Bestand prüfen“.
                   </p>
                 </div>
                 <ActionDropdown
@@ -1337,9 +1314,9 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                   items={[
                     {
                       id: "zip-backup",
-                      label: "Komplett-Backup als ZIP",
+                      label: "Vollständige Sicherung (ZIP)",
                       description:
-                        "Datenbank inkl. aller verknüpften Belege & Akten-Medien exportieren",
+                        "Datenbank mit Belegen, Fotos und Dokumenten sichern",
                       icon: <Archive className="h-4 w-4" />,
                       onSelect: () => void handleZipBackupExport(),
                     },
@@ -1355,7 +1332,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                       id: "bestand-pruefen",
                       label: "Bestand prüfen",
                       description:
-                        "Datenbank und SHA-256-Prüfsummen aller Dateien verifizieren",
+                        "Datenbank und gespeicherte Dateien auf Fehler prüfen",
                       icon: <ShieldCheck className="h-4 w-4" />,
                       onSelect: () => void handleBestandPruefen(),
                     },
@@ -1388,11 +1365,12 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
 
               {/* Bestehenden Ordner manuell öffnen */}
               <div className="border-t border-[var(--border-hairline)] pt-5 space-y-2">
-                <label className="block text-xs font-medium text-[var(--text-secondary)]">
-                  Aktiver Speicherort oder bestehenden Datenordner verbinden
+                <label htmlFor="datenordner-pfad" className="block text-sm font-medium text-[var(--text-secondary)]">
+                  Datenordner öffnen oder wechseln
                 </label>
                 <div className="flex flex-wrap gap-2">
                   <input
+                    id="datenordner-pfad"
                     type="text"
                     value={ordnerInput}
                     onChange={(e) => setOrdnerInput(e.target.value)}
@@ -1418,7 +1396,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
               </div>
 
               {sectionError?.section === "datenordner" && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
+                <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
                   {sectionError.text}
                 </div>
               )}
@@ -1489,7 +1467,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-900 space-y-1 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
                   <div className="flex items-center gap-1.5 font-semibold">
                     <CheckCircle2 className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-                    {isTauriRuntime() ? "Komplett-Backup (ZIP) erstellt" : "Demo ohne gespeicherte ZIP-Datei"} ({zipErgebnis.anzahl_belege}{" "}
+                    {isTauriRuntime() ? "Vollständige Sicherung (ZIP) erstellt" : "Demo ohne gespeicherte ZIP-Datei"} ({zipErgebnis.anzahl_belege}{" "}
                     {zipErgebnis.anzahl_belege === 1 ? "Beleg" : "Belege"}
                     {typeof zipErgebnis.anzahl_medien === "number"
                       ? `, ${zipErgebnis.anzahl_medien} ${

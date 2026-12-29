@@ -352,6 +352,7 @@ export function App() {
       const neu = await datenordner_waehlen_und_oeffnen(pfad);
       const neueEinst = await einstellungen_laden();
       setAktiverBestandPfad(neu.datenordner, neueEinst.bekannte_bestaende);
+      if (neu.verbunden) syncAbsenderFromEinstellungen(neueEinst);
       setStatus(neu);
       setEinstellungen(neueEinst);
       setAktiveSeite("dashboard");
@@ -539,6 +540,7 @@ export function App() {
     erledigt();
     setEinrichtungOffen(false);
     setAktiverBestandPfad(neu.datenordner, einstellungen.bekannte_bestaende);
+    if (neu.verbunden) syncAbsenderFromEinstellungen(einstellungen);
     setStatus(neu);
     setEinstellungen(einstellungen);
     setHistory(["dashboard"]);
@@ -570,11 +572,8 @@ export function App() {
       const neu = await datenordner_waehlen_und_oeffnen(eigene[0].pfad);
       zeigeBestand(neu, await einstellungen_laden());
     } catch (err) {
-      setLadefehler(
-        err instanceof Error
-          ? err.message
-          : "Wechsel in den eigenen Bestand fehlgeschlagen.",
-      );
+      setLadefehler(err instanceof Error ? err.message : typeof err === "string"
+        ? err : "Der Wechsel ist fehlgeschlagen. Prüfen Sie den Datenordner.");
     } finally {
       setWechselLaedt(false);
     }

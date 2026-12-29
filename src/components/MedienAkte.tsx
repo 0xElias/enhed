@@ -1076,7 +1076,7 @@ export function MedienAkte({
         <div className="flex items-center justify-between border-t border-[var(--border-hairline)] px-6 py-3 shrink-0 bg-[var(--bg-subtle)]/40 text-xs text-[var(--text-muted)]">
           <span role="status" className="min-w-0 break-words">
             {gespeichert || (isTauriRuntime()
-              ? "Die Dateien sind im Komplett-Backup (ZIP) enthalten."
+              ? "Die Dateien sind in der vollständigen Sicherung (ZIP) enthalten."
               : "Browser-Demo · Beim Neuladen gehen die Änderungen verloren.")}
           </span>
           <button

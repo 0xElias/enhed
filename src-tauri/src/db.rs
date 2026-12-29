@@ -62,6 +62,19 @@ impl AppState {
         }
     }
 
+    /// Beim Start und Wechsel darf ein fehlendes Laufwerk oder ein Tippfehler
+    /// niemals wie eine neu angelegte, leere Vermietung aussehen.
+    pub fn oeffne_bestehenden_datenordner(&self, pfad: &Path) -> AppResult<i32> {
+        if !fs::metadata(pfad.join("datenbank.sqlite"))
+            .is_ok_and(|datei| datei.is_file() && datei.len() > 0)
+        {
+            return Err(AppError::Validierung(
+                "Keine lesbare Datenbank gefunden. Prüfen Sie das Laufwerk und wählen Sie den Ordner mit der Datei „datenbank.sqlite“.".into(),
+            ));
+        }
+        self.oeffne_datenordner(pfad)
+    }
+
     pub fn oeffne_datenordner(&self, pfad: &Path) -> AppResult<i32> {
         match datenbank_oeffnen_und_migrieren(pfad) {
             Ok((mut neue_conn, version)) => {
@@ -337,8 +350,8 @@ pub fn datenbank_migrieren_mit_liste(
             oder löschen Sie nichts über den Windows-Explorer.\r\n\
             Archivierte Originalbelege sind schreibgeschützt und per SHA-256-Prüfsumme\r\n\
             mit der Datenbank verknüpft.\r\n\r\n\
-            Für Backups nutzen Sie direkt in Enhed unter Einstellungen den\r\n\
-            „Komplett-Backup (ZIP)“-Export oder „Datenbank sichern“.\r\n";
+            Für Sicherungen wählen Sie in Enhed unter Einstellungen\r\n\
+            „Daten & Sicherung“ und dann „Sichern & Prüfen“.\r\n";
         let _ = fs::write(&hinweis_pfad, hinweis_text);
     }
 
@@ -495,6 +508,24 @@ pub fn pruefe_sicherung_integritaet(pfad: &Path) -> AppResult<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn fehlender_bestand_wird_nicht_angelegt_oder_aktiviert() {
+        let dir = tempdir().unwrap();
+        let state = AppState::neu(Default::default());
+        let aktiv = dir.path().join("Vermietung");
+        state.oeffne_datenordner(&aktiv).unwrap();
+        state.oeffne_bestehenden_datenordner(&aktiv).unwrap();
+        let fehlt = dir.path().join("Verlegt");
+        assert!(state.oeffne_bestehenden_datenordner(&fehlt).is_err());
+        assert!(!fehlt.exists());
+        fs::create_dir(&fehlt).unwrap();
+        let datei = fehlt.join("datenbank.sqlite");
+        fs::write(&datei, []).unwrap();
+        assert!(state.oeffne_bestehenden_datenordner(&fehlt).is_err());
+        assert_eq!(fs::metadata(datei).unwrap().len(), 0);
+        assert_eq!(state.datenordner().unwrap(), aktiv);
+    }
 
     #[test]
     fn erstelle_neue_db_mit_exakt_17_tabellen_und_pragmas() {

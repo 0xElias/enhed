@@ -31,7 +31,7 @@ export async function kiInfo() {
   const modell = anbieter === "api" ? config.modell : config.abo_modelle?.[anbieter];
   const name = namen[anbieter] + (modell ? " · " + modell : "");
   const bereit = anbieter !== "aus" && (anbieter !== "api" || hat_api_schluessel);
-  const hinweis = !bereit ? "Bitte zuerst unter Einstellungen → KI verbinden einen Zugang einrichten."
+  const hinweis = !bereit ? "Bitte zuerst unter „Einstellungen → KI einrichten“ einen Zugang auswählen."
     : anbieter === "api" ? "Der Aufruf bei " + config.base_url + " kann zusätzliche Kosten verursachen."
     : anbieter === "manuell" || anbieter === "claude" ? "Sie entscheiden, welche Dateien Sie an Ihre KI übergeben."
     : "Für die ausgewählten Daten gelten die Bedingungen und Nutzungslimits Ihres Kontos.";

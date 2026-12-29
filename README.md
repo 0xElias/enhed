@@ -40,7 +40,7 @@ Sie haben bereits einen Enhed-Ordner? Wählen Sie **Vorhandenen Enhed-Ordner öf
 
 ## Daten sichern und aktualisieren
 
-Enhed speichert Bestände standardmäßig unter `%LOCALAPPDATA%\Enhed\bestaende`. **Sichern Sie vor jedem Update Ihre Daten** über **Einstellungen → Konto & Datensicherung → Sichern & Prüfen**. Legen Sie das vollständige ZIP auf einem zweiten Datenträger ab. Die [Anleitung zur Wiederherstellung](docs/PRAXISTEST.md#sicherung-prüfen) erklärt, wie Sie die Kopie in einem leeren Ordner prüfen.
+Enhed speichert Bestände standardmäßig unter `%LOCALAPPDATA%\Enhed\bestaende`. **Sichern Sie vor jedem Update Ihre Daten** über **Einstellungen → Daten & Sicherung → Sichern & Prüfen**. Legen Sie das vollständige ZIP auf einem zweiten Datenträger ab. Die [Anleitung zur Wiederherstellung](docs/PRAXISTEST.md#sicherung-prüfen) erklärt, wie Sie die Kopie in einem leeren Ordner prüfen.
 
 Beim Start sucht Enhed nach Updates auf GitHub. Eine manuelle Prüfung finden Sie unter **Einstellungen → Updates & Info**. Geben Sie zum Installieren den Download-Link weiter. Ein Bestandsordner oder eine Sicherung kann vertrauliche Unterlagen enthalten.
 

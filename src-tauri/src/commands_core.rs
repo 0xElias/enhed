@@ -74,7 +74,7 @@ pub fn datenordner_waehlen_und_oeffnen(
         return Err(AppError::Validierung("Der Datenordner-Pfad darf nicht leer sein.".into()));
     }
     let ordner = PathBuf::from(bereinigt);
-    match state.oeffne_datenordner(&ordner) {
+    match state.oeffne_bestehenden_datenordner(&ordner) {
         Ok(version) => {
             state.einstellungen_aktualisieren(|e| {
                 e.datenordner = Some(bereinigt.to_string());
@@ -138,8 +138,6 @@ pub fn beispielbestand_laden(
 ) -> AppResult<DatenordnerStatus> {
     let ziel_pfad = if let Some(p) = opt_text_trim(&pfad) {
         PathBuf::from(p)
-    } else if state.ist_verbunden() {
-        state.datenordner()?
     } else {
         let mut kandidat = bestaende_basis_ordner()?.join("beispiel");
         if kandidat.join("datenbank.sqlite").exists() {
@@ -156,6 +154,11 @@ pub fn beispielbestand_laden(
         kandidat
     };
 
+    if ziel_pfad.join("datenbank.sqlite").try_exists()? {
+        return Err(AppError::Validierung(
+            "Dieser Ordner enthält bereits eine Datenbank. Die Beispieldaten benötigen einen neuen Ordner.".into(),
+        ));
+    }
     let version = state.oeffne_datenordner(&ziel_pfad)?;
     state.with_conn_mut(|conn| demo_data::beispielbestand_laden(conn, &ziel_pfad))?;
 

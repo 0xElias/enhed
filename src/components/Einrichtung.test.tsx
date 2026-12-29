@@ -75,7 +75,7 @@ it("führt vom leeren Bestand über Haus und Wohnung zum ersten Mietvertrag", as
   expect(screen.queryByText("Mietvertrag eintragen")).toBeNull();
   fireEvent.click(screen.getByText("Akte öffnen"));
   expect(nav.onOpenAkte).toHaveBeenCalledWith(wohnung.id);
-  fireEvent.click(screen.getByText("Komplett-Backup als ZIP"));
+  fireEvent.click(screen.getByText("Vollständige Sicherung (ZIP)"));
   expect(nav.onBackup).toHaveBeenCalledOnce();
   view.unmount();
 });

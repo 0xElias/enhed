@@ -295,7 +295,7 @@ function Editor({
                   <p className="font-medium">Hier erscheint Ihr Grundriss</p>
                   <p className="max-w-sm text-sm text-[var(--text-secondary)]">
                     {ki && !ki.bereit
-                      ? "Sie können einen vorhandenen Bauplan unter „Erweitert“ einfügen oder zuerst in den Einstellungen eine KI verbinden."
+                      ? "Sie können einen vorhandenen Bauplan unter „Erweitert“ einfügen oder zuerst in den Einstellungen die KI einrichten."
                       : "Wählen Sie eine oder mehrere Vorlagen aus. Vergleichen Sie den Entwurf anschließend mit dem Original."}
                   </p>
                 </div>

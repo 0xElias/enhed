@@ -1069,7 +1069,7 @@ export function InseratModal({
                         Fakten neu laden
                       </button>
                       {vorher && <button className="btn-secondary" type="button" onClick={() => { setInseratstext(vorher); setVorher(""); }}>KI-Text zurücknehmen</button>}
-                      {!kiName && !istDemoModus && <span className="text-xs">Optional unter Einstellungen → KI verbinden</span>}
+                      {!kiName && !istDemoModus && <span className="text-xs">Optional unter Einstellungen → KI einrichten</span>}
                       {(kiName || istDemoModus) && (
                         <button
                           type="button"

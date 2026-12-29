@@ -29,7 +29,7 @@ it("lässt beim Verlassen des Beispiels zwischen mehreren eigenen Beständen wä
   expect(screen.getByRole("button", { name: "Zurück" }).hasAttribute("disabled")).toBe(true);
 
   await klicken("Einstellungen");
-  await klicken("Konto & Datensicherung");
+  await klicken("Daten & Sicherung");
   await klicken("Beispielbestand ansehen");
   await screen.findByRole("heading", { name: "Zahlungsverlauf" });
   expect((await api.datenordner_status()).datenordner).toBe(beispiel.datenordner);
@@ -39,7 +39,7 @@ it("sperrt die alte Ansicht, wenn der Ordner trotz Fehlermeldung gewechselt hat"
   await api.bestand_neu_anlegen("Privat");
   render(<App />);
   await klicken("Einstellungen");
-  await klicken("Konto & Datensicherung");
+  await klicken("Daten & Sicherung");
   const oeffnen = api.datenordner_waehlen_und_oeffnen;
   vi.spyOn(api, "datenordner_waehlen_und_oeffnen").mockImplementationOnce(async pfad => {
     await oeffnen(pfad);

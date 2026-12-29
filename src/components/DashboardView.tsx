@@ -465,7 +465,7 @@ function Einrichtung({ data, nav }: { data: Uebersicht; nav: DashboardViewProps 
         </details>}
       {!nav.beispiel && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
         <p className="text-sm">Für heute fertig? Sichern Sie Ihre Daten auch an einem zweiten Ort.</p>
-        <button type="button" className="btn-secondary" onClick={nav.onBackup}>Komplett-Backup als ZIP</button>
+        <button type="button" className="btn-secondary" onClick={nav.onBackup}>Vollständige Sicherung (ZIP)</button>
       </div>}
     </>}
   </section>;
@@ -497,7 +497,7 @@ function Bestand({ data, aktuell, reload, navigation }: {
     aufgaben.push({
       key: "zuordnen", oeffnen: zurBank,
       titel: `${offen} ${offen === 1 ? "Bankumsatz" : "Bankumsätze"} zuordnen`,
-      hinweis: bank.offeneEingaengeCount ? "Darunter können noch Mietzahlungen sein." : "Unter Belege & Import prüfen.",
+      hinweis: bank.offeneEingaengeCount ? "Darunter können noch Mietzahlungen sein." : "Unter „Belege & Import“ den Kontoauszug prüfen.",
     });
   }
   if (bank.istAktuell) {

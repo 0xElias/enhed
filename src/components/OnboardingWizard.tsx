@@ -39,7 +39,9 @@ export function OnboardingWizard({
   const [mitKi, setMitKi] = useState(false);
   const [stichtag, setStichtag] = useState("");
   const [laedt, setLaedt] = useState(false);
-  const [fehler, setFehler] = useState<string | null>(null);
+  const [fehler, setFehler] = useState<string | null>(ordnerPfad
+    ? "Der zuletzt verwendete Datenordner konnte nicht geöffnet werden. Prüfen Sie das Laufwerk oder wählen Sie den Ordner mit „datenbank.sqlite“."
+    : null);
   const dialogBusyRef = useRef(false);
 
   async function handleOrdnerDialog() {
@@ -80,7 +82,7 @@ export function OnboardingWizard({
       setStichtag(einstellungen.stichtag_standard);
       setStart({ status, einstellungen });
     } catch (err) {
-      setFehler(err instanceof Error ? err.message : "Der Bestand konnte nicht geöffnet werden.");
+      setFehler(err instanceof Error ? err.message : typeof err === "string" ? err : "Der Datenordner konnte nicht geöffnet werden.");
     } finally {
       setLaedt(false);
     }
@@ -158,7 +160,7 @@ export function OnboardingWizard({
               <h2 className="text-lg font-semibold">{eigene.length ? "Weitere Vermietung einrichten" : "Ihre Vermietung einrichten"}</h2>
               <p className="mt-1 mb-4 text-sm text-[var(--text-secondary)]">
                 {isTauriRuntime()
-                  ? "Enhed speichert Ihre Wohnungen, Verträge und Belege auf diesem Computer. Den Ordner legt Enhed für Sie an."
+                  ? "Enhed legt für Ihre Wohnungen, Verträge und Belege einen eigenen Datenordner auf diesem Computer an. Sie können ohne KI beginnen."
                   : "Testen Sie Enhed mit leeren Formularen oder den Beispieldaten. Verwenden Sie für Ihre echten Daten die Desktop-App."}
               </p>
               <button type="button" className="btn-primary" disabled={laedt} onClick={() => starten("neu")}>
@@ -186,14 +188,17 @@ export function OnboardingWizard({
 
               {ordnerOptionOffen && (
                 <div className="mt-3 space-y-2">
-                  <div className="flex gap-2">
+                  <p className="text-sm text-[var(--text-secondary)]">
+                    Wählen Sie den Ordner mit der Datei „datenbank.sqlite“. Entpacken Sie eine ZIP-Sicherung zuerst in einen neuen, leeren Ordner.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
                     <input
                       type="text"
                       aria-label="Datenordner"
                       value={ordnerPfad}
                       onChange={(e) => setOrdnerPfad(e.target.value)}
-                      placeholder="z. B. C:\Users\Name\AppData\Local\Enhed\bestaende\mein-bestand"
-                      className="input-field font-mono text-xs"
+                      placeholder="Ordner wählen oder Pfad eingeben"
+                      className="input-field min-w-[12rem] flex-1 font-mono text-xs"
                     />
                     <button
                       type="button"
@@ -241,7 +246,7 @@ export function OnboardingWizard({
             <div className="space-y-3 border-y border-[var(--border-hairline)] py-4 text-sm">
               <button type="button" className="font-semibold text-[var(--accent-text)] hover:underline"
                 aria-expanded={mitKi} onClick={() => setMitKi(!mitKi)}>
-                {mitKi ? "Ohne Änderungen an der KI fortfahren" : "KI verbinden (optional)"}
+                {mitKi ? "Ohne Änderungen an der KI fortfahren" : "KI einrichten (optional)"}
               </button>
               {mitKi ? (
                 <KiAuswahl einstellungen={start.einstellungen} />
