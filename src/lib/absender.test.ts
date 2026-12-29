@@ -128,9 +128,9 @@ describe("Absender & Zahlungserinnerung", () => {
   });
 
   it("migriert bestehende Absenderdaten sauber in Vorname/Nachname, Festnetz, Mobil & E-Mail", () => {
-    expect(splitAbsenderName("Elias Zeiler")).toEqual({
-      vorname: "Elias",
-      nachname: "Zeiler",
+    expect(splitAbsenderName("Erika Musterfrau")).toEqual({
+      vorname: "Erika",
+      nachname: "Musterfrau",
     });
     expect(splitAbsenderName("Dr. Anna Maria Weber")).toEqual({
       vorname: "Dr. Anna Maria",
@@ -138,22 +138,22 @@ describe("Absender & Zahlungserinnerung", () => {
     });
 
     const migriert = migrateAbsender({
-      name: "Elias Zeiler",
-      strasse: "Alpenweg 9",
-      plz_ort: "87656 Germaringen",
+      name: "Erika Musterfrau",
+      strasse: "Musterweg 12",
+      plz_ort: "12345 Musterstadt",
       iban: "de89370400440532013000",
-      kontakt: "elias@beispiel.de · 08341/948210 · 01701234567",
+      kontakt: "erika@example.org · 030/23125000 · 01701234567",
     });
 
-    expect(migriert.vorname).toBe("Elias");
-    expect(migriert.nachname).toBe("Zeiler");
-    expect(migriert.email).toBe("elias@beispiel.de");
-    expect(migriert.telefon_festnetz).toBe("08341 948210");
+    expect(migriert.vorname).toBe("Erika");
+    expect(migriert.nachname).toBe("Musterfrau");
+    expect(migriert.email).toBe("erika@example.org");
+    expect(migriert.telefon_festnetz).toBe("030 23125000");
     expect(migriert.telefon_mobil).toBe("0170 1234567");
     expect(migriert.iban).toBe("DE89 3704 0044 0532 0130 00");
-    expect(getAbsenderVollerName(migriert)).toBe("Elias Zeiler");
+    expect(getAbsenderVollerName(migriert)).toBe("Erika Musterfrau");
     expect(getAbsenderKontaktZeile(migriert)).toBe(
-      "elias@beispiel.de · Tel. 08341 948210 · Mobil 0170 1234567",
+      "erika@example.org · Tel. 030 23125000 · Mobil 0170 1234567",
     );
 
     const erinnerung = buildZahlungserinnerungText(
@@ -163,8 +163,8 @@ describe("Absender & Zahlungserinnerung", () => {
       migriert,
       "2026-12-23",
     );
-    expect(erinnerung).toContain("Empfänger: Elias Zeiler");
-    expect(erinnerung).toContain("Vielen Dank und freundliche Grüße\nElias\n");
+    expect(erinnerung).toContain("Empfänger: Erika Musterfrau");
+    expect(erinnerung).toContain("Vielen Dank und freundliche Grüße\nErika\n");
   });
 
   it("speichert E-Mail-Versandmodus und erzeugt korrekte Compose-URLs", () => {

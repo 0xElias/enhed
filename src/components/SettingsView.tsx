@@ -76,7 +76,8 @@ import {
   loadAllProfilScopes,
   type BankKontoScope,
 } from "../lib/bankMatching";
-import { istBeispielBestandPfad } from "../lib/bestandScope";
+import { istAktiverBestandBeispiel, istBeispielBestandPfad } from "../lib/bestandScope";
+import { ErsteSchritte } from "./ErsteSchritte";
 import { APP_FALLBACK_VERSION, getAppVersion } from "../lib/appVersion";
 import {
   type ManuelleUpdatePruefung,
@@ -462,6 +463,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
     setSectionError(null);
     try {
       const clean = saveVermieterAbsender(absender);
+      if (istAktiverBestandBeispiel()) {
+        setAbsender(clean);
+        markSaved("absender", "Im Beispiel gespeichert");
+        return;
+      }
       const saved = await einstellungen_speichern({
         ...einstellungen,
         vermieter_absender: clean,
@@ -648,10 +654,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                   Allgemein
                 </h2>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                  Erscheinungsbild, Lesbarkeit und bevorzugtes E-Mail-Programm.
+                  Erscheinungsbild, Lesbarkeit, E-Mail und Hilfe.
                 </p>
               </div>
 
+              <ErsteSchritte />
               <div className="divide-y divide-[var(--border-hairline)]">
                 <div className="pb-5 flex flex-col gap-3 @min-[32rem]:flex-row @min-[32rem]:items-center @min-[32rem]:justify-between">
                   <div>
@@ -827,8 +834,9 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                     Vermieter &amp; Bank
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                    Werden für Zahlungserinnerungen, E-Mail-Entwürfe und DIN-5008-Briefe
-                    verwendet.
+                    {istAktiverBestandBeispiel()
+                      ? "Nur zum Üben. Ihre Angaben bleiben im Beispiel. Verwenden Sie erfundene Daten."
+                      : "Diese Angaben erscheinen in Zahlungserinnerungen, E-Mail-Entwürfen und Briefen."}
                   </p>
                 </div>
                 {hasAbsenderDetails(absender) && (
@@ -856,30 +864,32 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
               <div className="space-y-5">
                 <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    <label htmlFor="absender-vorname" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       Vorname
                     </label>
                     <input
+                      id="absender-vorname"
                       type="text"
                       value={absender.vorname ?? ""}
                       onChange={(e) =>
                         setAbsender({ ...absender, vorname: e.target.value })
                       }
-                      placeholder="z. B. Elias"
+                      placeholder="Ihr Vorname"
                       className="input-field"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    <label htmlFor="absender-nachname" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       Nachname
                     </label>
                     <input
+                      id="absender-nachname"
                       type="text"
                       value={absender.nachname ?? ""}
                       onChange={(e) =>
                         setAbsender({ ...absender, nachname: e.target.value })
                       }
-                      placeholder="z. B. Zeiler"
+                      placeholder="Ihr Nachname"
                       className="input-field"
                     />
                   </div>
@@ -887,30 +897,32 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
 
                 <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    <label htmlFor="absender-strasse" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       Straße &amp; Hausnummer
                     </label>
                     <input
+                      id="absender-strasse"
                       type="text"
                       value={absender.strasse}
                       onChange={(e) =>
                         setAbsender({ ...absender, strasse: e.target.value })
                       }
-                      placeholder="Alpenweg 9"
+                      placeholder="Straße und Hausnummer"
                       className="input-field"
                     />
                   </div>
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    <label htmlFor="absender-plz_ort" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       PLZ &amp; Ort
                     </label>
                     <input
+                      id="absender-plz_ort"
                       type="text"
                       value={absender.plz_ort}
                       onChange={(e) =>
                         setAbsender({ ...absender, plz_ort: e.target.value })
                       }
-                      placeholder="87656 Germaringen"
+                      placeholder="Postleitzahl und Ort"
                       className="input-field"
                     />
                   </div>
@@ -918,26 +930,28 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
 
                 <div className="border-t border-[var(--border-hairline)] pt-5 space-y-4">
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    <label htmlFor="absender-email" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                       E-Mail (optional für Rückfragen)
                     </label>
                     <input
+                      id="absender-email"
                       type="email"
                       value={absender.email ?? ""}
                       onChange={(e) =>
                         setAbsender({ ...absender, email: e.target.value })
                       }
-                      placeholder="z. B. vermietung@beispiel.de"
+                      placeholder="Ihre E-Mail-Adresse"
                       className="input-field"
                     />
                   </div>
 
                   <div className="grid gap-4 @min-[28rem]:grid-cols-2">
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                      <label htmlFor="absender-telefon_festnetz" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                         Festnetz
                       </label>
                       <input
+                        id="absender-telefon_festnetz"
                         type="tel"
                         value={absender.telefon_festnetz ?? ""}
                         onChange={(e) =>
@@ -955,15 +969,16 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                             ),
                           }))
                         }
-                        placeholder="z. B. 08341 948210"
+                        placeholder="Festnetz mit Vorwahl"
                         className="input-field tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                      <label htmlFor="absender-telefon_mobil" className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                         Mobil / Handy
                       </label>
                       <input
+                        id="absender-telefon_mobil"
                         type="tel"
                         value={absender.telefon_mobil ?? ""}
                         onChange={(e) =>
@@ -981,7 +996,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                             ),
                           }))
                         }
-                        placeholder="z. B. 0170 1234567"
+                        placeholder="Mobilnummer"
                         className="input-field tabular-nums"
                       />
                     </div>
@@ -993,10 +1008,11 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                 </div>
 
                 <div className="border-t border-[var(--border-hairline)] pt-5 space-y-1.5">
-                  <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                  <label htmlFor="absender-iban" className="block text-xs font-medium text-[var(--text-secondary)]">
                     Bankverbindung (IBAN)
                   </label>
                   <input
+                    id="absender-iban"
                     type="text"
                     value={absender.iban}
                     onChange={(e) =>
@@ -1005,7 +1021,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                         iban: formatIbanInput(e.target.value),
                       })
                     }
-                    placeholder="DE89 3704 0044 0532 0130 00"
+                    placeholder="Ihre IBAN"
                     className="input-field font-mono tabular-nums"
                   />
                   {ibanPruefung.meldung && (
@@ -1044,7 +1060,7 @@ export function SettingsView({ status, onStatusChanged, onStatusUnknown, auftrag
                   ) : (
                     <>
                       <Save className="h-4 w-4" />
-                      <span>Absenderdaten speichern</span>
+                      <span>{istAktiverBestandBeispiel() ? "Im Beispiel speichern" : "Absenderdaten speichern"}</span>
                     </>
                   )}
                 </button>

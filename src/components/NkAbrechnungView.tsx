@@ -38,6 +38,7 @@ import {
   getAbsenderKontaktZeile,
   getAbsenderVollerName,
   loadVermieterAbsender,
+  syncAbsenderFromEinstellungen,
 } from "../lib/absender";
 import {
   einheiten_liste,
@@ -147,9 +148,7 @@ export function NkAbrechnungView() {
       setObjekte(objs);
       setEinheiten(einhs);
       setHasLoadedObjekte(true);
-      if (einst.vermieter_absender) {
-        setAbsender(einst.vermieter_absender);
-      }
+      setAbsender(syncAbsenderFromEinstellungen(einst).absender);
       if (objs.length > 0) {
         setObjektId((prev) => (prev > 0 ? prev : objs[0].id));
       } else {

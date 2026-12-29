@@ -124,7 +124,7 @@ describe("tauri.ts Demo-Fallback", () => {
     expect(objekte.map((o) => o.bezeichnung)).toEqual([
       "Lindenstraße 14",
       "Sonnenhang 5",
-      "Alpenweg 9",
+      "Musterweg 12",
       "Gartenweg 8",
     ]);
     expect(objekte[0].energieausweis_typ).toBe("bedarf");
@@ -520,18 +520,18 @@ describe("tauri.ts Demo-Fallback", () => {
     );
     expect(nkSonnenhangVj.status.status).toBe("entwurf");
 
-    const nkAlpenweg = await nk_abrechnung_berechnen(
+    const nkMusterweg = await nk_abrechnung_berechnen(
       objekte[2].id,
       `${jahr}-01-01`,
       `${jahr}-12-31`,
     );
     expect(
-      nkAlpenweg.pruef_hinweise.some((h) =>
+      nkMusterweg.pruef_hinweise.some((h) =>
         h.titel.includes("Gebäude- & Haftpflichtversicherung fehlt"),
       ),
     ).toBe(true);
     expect(
-      nkAlpenweg.pruef_hinweise.some((h) =>
+      nkMusterweg.pruef_hinweise.some((h) =>
         h.titel.includes("Grundsteuer unvollständig (2 von 4)"),
       ),
     ).toBe(true);

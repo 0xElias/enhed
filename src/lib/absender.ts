@@ -4,7 +4,7 @@ import type {
   VermieterAbsender,
 } from "../types/domain";
 import { addDaysIso as strictAddDaysIso } from "./belegung";
-import { readScopedStorage, writeScopedStorage } from "./bestandScope";
+import { istAktiverBestandBeispiel, readScopedStorage, writeScopedStorage } from "./bestandScope";
 import {
   formatCent,
   formatDatum,
@@ -218,6 +218,7 @@ export function syncAbsenderFromEinstellungen(einstellungen: Einstellungen): {
 } {
   const ausDatei = einstellungen.vermieter_absender;
   const ausCache = loadVermieterAbsender();
+  if (istAktiverBestandBeispiel()) return { absender: ausCache, needsUpload: false };
   if (ausDatei && hasAbsenderDetails(ausDatei)) {
     const migriertDatei = migrateAbsender(ausDatei);
     const cachePasst =
@@ -259,9 +260,15 @@ export function emptyAbsender(): VermieterAbsender {
   };
 }
 
+// Frühere Versionen konnten echte Absender auch unter dem Beispielpfad
+// zwischenspeichern. Das Beispiel liest ausschließlich seinen eigenen Schlüssel.
+function absenderKey() {
+  return istAktiverBestandBeispiel() ? "enhed.beispiel.absender" : ABSENDER_STORAGE_KEY;
+}
+
 export function loadVermieterAbsender(): VermieterAbsender {
   try {
-    const raw = readScopedStorage(ABSENDER_STORAGE_KEY);
+    const raw = readScopedStorage(absenderKey());
     if (!raw) return emptyAbsender();
     const parsed = JSON.parse(raw) as Partial<VermieterAbsender>;
     return migrateAbsender(parsed);
@@ -274,7 +281,7 @@ export function saveVermieterAbsender(
   data: VermieterAbsender,
 ): VermieterAbsender {
   const clean = migrateAbsender(data);
-  writeScopedStorage(ABSENDER_STORAGE_KEY, JSON.stringify(clean));
+  writeScopedStorage(absenderKey(), JSON.stringify(clean));
   return clean;
 }
 

@@ -131,8 +131,8 @@ describe("Wohnfläche, Datum & IBAN", () => {
 
   it("formatiert deutsche Festnetz- und Mobilnummern idempotent", () => {
     expect(formatTelefonDeutsch("0891234567", "festnetz")).toBe("089 1234567");
-    expect(formatTelefonDeutsch("08341/948210", "festnetz")).toBe(
-      "08341 948210",
+    expect(formatTelefonDeutsch("030/23125000", "festnetz")).toBe(
+      "030 23125000",
     );
     expect(formatTelefonDeutsch("08217740192", "festnetz")).toBe(
       "0821 7740192",
@@ -143,9 +143,9 @@ describe("Wohnfläche, Datum & IBAN", () => {
     );
     expect(
       formatTelefonDeutsch(
-        formatTelefonDeutsch("08341/948210", "festnetz"),
+        formatTelefonDeutsch("030/23125000", "festnetz"),
         "festnetz",
       ),
-    ).toBe("08341 948210");
+    ).toBe("030 23125000");
   });
 });

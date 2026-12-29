@@ -76,11 +76,11 @@ describe("ZahlungserinnerungModal", () => {
   it("erzeugt sachlichen DIN-5008-Briefdruck ohne KI-Klammer-Artefakte", () => {
     const html = buildBriefPrintHtml({
       absender: {
-        name: "Elias Zeiler",
-        strasse: "Alpee 7",
-        plz_ort: "87656 Germari",
-        iban: "DE6743343434343400",
-        kontakt: "0107890785",
+        name: "Erika Musterfrau",
+        strasse: "Musterweg 12",
+        plz_ort: "12345 Musterstadt",
+        iban: "DE89370400440532013000",
+        kontakt: "030 23125000",
       },
       mietkonto: {
         ...mockKonto,
@@ -100,7 +100,7 @@ describe("ZahlungserinnerungModal", () => {
     expect(html).toContain("28.12.2026");
     expect(html).toContain("size: A4 portrait;");
     expect(html).toContain("margin: 0;");
-    expect(html).toContain("DE67 4334 3434 3434 00");
+    expect(html).toContain("DE89 3704 0044 0532 0130 00");
     expect(html).toContain("350,00 €");
     expect(html).not.toContain("Lukas Weber & Lukas Weber");
     expect(html).not.toContain("payment-box");

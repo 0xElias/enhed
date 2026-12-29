@@ -1,4 +1,9 @@
 let aktiverBestandPfad: string | null = null;
+let aktivesBeispiel = false;
+
+export function istAktiverBestandBeispiel(): boolean {
+  return aktivesBeispiel;
+}
 
 type BestandWechselListener = (
   neuerPfad: string | null,
@@ -29,7 +34,11 @@ export function subscribeBestandWechsel(
   };
 }
 
-export function setAktiverBestandPfad(pfad: string | null | undefined): void {
+export function setAktiverBestandPfad(
+  pfad: string | null | undefined,
+  bekannteBestaende?: Array<{ name: string; pfad: string }>,
+): void {
+  aktivesBeispiel = istBeispielBestandPfad(pfad, bekannteBestaende);
   const norm = normalizeBestandScopeKey(pfad);
   if (norm === aktiverBestandPfad) {
     return;

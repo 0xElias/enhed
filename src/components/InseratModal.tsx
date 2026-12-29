@@ -38,6 +38,7 @@ import {
   getAbsenderKontaktZeile,
   getAbsenderVollerName,
   loadVermieterAbsender,
+  syncAbsenderFromEinstellungen,
 } from "../lib/absender";
 import {
   dialog_ordner_waehlen,
@@ -369,9 +370,7 @@ export function InseratModal({
       setResolvedBezugsfrei(effektivesBezugsdatum);
       const anbieter = einst.ki_konfiguration.anbieter ?? "aus";
       setKiName(anbieter === "aus" ? "" : namen[anbieter]);
-      if (einst.vermieter_absender) {
-        setAbsender(einst.vermieter_absender);
-      }
+      setAbsender(syncAbsenderFromEinstellungen(einst).absender);
 
       // Deduplizieren und ausschließlich Inserats-Medien zulassen (grundriss_original immer ausgeschlossen)
       const byId = new Map<number, Medium>();

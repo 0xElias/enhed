@@ -445,7 +445,18 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
 
     let linden_id = finde_objekt_id(&objekte, "Lindenstraße 14")?;
     let sonnen_id = finde_objekt_id(&objekte, "Sonnenhang 5")?;
-    let alpen_id = finde_objekt_id(&objekte, "Alpenweg 9")?;
+    // Ältere Beispiele haben eine andere Anschrift. Das Studio identifiziert
+    // das Haus auch dort, ohne gespeicherte Adressen zu ändern.
+    let muster_id = match conn.query_row(
+        "SELECT objekt_id FROM einheiten WHERE bezeichnung = 'DG – Studio'
+         AND wohnflaeche_hundertstel = 4200 ORDER BY id LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    ) {
+        Ok(id) => id,
+        Err(rusqlite::Error::QueryReturnedNoRows) => finde_objekt_id(&objekte, "Musterweg 12")?,
+        Err(err) => return Err(err.into()),
+    };
     let garten_id = finde_objekt_id(&objekte, "Gartenweg 8")?;
 
     let linden_eg = finde_einheit_id_fuer_objekt(conn, linden_id, "EG")?;
@@ -536,7 +547,7 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
             let d3 = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO darlehen_objekte (darlehen_id, objekt_id, anteil_prozent) VALUES (?1, ?2, 100)",
-                params![d3, alpen_id],
+                params![d3, muster_id],
             )?;
 
             tx.execute(
@@ -709,10 +720,10 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
                 }
             }
 
-            if alpen_id != linden_id {
+            if muster_id != linden_id {
                 zaehler_mit_staenden_einfuegen(
                     &tx,
-                    alpen_id,
+                    muster_id,
                     None,
                     "strom_allgemein",
                     "WP-309112",
@@ -796,7 +807,7 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
         if anzahl_vj_ausgaben == 0 {
             ausgabe_einfuegen(
                 &tx,
-                alpen_id,
+                muster_id,
                 None,
                 "bezahlt",
                 "versicherung",
@@ -812,10 +823,10 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
             )?;
             grundsteuer_quartale_einfuegen(
                 &tx,
-                alpen_id,
+                muster_id,
                 vorjahr,
                 &[1, 2, 3, 4],
-                "Gemeindekasse Germaringen",
+                "Gemeindekasse Musterstadt",
                 "DE02500105170137075030",
                 "GST-AW9",
                 -19_500,
@@ -831,16 +842,16 @@ pub fn beispielbestand_ergaenzen_wenn_noetig(
                    AND kostenart = 'grundsteuer'
                    AND zahlungsdatum >= ?2
                    AND zahlungsdatum <= ?3",
-                params![alpen_id, &j_start, &j_ende],
+                params![muster_id, &j_start, &j_ende],
                 |r| r.get(0),
             )?;
             if anzahl_j_grundsteuer == 0 {
                 grundsteuer_quartale_einfuegen(
                     &tx,
-                    alpen_id,
+                    muster_id,
                     jahr,
                     &[1, 2],
-                    "Gemeindekasse Germaringen",
+                    "Gemeindekasse Musterstadt",
                     "DE02500105170137075030",
                     "GST-AW9",
                     -19_500,
@@ -1652,7 +1663,7 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
         }
 
         // ====================================================================
-        // Objekt 3: Alpenweg 9 (Germaringen, Baujahr 2019, Wärmepumpe, 1 Leerstand)
+        // Objekt 3: Musterweg 12 (Musterstadt, Baujahr 2019, Wärmepumpe, 1 Leerstand)
         // ====================================================================
         tx.execute(
             "INSERT INTO objekte (
@@ -1660,15 +1671,15 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
                 baujahr, heizungsart, energieausweis_typ, energiekennwert, energie_gueltig_bis
              ) VALUES (?1, ?2, ?3, ?4, ?5, 2019, 'Wärmepumpe', 'bedarf', 34, ?6)",
             params![
-                "Alpenweg 9",
-                "Alpenweg 9",
-                "87656",
-                "Germaringen",
+                "Musterweg 12",
+                "Musterweg 12",
+                "12345",
+                "Musterstadt",
                 "Neubau-Zweifamilienhaus mit Luft-Wasser-Wärmepumpe (DG-Studio im Leerstand)",
                 format!("{:04}-04-30", jahr + 6),
             ],
         )?;
-        let alpen_id = tx.last_insert_rowid();
+        let muster_id = tx.last_insert_rowid();
 
         tx.execute(
             "INSERT INTO einheiten (
@@ -1676,9 +1687,9 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
                 zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
              ) VALUES (?1, 'EG – 4-Zi.-Wohnung', 'vermietet', 9800,
                        40, 'EG', 'Gartenterrasse', 'Doppelcarport', 'Wärmepumpe, Fußbodenheizung, EBK')",
-            params![alpen_id],
+            params![muster_id],
         )?;
-        let alpen_eg = tx.last_insert_rowid();
+        let muster_eg = tx.last_insert_rowid();
 
         tx.execute(
             "INSERT INTO einheiten (
@@ -1686,21 +1697,21 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
                 zimmerzahl_zehntel, etage, balkon_terrasse, stellplatz, ausstattung_kurz
              ) VALUES (?1, 'DG – Studio', 'leerstand', 4200,
                        15, 'DG', 'Dachterrasse', 'Außenstellplatz', 'Neubau-Standard, EBK, Vinylboden')",
-            params![alpen_id],
+            params![muster_id],
         )?;
-        let alpen_dg = tx.last_insert_rowid();
+        let muster_dg = tx.last_insert_rowid();
 
         tx.execute(
             "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl) VALUES (?1, ?2, 3)",
-            params![alpen_eg, format!("{:04}-01-01", jahr - 2)],
+            params![muster_eg, format!("{:04}-01-01", jahr - 2)],
         )?;
         tx.execute(
             "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl) VALUES (?1, ?2, 1)",
-            params![alpen_dg, format!("{:04}-01-01", jahr - 2)],
+            params![muster_dg, format!("{:04}-01-01", jahr - 2)],
         )?;
         tx.execute(
             "INSERT INTO einheit_personen (einheit_id, gueltig_ab, anzahl) VALUES (?1, ?2, 0)",
-            params![alpen_dg, format!("{:04}-10-01", vorjahr)],
+            params![muster_dg, format!("{:04}-10-01", vorjahr)],
         )?;
 
         tx.execute(
@@ -1711,21 +1722,21 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
              ) VALUES (?1, 'Stefan Richter', 'Katrin Richter',
                        'familie.richter@beispiel.de · 0151 2233445', 'DE21370501980019022199',
                        ?2, NULL, 330000, ?3, 0, 330000)",
-            params![alpen_eg, format!("{:04}-01-01", jahr - 2), &stichtag_vj],
+            params![muster_eg, format!("{:04}-01-01", jahr - 2), &stichtag_vj],
         )?;
-        let v_alpen_eg = tx.last_insert_rowid();
+        let v_muster_eg = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO mietkonditionen (vertrag_id, gueltig_ab, kaltmiete_cent, nk_vorauszahlung_cent)
              VALUES (?1, ?2, 115000, 22000)",
-            params![v_alpen_eg, format!("{:04}-01-01", jahr - 2)],
+            params![v_muster_eg, format!("{:04}-01-01", jahr - 2)],
         )?;
 
         for m in 1..=12 {
             mietzahlung_einfuegen(
                 &tx,
-                alpen_id,
-                alpen_eg,
-                v_alpen_eg,
+                muster_id,
+                muster_eg,
+                v_muster_eg,
                 "Stefan Richter",
                 vorjahr,
                 m,
@@ -1737,9 +1748,9 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
             let tag = zahlungstag_fuer_monat(heute, jahr, m, 2);
             mietzahlung_einfuegen(
                 &tx,
-                alpen_id,
-                alpen_eg,
-                v_alpen_eg,
+                muster_id,
+                muster_eg,
+                v_muster_eg,
                 "Stefan Richter",
                 jahr,
                 m,
@@ -1748,11 +1759,11 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
             )?;
         }
 
-        // Vorjahres-Vollständigkeit (B2.5) für Alpenweg 9:
+        // Vorjahres-Vollständigkeit (B2.5) für Musterweg 12:
         // Vorjahr (jahr - 1): versicherung (1x) + grundsteuer (4x Quartale)
         ausgabe_einfuegen(
             &tx,
-            alpen_id,
+            muster_id,
             None,
             "bezahlt",
             "versicherung",
@@ -1768,10 +1779,10 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
         )?;
         grundsteuer_quartale_einfuegen(
             &tx,
-            alpen_id,
+            muster_id,
             vorjahr,
             &[1, 2, 3, 4],
-            "Gemeindekasse Germaringen",
+            "Gemeindekasse Musterstadt",
             "DE02500105170137075030",
             "GST-AW9",
             -19_500,
@@ -1779,10 +1790,10 @@ pub fn beispielbestand_laden(conn: &mut Connection, datenordner: &Path) -> AppRe
         // Aktuelles jahr: versicherung bewusst weglassen, grundsteuer nur 2 von 4 Quartalen!
         grundsteuer_quartale_einfuegen(
             &tx,
-            alpen_id,
+            muster_id,
             jahr,
             &[1, 2],
-            "Gemeindekasse Germaringen",
+            "Gemeindekasse Musterstadt",
             "DE02500105170137075030",
             "GST-AW9",
             -19_500,
@@ -1980,6 +1991,9 @@ mod tests {
     #[test]
     fn beispiel_datenordner_namen_werden_zuverlaessig_erkannt() {
         assert!(ist_beispiel_datenordner(Path::new("/tmp/beispiel")));
+        // Path wertet Trennzeichen gemäß dem jeweiligen Betriebssystem aus.
+        assert!(ist_beispiel_datenordner(&Path::new("Test").join("Enhed-Beispiel")));
+        #[cfg(windows)]
         assert!(ist_beispiel_datenordner(Path::new("C:\\Users\\Test\\Enhed-Beispiel")));
         assert!(ist_beispiel_datenordner(Path::new("/data/ENHED-BEISPIEL/")));
         assert!(ist_beispiel_datenordner(Path::new("/data/beispiel-2")));
@@ -2123,15 +2137,15 @@ mod tests {
             .any(|z| z.verbrauch_aktuell_tausendstel.is_some()
                 && z.verbrauch_vorjahr_tausendstel.is_some()));
 
-        // Vorjahres-Vollständigkeit für Alpenweg 9 in Anlage V & NK-Abrechnung
-        let alpen_id: i64 = conn
+        // Vorjahres-Vollständigkeit für Musterweg 12 in Anlage V & NK-Abrechnung
+        let muster_id: i64 = conn
             .query_row(
-                "SELECT id FROM objekte WHERE bezeichnung = 'Alpenweg 9'",
+                "SELECT id FROM objekte WHERE bezeichnung = 'Musterweg 12'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        let av = anlage_v_berechnen_db(&conn, jahr, Some(alpen_id)).unwrap();
+        let av = anlage_v_berechnen_db(&conn, jahr, Some(muster_id)).unwrap();
         assert!(av
             .pruef_hinweise
             .iter()
@@ -2141,18 +2155,18 @@ mod tests {
             .iter()
             .any(|h| h.kategorie == "vorjahr_unvollstaendig"));
 
-        let nk_alpen = nk_abrechnung_berechnen_db(
+        let nk_muster = nk_abrechnung_berechnen_db(
             &conn,
-            alpen_id,
+            muster_id,
             &format!("{:04}-01-01", jahr),
             &format!("{:04}-12-31", jahr),
         )
         .unwrap();
-        assert!(nk_alpen
+        assert!(nk_muster
             .pruef_hinweise
             .iter()
             .any(|h| h.titel.contains("fehlt bisher")));
-        assert!(nk_alpen
+        assert!(nk_muster
             .pruef_hinweise
             .iter()
             .any(|h| h.titel.contains("unvollständig")));

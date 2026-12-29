@@ -1,4 +1,5 @@
 import { KiAuswahl, konfiguration } from "./KiAuswahl";
+import { istBeispielBestandPfad } from "../lib/bestandScope";
 import { ErsteSchritte } from "./ErsteSchritte";
 import { useRef, useState } from "react";
 import { ArrowRight, FolderOpen } from "lucide-react";
@@ -17,18 +18,22 @@ import { WindowTitlebar } from "./WindowTitlebar";
 
 interface OnboardingWizardProps {
   initialEinstellungen: Einstellungen;
+  beispielPfad?: string | null;
   onComplete: (status: DatenordnerStatus, einstellungen: Einstellungen) => void;
 }
 
 export function OnboardingWizard({
   initialEinstellungen,
+  beispielPfad,
   onComplete,
 }: OnboardingWizardProps) {
+  const bekannte = initialEinstellungen.bekannte_bestaende ?? [];
+  const eigene = beispielPfad ? bekannte.filter(b => !istBeispielBestandPfad(b.pfad, bekannte)) : [];
   const [ordnerPfad, setOrdnerPfad] = useState(
-    initialEinstellungen.datenordner ?? "",
+    beispielPfad ? "" : initialEinstellungen.datenordner ?? "",
   );
   const [ordnerOptionOffen, setOrdnerOptionOffen] = useState(
-    Boolean(initialEinstellungen.datenordner),
+    Boolean(ordnerPfad),
   );
   const [start, setStart] = useState<{ status: DatenordnerStatus; einstellungen: Einstellungen }>();
   const [mitKi, setMitKi] = useState(false);
@@ -53,20 +58,25 @@ export function OnboardingWizard({
     }
   }
 
-  async function starten(art: "neu" | "ordner" | "beispiel") {
+  async function starten(art: "neu" | "ordner" | "beispiel" | "bekannt", pfad = ordnerPfad.trim()) {
     if (laedt) return;
     setLaedt(true);
     setFehler(null);
     try {
-      const status = await (art === "beispiel" ? beispielbestand_laden(null)
-        : art === "neu" ? bestand_neu_anlegen("Mein Bestand")
-        : datenordner_waehlen_und_oeffnen(ordnerPfad.trim()));
+      // Beim Zurückkehren dieselbe Übung öffnen, ohne sie erneut zu befüllen.
+      let status: DatenordnerStatus;
+      if (art === "neu") status = await bestand_neu_anlegen("Mein Bestand");
+      else if (art === "beispiel") {
+        status = beispielPfad
+          ? await datenordner_waehlen_und_oeffnen(beispielPfad)
+          : await beispielbestand_laden(null);
+      } else status = await datenordner_waehlen_und_oeffnen(pfad);
       if (!status.verbunden && !status.schreibgeschuetzt) {
         setFehler(status.fehler ?? "Der Bestand konnte nicht geöffnet werden.");
         return;
       }
       const einstellungen = await einstellungen_laden();
-      if (art === "beispiel" || status.schreibgeschuetzt) return onComplete(status, einstellungen);
+      if (art === "beispiel" || art === "bekannt" || status.schreibgeschuetzt) return onComplete(status, einstellungen);
       setStichtag(einstellungen.stichtag_standard);
       setStart({ status, einstellungen });
     } catch (err) {
@@ -123,7 +133,6 @@ export function OnboardingWizard({
           </div>
         </div>
 
-        <div className="mt-4"><ErsteSchritte /></div>
         {fehler && (
           <div role="alert" className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-900/70 dark:bg-rose-950/50 dark:text-rose-200">
             {fehler}
@@ -132,26 +141,39 @@ export function OnboardingWizard({
 
         {!start ? (
           <div className="mt-6 space-y-6">
+            {eigene.length > 0 && (
+              <section className="space-y-2">
+                <h2 className="text-lg font-semibold">Mit Ihren Daten weiterarbeiten</h2>
+                {eigene.map(b => (
+                  <button type="button" key={b.pfad} disabled={laedt}
+                    className="btn-secondary w-full flex-col items-start text-left"
+                    onClick={() => starten("bekannt", b.pfad)}>
+                    {b.name} öffnen
+                    <span className="break-all text-xs font-normal">{b.pfad}</span>
+                  </button>
+                ))}
+              </section>
+            )}
             <section>
-              <h2 className="text-lg font-semibold">Ihre Vermietung einrichten</h2>
+              <h2 className="text-lg font-semibold">{eigene.length ? "Weitere Vermietung einrichten" : "Ihre Vermietung einrichten"}</h2>
               <p className="mt-1 mb-4 text-sm text-[var(--text-secondary)]">
                 {isTauriRuntime()
                   ? "Enhed speichert Ihre Wohnungen, Verträge und Belege auf diesem Computer. Den Ordner legt Enhed für Sie an."
                   : "Testen Sie Enhed mit leeren Formularen oder den Beispieldaten. Verwenden Sie für Ihre echten Daten die Desktop-App."}
               </p>
               <button type="button" className="btn-primary" disabled={laedt} onClick={() => starten("neu")}>
-                Mit eigenem Bestand starten <ArrowRight className="size-4" />
+                {eigene.length ? "Neuen Bestand anlegen" : "Mit eigenem Bestand starten"} <ArrowRight className="size-4" />
               </button>
             </section>
             <section className="flex flex-wrap items-center justify-between gap-4 border-y border-[var(--border-hairline)] py-5">
               <div className="min-w-[14rem] flex-1">
-                <h2 className="font-semibold">Erst einmal ausprobieren</h2>
+                <h2 className="font-semibold">{beispielPfad ? "Weiter üben" : "Erst einmal ausprobieren"}</h2>
                 <p className="mt-1 text-sm text-[var(--text-secondary)]">
                   Üben Sie mit erfundenen Mietverträgen und Zahlungen. Ihre eigenen Daten bleiben getrennt.
                 </p>
               </div>
               <button type="button" className="btn-secondary" disabled={laedt} onClick={() => starten("beispiel")}>
-                Beispiel ansehen
+                {beispielPfad ? "Zurück zum Beispiel" : "Beispiel ansehen"}
               </button>
             </section>
             <div>
@@ -197,6 +219,7 @@ export function OnboardingWizard({
                 </div>
               )}
             </div>
+            <ErsteSchritte />
           </div>
         ) : (
           <form onSubmit={abschliessen} className="mt-6 space-y-5">

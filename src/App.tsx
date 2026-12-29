@@ -21,7 +21,6 @@ import type {
   Einstellungen,
 } from "./types/domain";
 import {
-  bestand_neu_anlegen,
   datenordner_status,
   datenordner_waehlen_und_oeffnen,
   dialog_ordner_waehlen,
@@ -135,6 +134,7 @@ export function App() {
   const lockCheckSeqRef = useRef(0);
   const initBusyRef = useRef(false);
   const folderDialogBusyRef = useRef(false);
+  const [einrichtungOffen, setEinrichtungOffen] = useState(false);
   const [wechselLaedt, setWechselLaedt] = useState(false);
 
   const pruefeUpdateImSperrbildschirm = useCallback(async () => {
@@ -186,7 +186,7 @@ export function App() {
 
   // Globaler Ctrl+K / Cmd+K Shortcut für die Command Palette
   useEffect(() => {
-    if (!status?.verbunden || status.schreibgeschuetzt) return;
+    if (einrichtungOffen || !status?.verbunden || status.schreibgeschuetzt) return;
     function handleKeyDown(e: KeyboardEvent) {
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -201,7 +201,7 @@ export function App() {
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [status?.verbunden, status?.schreibgeschuetzt, commandPaletteOpen]);
+  }, [status?.verbunden, status?.schreibgeschuetzt, commandPaletteOpen, einrichtungOffen]);
 
   useEffect(() => {
     if (!status?.schreibgeschuetzt) {
@@ -228,7 +228,7 @@ export function App() {
         datenordner_status(),
         einstellungen_laden(),
       ]);
-      setAktiverBestandPfad(s.datenordner);
+      setAktiverBestandPfad(s.datenordner, e.bekannte_bestaende);
       setStatus(s);
       const synced = syncAbsenderFromEinstellungen(e);
       if (synced.needsUpload) {
@@ -351,7 +351,7 @@ export function App() {
       if (!pfad) return;
       const neu = await datenordner_waehlen_und_oeffnen(pfad);
       const neueEinst = await einstellungen_laden();
-      setAktiverBestandPfad(neu.datenordner);
+      setAktiverBestandPfad(neu.datenordner, neueEinst.bekannte_bestaende);
       setStatus(neu);
       setEinstellungen(neueEinst);
       setAktiveSeite("dashboard");
@@ -537,7 +537,8 @@ export function App() {
 
   function zeigeBestand(neu: DatenordnerStatus, einstellungen: Einstellungen) {
     erledigt();
-    setAktiverBestandPfad(neu.datenordner);
+    setEinrichtungOffen(false);
+    setAktiverBestandPfad(neu.datenordner, einstellungen.bekannte_bestaende);
     setStatus(neu);
     setEinstellungen(einstellungen);
     setHistory(["dashboard"]);
@@ -546,11 +547,12 @@ export function App() {
     setAbschlussTab("steuer");
   }
 
-  if (!status.verbunden || !status.datenordner) {
+  if (einrichtungOffen || !status.verbunden || !status.datenordner) {
     return (
       <Suspense fallback={null}>
         <LazyOnboardingWizard
           initialEinstellungen={einstellungen}
+          beispielPfad={einrichtungOffen ? status.datenordner : null}
           onComplete={zeigeBestand}
         />
       </Suspense>
@@ -564,9 +566,8 @@ export function App() {
       const bek = einstellungen.bekannte_bestaende ?? [];
       const eigene = bek.filter(b => !istBeispielBestandPfad(b.pfad, bek));
       if (eigene.length > 1) return handleCommandAction({ kind: "bestand_waehlen" });
-      const neu = eigene.length
-        ? await datenordner_waehlen_und_oeffnen(eigene[0].pfad)
-        : await bestand_neu_anlegen("Mein Bestand");
+      if (!eigene.length) return setEinrichtungOffen(true);
+      const neu = await datenordner_waehlen_und_oeffnen(eigene[0].pfad);
       zeigeBestand(neu, await einstellungen_laden());
     } catch (err) {
       setLadefehler(
@@ -611,6 +612,7 @@ export function App() {
           <Suspense fallback={null}>
             {aktiveSeite === "dashboard" && (
               <DashboardView
+                onEinrichten={() => setEinrichtungOffen(true)}
                 beispiel={istBeispielBestandPfad(status.datenordner, einstellungen.bekannte_bestaende)}
                 onCreateEinheit={objektId => handleCommandAction({ kind: "neue_einheit", objektId })}
                 onCreateVertrag={einheitId => handleCommandAction({ kind: "vertrag_fuer_einheit", einheitId })}

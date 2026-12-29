@@ -1,4 +1,16 @@
-# Grundriss und Wohnungsanzeige prüfen
+# Praxistest unter Windows
+
+## Vor dem Rollout von 0.3.1
+
+Verwenden Sie ein separates Windows-Testprofil mit erfundenen Daten. Schließen Sie eine laufende Enhed-Instanz vor dem Wechsel der Version. Lassen Sie den produktiven Bestandsordner unberührt.
+
+1. **Erster Start** – Öffnen Sie **Beispiel ansehen**. Schließen Sie die App und starten Sie sie erneut. Auf der Beispielübersicht muss **Zur Einrichtung** erreichbar sein. Öffnen Sie das Beispiel zweimal. Dabei darf kein zusätzlicher Bestand entstehen.
+2. **Eigene Daten** – Wählen Sie **Zur Einrichtung → Mit eigenem Bestand starten**. Prüfen Sie das Startdatum, lassen Sie die KI ausgeschaltet und wählen Sie **Enhed starten**. Der Bestand muss leer sein.
+3. **Absender** – Hinterlegen Sie unter **Einstellungen → Vermieter & Bank** einen erfundenen Namen. Wechseln Sie unter **Konto & Datensicherung** ins Beispiel. Der Name darf dort weder im Formular noch in der Briefvorschau erscheinen. Speichern Sie einen anderen Testnamen im Beispiel. Wechseln Sie zurück und prüfen Sie, dass der erste Name erhalten blieb.
+4. **Bedienung** – Stellen Sie die Textgröße auf **Groß** und verkleinern Sie das Fenster. Prüfen Sie die Schaltflächen zum Öffnen und Speichern, die Tabulatortaste und die Kapitelwahl im Erklärvideo.
+5. **Update** – Legen Sie in 0.3.0 einen Testbestand mit einer Wohnung und einem Beleg an. Sichern Sie ihn und installieren Sie 0.3.1 darüber. Kontrollieren Sie die Versionsanzeige, öffnen Sie den Beleg und prüfen Sie die Sicherung wie unten beschrieben. Bereits angelegte Beispielordner können ältere Musteranschriften enthalten.
+
+## Grundriss und Wohnungsanzeige prüfen
 
 ## Erster Durchlauf mit dem Beispielbestand
 
@@ -7,7 +19,7 @@
 3. Rechts nach unten scrollen, **Für Inserat freigeben** einschalten und **Für Inserat speichern** wählen. Das Original und die vorherige Fassung bleiben erhalten.
 4. Akte schließen. Bei derselben Wohnung **Inserat vorbereiten → Exposé ansehen** öffnen. Nur die freigegebene Fassung darf im Exposé erscheinen.
 
-Dieser Ablauf wurde mit einer isolierten Windows-Testinstallation geprüft. Er funktioniert ohne KI. Die Testinstallation wurde wieder deinstalliert.
+Dieser Durchlauf ist ohne KI möglich.
 
 ## Erster eigener Plan
 

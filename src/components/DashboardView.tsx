@@ -1,6 +1,5 @@
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { ChevronRight, Mail, QrCode } from "lucide-react";
-import { ErsteSchritte } from "./ErsteSchritte";
 import type {
   AbschlussTab, AppSeite, BelegeImportTab, Buchung, DashboardDaten,
   DashboardNaechsteZinsbindung, MietkontoUebersicht,
@@ -30,6 +29,7 @@ const LazyZahlungserinnerungModal = lazy(() =>
 
 interface DashboardViewProps {
   beispiel?: boolean;
+  onEinrichten?: () => void;
   onCreateEinheit?: (id: number) => void;
   onCreateVertrag?: (id: number) => void;
   onOpenAkte?: (id: number) => void;
@@ -463,10 +463,10 @@ function Einrichtung({ data, nav }: { data: Uebersicht; nav: DashboardViewProps 
             {e.name}<span className="shrink-0 font-semibold text-[var(--accent-text)]">Akte öffnen</span>
           </button>)}
         </details>}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
+      {!nav.beispiel && <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
         <p className="text-sm">Für heute fertig? Sichern Sie Ihre Daten auch an einem zweiten Ort.</p>
         <button type="button" className="btn-secondary" onClick={nav.onBackup}>Komplett-Backup als ZIP</button>
-      </div>
+      </div>}
     </>}
   </section>;
 }
@@ -628,11 +628,20 @@ export function DashboardView(props: DashboardViewProps) {
           <h1 className="text-2xl font-bold tracking-[-0.025em] text-[var(--text-primary)]">Übersicht</h1>
           <p className="mt-1 text-sm text-[var(--text-secondary)]">Offene Aufgaben und Zahlungen{data && ` · Stand ${formatDatum(data.daten.stichtag)}`}</p>
         </div>
-        <ErsteSchritte />
       </div>
-      {props.beispiel && <p className="rounded-xl bg-[var(--accent-soft)] p-4 font-medium">
-        Sie üben im Beispielbestand. Für echte Unterlagen wählen Sie oben „In eigenen Bestand wechseln“.
-      </p>}
+      {props.beispiel && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--accent-soft)] p-4">
+          <div className="min-w-[14rem] flex-1">
+            <p className="font-semibold">Sie üben im Beispielbestand.</p>
+            <p className="mt-1 text-sm">Verwenden Sie hier nur Testdaten. Eigene Wohnungen und Verträge bleiben getrennt.</p>
+          </div>
+          {props.onEinrichten && (
+            <button type="button" className="btn-secondary" onClick={props.onEinrichten}>
+              Zur Einrichtung
+            </button>
+          )}
+        </div>
+      )}
       {error && (
         <div role="alert" className="surface-panel flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
           <span>{error} {data && "Sie sehen den letzten gespeicherten Stand."}</span>
