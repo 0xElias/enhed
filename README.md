@@ -1,4 +1,4 @@
-# Enhed (Stufe 2)
+# Enhed
 
 **Enhed** ist eine schlanke, lokal laufende Open-Source-Desktop-Anwendung für private Kleinvermieter in Deutschland (1 bis ca. 15 Einheiten). Sie startet nur bei Bedarf direkt auf dem eigenen Rechner und speichert sämtliche Daten und Belege geschützt lokal unter `%LOCALAPPDATA%\Enhed\bestaende\` (inkl. Komplett-Backup als ZIP).
 
